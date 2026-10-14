@@ -3969,6 +3969,102 @@ TEST(EncodeAPI, Buganizer504317456) {
   aom_img_free(img);
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
+
+// Turning resize mode off mid-stream shrinks the frame border, so the new
+// frames have a smaller stride than the reference frames coded before the
+// change. The first pass (LAP) must use each reference frame's own stride, and
+// TPL must skip references whose dimensions differ from the current frame and
+// handle same-size references whose border/stride changed mid-stream.
+TEST(EncodeAPI, ResizeModeOffMidStreamChangesBorder) {
+  auto run_resize_case = [](unsigned int width, unsigned int height,
+                            int cpu_used, unsigned int lag_in_frames,
+                            int num_frames, unsigned int init_resize_mode,
+                            int toggle_on_frame, int toggle_off_frame) {
+    aom_codec_iface_t *iface = aom_codec_av1_cx();
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+              AOM_CODEC_OK);
+    cfg.g_w = width;
+    cfg.g_h = height;
+    cfg.g_lag_in_frames = lag_in_frames;
+    cfg.g_threads = 1;
+    cfg.rc_end_usage = AOM_Q;
+    cfg.rc_resize_mode = init_resize_mode;
+    if (init_resize_mode != 0) {
+      cfg.rc_resize_denominator = 16;
+      cfg.rc_resize_kf_denominator = 16;
+    }
+    aom_codec_ctx_t enc;
+    ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, cpu_used),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CQ_LEVEL, 40), AOM_CODEC_OK);
+
+    std::vector<unsigned char> buf(cfg.g_w * cfg.g_h * 3 / 2);
+    aom_image_t img;
+    ASSERT_EQ(&img, aom_img_wrap(&img, AOM_IMG_FMT_I420, cfg.g_w, cfg.g_h, 1,
+                                 buf.data()));
+    int frames_out = 0;
+    auto drain_packets = [&]() {
+      aom_codec_iter_t iter = nullptr;
+      const aom_codec_cx_pkt_t *pkt;
+      while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+        if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) ++frames_out;
+      }
+    };
+    for (int f = 0; f < num_frames; ++f) {
+      aom_enc_frame_flags_t flags = 0;
+      if (f == toggle_on_frame) {
+        cfg.rc_resize_mode = 1;  // RESIZE_FIXED
+        cfg.rc_resize_denominator = 16;
+        cfg.rc_resize_kf_denominator = 8;
+        ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+        flags = AOM_EFLAG_FORCE_KF;
+      } else if (f == toggle_off_frame) {
+        cfg.rc_resize_mode = 0;  // RESIZE_NONE
+        ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+      }
+      // A moving pattern, so that the motion searches look around.
+      for (unsigned int y = 0; y < cfg.g_h; ++y) {
+        for (unsigned int x = 0; x < cfg.g_w; ++x) {
+          buf[y * cfg.g_w + x] =
+              static_cast<unsigned char>(((x + 2 * f) * 7) ^ ((y + f) * 13));
+        }
+      }
+      memset(buf.data() + cfg.g_w * cfg.g_h, 128,
+             buf.size() - cfg.g_w * cfg.g_h);
+      ASSERT_EQ(aom_codec_encode(&enc, &img, f, 1, flags), AOM_CODEC_OK);
+      drain_packets();
+    }
+    for (;;) {
+      ASSERT_EQ(aom_codec_encode(&enc, nullptr, 0, 0, 0), AOM_CODEC_OK);
+      const int prev = frames_out;
+      drain_packets();
+      if (frames_out == prev) break;
+    }
+    EXPECT_EQ(frames_out, num_frames);
+    ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  };
+
+  // 1. Turning resize off mid-stream: tests first-pass per-ref stride handling.
+  run_resize_case(/*width=*/128, /*height=*/96, /*cpu_used=*/6,
+                  /*lag_in_frames=*/19, /*num_frames=*/45,
+                  /*init_resize_mode=*/1, /*toggle_on_frame=*/-1,
+                  /*toggle_off_frame=*/22);
+  // 2. Tall frame turning resize off: exercises TPL skipping half-resolution
+  // references where y_height + border < cm->height.
+  run_resize_case(/*width=*/16, /*height=*/2400, /*cpu_used=*/6,
+                  /*lag_in_frames=*/6, /*num_frames=*/20,
+                  /*init_resize_mode=*/1, /*toggle_on_frame=*/-1,
+                  /*toggle_off_frame=*/8);
+  // 3. Same-size border toggle (0 -> 1 with full-res KF -> 0): exercises TPL
+  // av1_get_search_site_config() when a same-size ref's stride matches neither
+  // SS_CFG_SRC nor SS_CFG_LOOKAHEAD.
+  run_resize_case(/*width=*/64, /*height=*/64, /*cpu_used=*/6,
+                  /*lag_in_frames=*/6, /*num_frames=*/24,
+                  /*init_resize_mode=*/0, /*toggle_on_frame=*/8,
+                  /*toggle_off_frame=*/16);
+}
 #endif  // !CONFIG_REALTIME_ONLY
 
 // With internal resizing the reference frames are smaller than the configured

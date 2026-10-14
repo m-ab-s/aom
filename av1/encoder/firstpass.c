@@ -694,11 +694,6 @@ static void accumulate_mv_stats(const MV best_mv, const FULLPEL_MV mv,
 //   golden_frame: the frame buffer of the golden frame.
 //   unit_row: row index in the unit of first pass block size.
 //   unit_col: column index in the unit of first pass block size.
-//   recon_yoffset: the y offset of the reconstructed frame buffer,
-//                  indicating the starting point of the current block.
-//   recon_uvoffset: the u/v offset of the reconstructed frame buffer,
-//                   indicating the starting point of the current block.
-//   src_yoffset: the y offset of the source frame buffer.
 //   fp_block_size: first pass block size.
 //   this_intra_error: the intra prediction error of this block.
 //   raw_motion_err_counts: the count of raw motion vectors.
@@ -718,8 +713,7 @@ static int firstpass_inter_prediction(
     AV1_COMP *cpi, ThreadData *td, const YV12_BUFFER_CONFIG *const last_frame,
     const YV12_BUFFER_CONFIG *const golden_frame,
     const YV12_BUFFER_CONFIG *const last2_frame, const int unit_row,
-    const int unit_col, const int recon_yoffset, const int recon_uvoffset,
-    const int src_yoffset, const BLOCK_SIZE fp_block_size,
+    const int unit_col, const BLOCK_SIZE fp_block_size,
     const int this_intra_error, const int raw_motion_err_counts,
     int *raw_motion_err_list, const MV ref_mv, MV *best_mv,
     MV *last_non_zero_mv, FRAME_STATS *stats) {
@@ -738,9 +732,14 @@ static int firstpass_inter_prediction(
   const int unit_width = mi_size_wide[fp_block_size];
   const int unit_rows = get_unit_rows(fp_block_size, mi_params->mb_rows);
   const int unit_cols = get_unit_cols(fp_block_size, mi_params->mb_cols);
+  // The reference buffers may have a different border, and so a different
+  // stride, from the current frame (e.g. after the border size changed
+  // mid-stream), so locate the block in each of them from its own layout.
+  const int mi_row = unit_row * unit_scale;
+  const int mi_col = unit_col * unit_scale;
   // Assume 0,0 motion with no mv overhead.
   FULLPEL_MV mv = kZeroFullMv;
-  xd->plane[0].pre[0].buf = last_frame->y_buffer + recon_yoffset;
+  av1_setup_pre_planes(xd, 0, last_frame, mi_row, mi_col, NULL, 1);
   // Set up limit values for motion vectors to prevent them extending
   // outside the UMV borders.
   av1_set_mv_col_limits(mi_params, &x->mv_limits, unit_col * unit_width,
@@ -757,9 +756,11 @@ static int firstpass_inter_prediction(
   // TODO(chiyotsai): The unscaled last source might be different dimension
   // as the current source. See BUG=aomedia:3413
   struct buf_2d unscaled_last_source_buf_2d;
-  unscaled_last_source_buf_2d.buf =
-      cpi->unscaled_last_source->y_buffer + src_yoffset;
   unscaled_last_source_buf_2d.stride = cpi->unscaled_last_source->y_stride;
+  unscaled_last_source_buf_2d.buf =
+      cpi->unscaled_last_source->y_buffer +
+      (ptrdiff_t)mi_row * MI_SIZE * unscaled_last_source_buf_2d.stride +
+      mi_col * MI_SIZE;
   const int raw_motion_error = get_prediction_error_bitdepth(
       is_high_bitdepth, bitdepth, bsize, &x->plane[0].src,
       &unscaled_last_source_buf_2d);
@@ -789,8 +790,7 @@ static int firstpass_inter_prediction(
   if ((current_frame->frame_number > 2) && last2_frame != NULL) {
     FULLPEL_MV tmp_mv = kZeroFullMv;
     // Assume 0,0 motion with no mv overhead.
-    av1_setup_pre_planes(xd, 0, last2_frame, 0, 0, NULL, 1);
-    xd->plane[0].pre[0].buf += recon_yoffset;
+    av1_setup_pre_planes(xd, 0, last2_frame, mi_row, mi_col, NULL, 1);
     last2_motion_error =
         get_prediction_error_bitdepth(is_high_bitdepth, bitdepth, bsize,
                                       &x->plane[0].src, &xd->plane[0].pre[0]);
@@ -803,8 +803,7 @@ static int firstpass_inter_prediction(
   if ((current_frame->frame_number > 1) && golden_frame != NULL) {
     FULLPEL_MV tmp_mv = kZeroFullMv;
     // Assume 0,0 motion with no mv overhead.
-    av1_setup_pre_planes(xd, 0, golden_frame, 0, 0, NULL, 1);
-    xd->plane[0].pre[0].buf += recon_yoffset;
+    av1_setup_pre_planes(xd, 0, golden_frame, mi_row, mi_col, NULL, 1);
     gf_motion_error =
         get_prediction_error_bitdepth(is_high_bitdepth, bitdepth, bsize,
                                       &x->plane[0].src, &xd->plane[0].pre[0]);
@@ -825,12 +824,11 @@ static int firstpass_inter_prediction(
     stats->sr_coded_error += motion_error;
   }
 
-  // Reset to last frame as reference buffer.
-  xd->plane[0].pre[0].buf = last_frame->y_buffer + recon_yoffset;
-  if (av1_num_planes(&cpi->common) > 1) {
-    xd->plane[1].pre[0].buf = last_frame->u_buffer + recon_uvoffset;
-    xd->plane[2].pre[0].buf = last_frame->v_buffer + recon_uvoffset;
-  }
+  // TODO(aomedia): Building the LAST_FRAME reconstruction below uses whichever
+  // reference was last set up above (golden_frame/last2_frame when present,
+  // else last_frame). Keep this pre-existing behavior to stay bit-exact while
+  // ensuring buf, buf0, and stride match the same buffer. The next block resets
+  // pre[0] to last_frame at entry via av1_setup_pre_planes().
 
   // Start by assuming that intra mode is best.
   *best_mv = kZeroMv;
@@ -859,8 +857,7 @@ static int firstpass_inter_prediction(
     xd->mi[0]->ref_frame[1] = NONE_FRAME;
 
     if (fp_sf->disable_recon == 0) {
-      av1_enc_build_inter_predictor(cm, xd, unit_row * unit_scale,
-                                    unit_col * unit_scale, NULL, bsize,
+      av1_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
                                     AOM_PLANE_Y, AOM_PLANE_Y);
       av1_encode_sby_pass1(cpi, x, bsize);
     }
@@ -1220,7 +1217,6 @@ void av1_first_pass_row(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     x->plane[i].dqcoeff = ctx->dqcoeff[i];
   }
 
-  const int src_y_stride = cpi->source->y_stride;
   const int recon_y_stride = this_frame->y_stride;
   const int recon_uv_stride = this_frame->uv_stride;
   const int uv_mb_width =
@@ -1235,8 +1231,6 @@ void av1_first_pass_row(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   xd->up_available = (unit_row_in_tile != 0);
   int recon_yoffset = (unit_row * recon_y_stride * fp_block_size_height) +
                       (unit_col_start * fp_block_size_width);
-  int src_yoffset = (unit_row * src_y_stride * fp_block_size_height) +
-                    (unit_col_start * fp_block_size_width);
   int recon_uvoffset = (unit_row * recon_uv_stride * uv_mb_height) +
                        (unit_col_start * uv_mb_width);
 
@@ -1279,9 +1273,8 @@ void av1_first_pass_row(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     if (!frame_is_intra_only(cm)) {
       const int this_inter_error = firstpass_inter_prediction(
           cpi, td, last_frame, golden_frame, last2_frame, unit_row, unit_col,
-          recon_yoffset, recon_uvoffset, src_yoffset, fp_block_size,
-          this_intra_error, raw_motion_err_counts, raw_motion_err_list,
-          best_ref_mv, &best_ref_mv, &last_mv, mb_stats);
+          fp_block_size, this_intra_error, raw_motion_err_counts,
+          raw_motion_err_list, best_ref_mv, &best_ref_mv, &last_mv, mb_stats);
       if (unit_col_in_tile == 0) {
         *first_top_mv = last_mv;
       }
@@ -1301,7 +1294,6 @@ void av1_first_pass_row(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     }
 
     recon_yoffset += fp_block_size_width;
-    src_yoffset += fp_block_size_width;
     recon_uvoffset += uv_mb_width;
     mb_stats++;
 

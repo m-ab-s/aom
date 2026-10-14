@@ -308,11 +308,11 @@ static uint32_t motion_estimation(AV1_COMP *cpi, MACROBLOCK *x,
   step_param = tpl_sf->reduce_first_step_size;
   step_param = AOMMIN(step_param, MAX_MVSEARCH_STEPS - 2);
 
+  // The reference may be a reconstructed frame whose stride matches neither
+  // the source nor the lookahead buffers, e.g. after the frame border size
+  // changed mid-stream.
   const search_site_config *search_site_cfg =
-      cpi->mv_search_params.search_site_cfg[SS_CFG_SRC];
-  if (search_site_cfg->stride != ref_stride)
-    search_site_cfg = cpi->mv_search_params.search_site_cfg[SS_CFG_LOOKAHEAD];
-  assert(search_site_cfg->stride == ref_stride);
+      av1_get_search_site_config(cpi, x, tpl_sf->search_method);
 
   FULLPEL_MOTION_SEARCH_PARAMS full_ms_params;
   av1_make_default_fullpel_ms_params(&full_ms_params, cpi, x, bsize, &center_mv,
@@ -1708,18 +1708,29 @@ static inline int init_gop_frames_for_tpl(
       tpl_data->tpl_frame[-i - 1].rec_picture = NULL;
       tpl_data->tpl_frame[-i - 1].frame_display_index = 0;
     } else {
-      if (cm->ref_frame_map[i]->display_order_hint ==
-          tpl_data->prev_gop_arf_disp_order) {
-        tpl_data->tpl_frame[-i - 1].gf_picture = &tpl_data->prev_gop_arf_src;
-        tpl_data->tpl_frame[-i - 1].rec_picture =
-            &tpl_data->prev_gop_arf_tpl_recon;
-        has_prev_arf = 1;
-      } else {
-        tpl_data->tpl_frame[-i - 1].gf_picture = &cm->ref_frame_map[i]->buf;
-        tpl_data->tpl_frame[-i - 1].rec_picture = &cm->ref_frame_map[i]->buf;
+      const YV12_BUFFER_CONFIG *gf_picture = &cm->ref_frame_map[i]->buf;
+      YV12_BUFFER_CONFIG *rec_picture = &cm->ref_frame_map[i]->buf;
+      const bool is_prev_arf = cm->ref_frame_map[i]->display_order_hint ==
+                               tpl_data->prev_gop_arf_disp_order;
+      if (is_prev_arf) {
+        gf_picture = &tpl_data->prev_gop_arf_src;
+        rec_picture = &tpl_data->prev_gop_arf_tpl_recon;
       }
-      tpl_data->tpl_frame[-i - 1].frame_display_index =
-          cm->ref_frame_map[i]->display_order_hint;
+      // TPL assumes unscaled references matching the current frame dimensions.
+      if (gf_picture->y_crop_width == cm->width &&
+          gf_picture->y_crop_height == cm->height &&
+          rec_picture->y_crop_width == cm->width &&
+          rec_picture->y_crop_height == cm->height) {
+        tpl_data->tpl_frame[-i - 1].gf_picture = gf_picture;
+        tpl_data->tpl_frame[-i - 1].rec_picture = rec_picture;
+        tpl_data->tpl_frame[-i - 1].frame_display_index =
+            cm->ref_frame_map[i]->display_order_hint;
+        if (is_prev_arf) has_prev_arf = 1;
+      } else {
+        tpl_data->tpl_frame[-i - 1].gf_picture = NULL;
+        tpl_data->tpl_frame[-i - 1].rec_picture = NULL;
+        tpl_data->tpl_frame[-i - 1].frame_display_index = 0;
+      }
     }
 
     ref_picture_map[i] = -i - 1;
