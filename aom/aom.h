@@ -52,12 +52,22 @@ enum aom_com_control_id {
 
   /*!\brief Codec control function to write a frame into a reference buffer
    *
+   * The input image must match the reference frame buffer's 8-aligned
+   * dimensions, chroma subsampling, and bit-depth format (for example,
+   * allocated with aom_img_alloc_with_border() using size_align = 8). When
+   * use_external_ref is set (decoder only), the image must also match the
+   * reference buffer's strides and allocated border size.
+   *
    * av1_ref_frame_t* parameter
    */
   AV1_SET_REFERENCE = 231,
 
-  /*!\brief Codec control function to get a copy of reference frame from the
-   * decoder
+  /*!\brief Codec control function to get a copy of a reference frame
+   *
+   * The destination image must match the reference frame buffer's 8-aligned
+   * dimensions, chroma subsampling, and bit-depth format. Only the active
+   * planes are copied; any border area around the destination image is left
+   * untouched.
    *
    * av1_ref_frame_t* parameter
    */
@@ -70,6 +80,12 @@ enum aom_com_control_id {
   AV1_GET_NEW_FRAME_IMAGE = 233,
 
   /*!\brief Codec control function to copy the new frame to an external buffer
+   *
+   * The destination image must match the internal frame buffer's 8-aligned
+   * dimensions, chroma subsampling, bit-depth format, strides, and allocated
+   * border size (for example, allocated with aom_img_alloc_with_border()).
+   * Unlike AV1_COPY_REFERENCE, this control also extends the destination
+   * image's borders so it can be reused as an external reference buffer.
    *
    * aom_image_t* parameter
    */

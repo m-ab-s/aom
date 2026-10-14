@@ -256,12 +256,6 @@ void av1_visit_palette(AV1Decoder *const pbi, MACROBLOCKD *const xd,
   }
 }
 
-static int equal_dimensions(const YV12_BUFFER_CONFIG *a,
-                            const YV12_BUFFER_CONFIG *b) {
-  return a->y_height == b->y_height && a->y_width == b->y_width &&
-         a->uv_height == b->uv_height && a->uv_width == b->uv_width;
-}
-
 aom_codec_err_t av1_copy_reference_dec(AV1Decoder *pbi, int idx,
                                        YV12_BUFFER_CONFIG *sd) {
   AV1_COMMON *cm = &pbi->common;
@@ -272,24 +266,16 @@ aom_codec_err_t av1_copy_reference_dec(AV1Decoder *pbi, int idx,
     aom_set_error(&pbi->error, AOM_CODEC_ERROR, "No reference frame");
     return pbi->error.error_code;
   }
-  if (!equal_dimensions(cfg, sd)) {
-    aom_set_error(&pbi->error, AOM_CODEC_ERROR, "Incorrect buffer dimensions");
+  if (!aom_yv12_same_size_and_format(cfg, sd, num_planes)) {
+    aom_set_error(&pbi->error, AOM_CODEC_ERROR,
+                  "Incorrect buffer dimensions or format");
     return pbi->error.error_code;
   }
 
-  aom_yv12_copy_frame(cfg, sd, num_planes);
+  // sd is the caller's image, which has no border to extend.
+  aom_yv12_copy_frame_planes(cfg, sd, num_planes);
 
   return AOM_CODEC_OK;
-}
-
-static int equal_dimensions_and_border(const YV12_BUFFER_CONFIG *a,
-                                       const YV12_BUFFER_CONFIG *b) {
-  return a->y_height == b->y_height && a->y_width == b->y_width &&
-         a->uv_height == b->uv_height && a->uv_width == b->uv_width &&
-         a->y_stride == b->y_stride && a->uv_stride == b->uv_stride &&
-         a->border == b->border &&
-         (a->flags & YV12_FLAG_HIGHBITDEPTH) ==
-             (b->flags & YV12_FLAG_HIGHBITDEPTH);
 }
 
 aom_codec_err_t av1_set_reference_dec(AV1_COMMON *cm, int idx,
@@ -306,26 +292,36 @@ aom_codec_err_t av1_set_reference_dec(AV1_COMMON *cm, int idx,
   }
 
   if (!use_external_ref) {
-    if (!equal_dimensions(ref_buf, sd)) {
+    if (!aom_yv12_same_size_and_format(ref_buf, sd, num_planes)) {
       aom_internal_error(cm->error, AOM_CODEC_ERROR,
-                         "Incorrect buffer dimensions");
+                         "Incorrect buffer dimensions or format");
+    }
+    if (ref_buf->use_external_reference_buffers) {
+      ref_buf->y_buffer = ref_buf->store_buf_adr[0];
+      ref_buf->u_buffer = ref_buf->store_buf_adr[1];
+      ref_buf->v_buffer = ref_buf->store_buf_adr[2];
+      ref_buf->use_external_reference_buffers = 0;
     }
     // Overwrite the reference frame buffer.
     aom_yv12_copy_frame(sd, ref_buf, num_planes);
   } else {
-    if (!equal_dimensions_and_border(ref_buf, sd)) {
+    if (!aom_yv12_same_dimensions_and_border(ref_buf, sd, num_planes)) {
       aom_internal_error(cm->error, AOM_CODEC_ERROR,
-                         "Incorrect buffer dimensions");
+                         "Incorrect buffer dimensions or format");
     }
     // Overwrite the reference frame buffer pointers.
     // Once we no longer need the external reference buffer, these pointers
     // are restored.
-    ref_buf->store_buf_adr[0] = ref_buf->y_buffer;
-    ref_buf->store_buf_adr[1] = ref_buf->u_buffer;
-    ref_buf->store_buf_adr[2] = ref_buf->v_buffer;
+    if (!ref_buf->use_external_reference_buffers) {
+      ref_buf->store_buf_adr[0] = ref_buf->y_buffer;
+      ref_buf->store_buf_adr[1] = ref_buf->u_buffer;
+      ref_buf->store_buf_adr[2] = ref_buf->v_buffer;
+    }
     ref_buf->y_buffer = sd->y_buffer;
-    ref_buf->u_buffer = sd->u_buffer;
-    ref_buf->v_buffer = sd->v_buffer;
+    if (num_planes > 1) {
+      ref_buf->u_buffer = sd->u_buffer;
+      ref_buf->v_buffer = sd->v_buffer;
+    }
     ref_buf->use_external_reference_buffers = 1;
   }
 
@@ -337,11 +333,16 @@ aom_codec_err_t av1_copy_new_frame_dec(AV1_COMMON *cm,
                                        YV12_BUFFER_CONFIG *sd) {
   const int num_planes = av1_num_planes(cm);
 
-  if (!equal_dimensions_and_border(new_frame, sd)) {
-    aom_set_error(cm->error, AOM_CODEC_ERROR, "Incorrect buffer dimensions");
+  if (!aom_yv12_same_dimensions_and_border(new_frame, sd, num_planes)) {
+    aom_set_error(cm->error, AOM_CODEC_ERROR,
+                  "Incorrect buffer dimensions or format");
     return cm->error->error_code;
   }
 
+  sd->y_crop_width = new_frame->y_crop_width;
+  sd->y_crop_height = new_frame->y_crop_height;
+  sd->uv_crop_width = new_frame->uv_crop_width;
+  sd->uv_crop_height = new_frame->uv_crop_height;
   aom_yv12_copy_frame(new_frame, sd, num_planes);
 
   return AOM_CODEC_OK;

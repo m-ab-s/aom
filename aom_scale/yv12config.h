@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "config/aom_config.h"
 
@@ -214,6 +215,48 @@ int aom_copy_metadata_to_frame_buffer(YV12_BUFFER_CONFIG *ybf,
  */
 static inline int aom_calc_y_stride(int aligned_width, int border) {
   return ((aligned_width + 2 * border) + 31) & ~31;
+}
+
+/*!\brief Checks that two frames can be copied into each other.
+ *
+ * Returns 1 if the frames have the same plane sizes and sample format, and
+ * valid non-null plane buffers and strides for \p num_planes planes, so that
+ * aom_yv12_copy_frame() or aom_yv12_copy_frame_planes() can copy one into the
+ * other.
+ */
+static inline int aom_yv12_same_size_and_format(const YV12_BUFFER_CONFIG *a,
+                                                const YV12_BUFFER_CONFIG *b,
+                                                int num_planes) {
+  if (a->y_width != b->y_width || a->y_height != b->y_height ||
+      (a->flags & YV12_FLAG_HIGHBITDEPTH) !=
+          (b->flags & YV12_FLAG_HIGHBITDEPTH)) {
+    return 0;
+  }
+  if (a->y_buffer == NULL || b->y_buffer == NULL || a->y_stride < a->y_width ||
+      b->y_stride < b->y_width) {
+    return 0;
+  }
+  if (num_planes > 1 &&
+      (a->uv_width != b->uv_width || a->uv_height != b->uv_height ||
+       a->u_buffer == NULL || a->v_buffer == NULL || b->u_buffer == NULL ||
+       b->v_buffer == NULL || a->uv_stride < a->uv_width ||
+       b->uv_stride < b->uv_width)) {
+    return 0;
+  }
+  return 1;
+}
+
+/*!\brief Checks that two frames match in size, format, strides, and border.
+ *
+ * Returns 1 if aom_yv12_same_size_and_format() holds and both frames have the
+ * same strides and border size.
+ */
+static inline int aom_yv12_same_dimensions_and_border(
+    const YV12_BUFFER_CONFIG *a, const YV12_BUFFER_CONFIG *b, int num_planes) {
+  return aom_yv12_same_size_and_format(a, b, num_planes) &&
+         a->y_stride == b->y_stride &&
+         (num_planes <= 1 || a->uv_stride == b->uv_stride) &&
+         a->border == b->border;
 }
 
 #ifdef __cplusplus

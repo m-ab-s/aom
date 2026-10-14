@@ -893,16 +893,6 @@ static inline void restore_extra_coding_context(AV1_COMP *cpi) {
   cpi->frame_index_set = cc->frame_index_set;
 }
 
-static inline int equal_dimensions_and_border(const YV12_BUFFER_CONFIG *a,
-                                              const YV12_BUFFER_CONFIG *b) {
-  return a->y_height == b->y_height && a->y_width == b->y_width &&
-         a->uv_height == b->uv_height && a->uv_width == b->uv_width &&
-         a->y_stride == b->y_stride && a->uv_stride == b->uv_stride &&
-         a->border == b->border &&
-         (a->flags & YV12_FLAG_HIGHBITDEPTH) ==
-             (b->flags & YV12_FLAG_HIGHBITDEPTH);
-}
-
 static inline int update_entropy(bool *ext_refresh_frame_context,
                                  bool *ext_refresh_frame_context_pending,
                                  bool update) {

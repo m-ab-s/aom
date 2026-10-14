@@ -1947,24 +1947,23 @@ int av1_copy_reference_enc(AV1_COMP *cpi, int idx, YV12_BUFFER_CONFIG *sd) {
   AV1_COMMON *const cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
   YV12_BUFFER_CONFIG *cfg = get_ref_frame(cm, idx);
-  if (cfg) {
-    aom_yv12_copy_frame(cfg, sd, num_planes);
-    return 0;
-  } else {
+  if (cfg == NULL || !aom_yv12_same_size_and_format(cfg, sd, num_planes)) {
     return -1;
   }
+  // sd is the caller's image, which has no border to extend.
+  aom_yv12_copy_frame_planes(cfg, sd, num_planes);
+  return 0;
 }
 
 int av1_set_reference_enc(AV1_COMP *cpi, int idx, YV12_BUFFER_CONFIG *sd) {
   AV1_COMMON *const cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
   YV12_BUFFER_CONFIG *cfg = get_ref_frame(cm, idx);
-  if (cfg) {
-    aom_yv12_copy_frame(sd, cfg, num_planes);
-    return 0;
-  } else {
+  if (cfg == NULL || !aom_yv12_same_size_and_format(cfg, sd, num_planes)) {
     return -1;
   }
+  aom_yv12_copy_frame(sd, cfg, num_planes);
+  return 0;
 }
 
 #ifdef OUTPUT_YUV_REC
@@ -6022,13 +6021,19 @@ aom_codec_err_t av1_copy_new_frame_enc(AV1_COMMON *cm,
                                        YV12_BUFFER_CONFIG *new_frame,
                                        YV12_BUFFER_CONFIG *sd) {
   const int num_planes = av1_num_planes(cm);
-  if (!equal_dimensions_and_border(new_frame, sd))
-    aom_internal_error(cm->error, AOM_CODEC_ERROR,
-                       "Incorrect buffer dimensions");
-  else
-    aom_yv12_copy_frame(new_frame, sd, num_planes);
+  if (!aom_yv12_same_dimensions_and_border(new_frame, sd, num_planes)) {
+    aom_set_error(cm->error, AOM_CODEC_ERROR,
+                  "Incorrect buffer dimensions or format");
+    return cm->error->error_code;
+  }
 
-  return cm->error->error_code;
+  sd->y_crop_width = new_frame->y_crop_width;
+  sd->y_crop_height = new_frame->y_crop_height;
+  sd->uv_crop_width = new_frame->uv_crop_width;
+  sd->uv_crop_height = new_frame->uv_crop_height;
+  aom_yv12_copy_frame(new_frame, sd, num_planes);
+
+  return AOM_CODEC_OK;
 }
 
 int av1_set_internal_size(AV1EncoderConfig *const oxcf,

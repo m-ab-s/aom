@@ -3708,6 +3708,682 @@ TEST(EncodeAPI, Buganizer504317456) {
 }
 #endif  // !CONFIG_REALTIME_ONLY
 
+// With internal resizing the reference frames are smaller than the configured
+// frame size, so a configured-size image does not match them and must be
+// rejected by AV1_SET_REFERENCE and AV1_COPY_REFERENCE.
+TEST(EncodeAPI, SetReferenceRejectsMismatchedSize) {
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = 1280;
+  cfg.g_h = 720;
+  cfg.g_lag_in_frames = 0;
+  cfg.rc_resize_mode = 1;  // RESIZE_FIXED
+  cfg.rc_resize_denominator = 16;
+  cfg.rc_resize_kf_denominator = 16;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, cfg.g_w, cfg.g_h, 1);
+  ASSERT_NE(img, nullptr);
+  FillImage(img, 128);
+  ASSERT_EQ(aom_codec_encode(&enc, img, 0, 1, 0), AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (aom_codec_get_cx_data(&enc, &iter) != nullptr) {
+  }
+
+  av1_ref_frame_t ref;
+  ref.idx = 0;
+  ref.use_external_ref = 0;
+  ref.img = *img;
+  EXPECT_EQ(aom_codec_control(&enc, AV1_SET_REFERENCE, &ref), AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&enc, AV1_COPY_REFERENCE, &ref), AOM_CODEC_ERROR);
+
+  aom_img_free(img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+// AV1_COPY_REFERENCE copies into the caller's image, which has no border
+// around its planes even when its stride is larger than its width.
+TEST(EncodeAPI, CopyReferenceToImageWithWideStride) {
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = 1288;
+  cfg.g_h = 720;
+  cfg.g_lag_in_frames = 0;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  // A stride alignment of 64 gives a stride of 1344 for a width of 1288.
+  aom_image_t *img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, cfg.g_w, cfg.g_h, 64);
+  ASSERT_NE(img, nullptr);
+  FillImage(img, 128);
+  ASSERT_EQ(aom_codec_encode(&enc, img, 0, 1, 0), AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (aom_codec_get_cx_data(&enc, &iter) != nullptr) {
+  }
+
+  av1_ref_frame_t ref;
+  ref.idx = 0;
+  ref.use_external_ref = 0;
+  ref.img = *img;
+  EXPECT_EQ(aom_codec_control(&enc, AV1_COPY_REFERENCE, &ref), AOM_CODEC_OK);
+
+  aom_img_free(img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+#if CONFIG_AV1_DECODER
+// Decoder AV1_COPY_REFERENCE must not extend borders past a small allocated
+// border, must copy the active pixels accurately, and must reject non-planar
+// formats such as NV12.
+TEST(EncodeAPI, DecoderCopyReferenceBorderAndPixels) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *src =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32);
+  ASSERT_NE(src, nullptr);
+  for (int p = 0; p < 3; ++p) {
+    const int h = p == 0 ? kHeight : kHeight / 2;
+    const int w = p == 0 ? kWidth : kWidth / 2;
+    for (int r = 0; r < h; ++r) {
+      uint8_t *row = src->planes[p] + r * src->stride[p];
+      for (int c = 0; c < w; ++c) {
+        row[c] = static_cast<uint8_t>((r * 7 + c * 13 + p * 41) & 0xff);
+      }
+    }
+  }
+  ASSERT_EQ(aom_codec_encode(&enc, src, 0, 1, 0), AOM_CODEC_OK);
+
+  // Decode to 8-bit buffers even when FORCE_HIGHBITDEPTH_DECODING is on.
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.allow_lowbitdepth = 1;
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  aom_codec_iter_t dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+
+  // Stride alignment 32 with border 1 produces stride 96, which would trick
+  // stride-only border estimation into extending 16 pixels past the 1-pixel
+  // border.
+  aom_image_t *dst = aom_img_alloc_with_border(nullptr, AOM_IMG_FMT_I420,
+                                               kWidth, kHeight, 32, 1, 1);
+  ASSERT_NE(dst, nullptr);
+  av1_ref_frame_t ref = {};
+  ref.idx = 0;
+  ref.img = *dst;
+  ASSERT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &ref), AOM_CODEC_OK);
+
+  av1_ref_frame_t expected_ref = {};
+  expected_ref.idx = 0;
+  ASSERT_EQ(aom_codec_control(&dec, AV1_GET_REFERENCE, &expected_ref),
+            AOM_CODEC_OK);
+  for (int p = 0; p < 3; ++p) {
+    const int h = p == 0 ? kHeight : kHeight / 2;
+    const int w = p == 0 ? kWidth : kWidth / 2;
+    for (int r = 0; r < h; ++r) {
+      EXPECT_EQ(
+          memcmp(dst->planes[p] + r * dst->stride[p],
+                 expected_ref.img.planes[p] + r * expected_ref.img.stride[p],
+                 w),
+          0)
+          << "Mismatch on plane " << p << " row " << r;
+    }
+  }
+
+  // Non-planar NV12 has NULL V plane and must be rejected.
+  aom_image_t *nv12 =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_NV12, kWidth, kHeight, 32);
+  ASSERT_NE(nv12, nullptr);
+  av1_ref_frame_t nv12_ref = {};
+  nv12_ref.idx = 0;
+  nv12_ref.img = *nv12;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &nv12_ref),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &nv12_ref),
+            AOM_CODEC_ERROR);
+
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  aom_img_free(nv12);
+  aom_img_free(dst);
+  aom_img_free(src);
+}
+
+TEST(EncodeAPI, CopyReferenceRejectsMismatchedUVStrides) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *src =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 128);
+  ASSERT_NE(src, nullptr);
+  FillImage(src, 128);
+  ASSERT_EQ(aom_codec_encode(&enc, src, 0, 1, 0), AOM_CODEC_OK);
+
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.allow_lowbitdepth = 1;
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  aom_codec_iter_t dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+
+  // Plane U has stride 64, while plane V only has space for stride 32.
+  std::vector<uint8_t> small_v((kHeight / 2) * (kWidth / 2), 96);
+  av1_ref_frame_t bad_uv = {};
+  bad_uv.idx = 0;
+  bad_uv.img = *src;
+  bad_uv.img.planes[AOM_PLANE_V] = small_v.data();
+  bad_uv.img.stride[AOM_PLANE_V] = kWidth / 2;
+  ASSERT_LT(bad_uv.img.stride[AOM_PLANE_V], bad_uv.img.stride[AOM_PLANE_U]);
+
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &bad_uv),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &bad_uv),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&enc, AV1_COPY_REFERENCE, &bad_uv),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&enc, AV1_SET_REFERENCE, &bad_uv),
+            AOM_CODEC_ERROR);
+
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  aom_img_free(src);
+}
+
+TEST(EncodeAPI, ReferenceControlsRejectInvalidChromaShift) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *src =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32);
+  ASSERT_NE(src, nullptr);
+  FillImage(src, 128);
+  ASSERT_EQ(aom_codec_encode(&enc, src, 0, 1, 0), AOM_CODEC_OK);
+
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.allow_lowbitdepth = 1;
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  aom_codec_iter_t dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+
+  av1_ref_frame_t bad_shift = {};
+  bad_shift.idx = 0;
+  bad_shift.img = *src;
+  bad_shift.img.x_chroma_shift = 32;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &bad_shift),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &bad_shift),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_NEW_FRAME_IMAGE, &bad_shift.img),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_encode(&enc, &bad_shift.img, 1, 1, 0),
+            AOM_CODEC_INVALID_PARAM);
+
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  aom_img_free(src);
+}
+
+TEST(EncodeAPI, MonochromeYOnlyReferenceAndCopyNewFrame) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+  constexpr int kBorder = 64;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  cfg.monochrome = 1;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *src =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32);
+  ASSERT_NE(src, nullptr);
+  FillImage(src, 111);
+  ASSERT_EQ(aom_codec_encode(&enc, src, 0, 1, 0), AOM_CODEC_OK);
+
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.allow_lowbitdepth = 1;
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  aom_codec_iter_t dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+
+  constexpr int kStride = kWidth + 2 * kBorder;
+  std::vector<uint8_t> y_buf((kHeight + 2 * kBorder) * kStride, 0);
+  aom_image_t y_only = {};
+  y_only.fmt = AOM_IMG_FMT_I420;
+  y_only.bit_depth = 8;
+  y_only.monochrome = 1;
+  y_only.w = kWidth;
+  y_only.h = kHeight;
+  y_only.d_w = kWidth;
+  y_only.d_h = kHeight;
+  y_only.x_chroma_shift = 1;
+  y_only.y_chroma_shift = 1;
+  y_only.img_data = y_buf.data();
+  y_only.sz = y_buf.size();
+  y_only.planes[AOM_PLANE_Y] = y_buf.data() + kBorder * kStride + kBorder;
+  y_only.stride[AOM_PLANE_Y] = kStride;
+
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_NEW_FRAME_IMAGE, &y_only),
+            AOM_CODEC_OK);
+
+  av1_ref_frame_t ref = {};
+  ref.idx = 0;
+  ref.img = y_only;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &ref), AOM_CODEC_OK);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &ref), AOM_CODEC_OK);
+  ref.use_external_ref = 1;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &ref), AOM_CODEC_OK);
+
+  av1_ref_frame_t got_ref = {};
+  got_ref.idx = 0;
+  ASSERT_EQ(aom_codec_control(&dec, AV1_GET_REFERENCE, &got_ref), AOM_CODEC_OK);
+  EXPECT_EQ(got_ref.img.planes[AOM_PLANE_Y], y_only.planes[AOM_PLANE_Y]);
+  EXPECT_NE(got_ref.img.planes[AOM_PLANE_U], nullptr);
+  EXPECT_NE(got_ref.img.planes[AOM_PLANE_V], nullptr);
+
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  aom_img_free(src);
+}
+
+// AV1_COPY_NEW_FRAME_IMAGE and external AV1_SET_REFERENCE must verify that the
+// destination image actually has enough allocated border memory, rather than
+// inferring the border from stride alone.
+TEST(EncodeAPI, CopyNewFrameImageRejectsInsufficientBorder) {
+  auto check_planes_equal = [](const aom_image_t &a, const aom_image_t &b,
+                               int width, int height) {
+    for (int p = 0; p < 3; ++p) {
+      const int h = p == 0 ? height : height / 2;
+      const int w = p == 0 ? width : width / 2;
+      for (int r = 0; r < h; ++r) {
+        EXPECT_EQ(memcmp(a.planes[p] + r * a.stride[p],
+                         b.planes[p] + r * b.stride[p], w),
+                  0)
+            << "Mismatch on plane " << p << " row " << r;
+      }
+    }
+  };
+
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *src =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32);
+  ASSERT_NE(src, nullptr);
+  for (int p = 0; p < 3; ++p) {
+    const int h = p == 0 ? kHeight : kHeight / 2;
+    const int w = p == 0 ? kWidth : kWidth / 2;
+    for (int r = 0; r < h; ++r) {
+      uint8_t *row = src->planes[p] + r * src->stride[p];
+      for (int c = 0; c < w; ++c) {
+        row[c] = static_cast<uint8_t>((r * 5 + c * 11 + p * 29) & 0xff);
+      }
+    }
+  }
+  ASSERT_EQ(aom_codec_encode(&enc, src, 0, 1, 0), AOM_CODEC_OK);
+
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.allow_lowbitdepth = 1;
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  aom_codec_iter_t dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+
+  // Border 49 with stride align 32 gives stride 192 (matching border 64), but
+  // only 49 pixels of actual border.
+  aom_image_t *short_dec_img = aom_img_alloc_with_border(
+      nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32, 8, 49);
+  ASSERT_NE(short_dec_img, nullptr);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_NEW_FRAME_IMAGE, short_dec_img),
+            AOM_CODEC_ERROR);
+  av1_ref_frame_t short_ext_ref = {};
+  short_ext_ref.idx = 0;
+  short_ext_ref.use_external_ref = 1;
+  short_ext_ref.img = *short_dec_img;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &short_ext_ref),
+            AOM_CODEC_ERROR);
+
+  // Matching decoder border (64) must succeed and copy pixels accurately.
+  aom_image_t *valid_dec_img = aom_img_alloc_with_border(
+      nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32, 8, 64);
+  ASSERT_NE(valid_dec_img, nullptr);
+  ASSERT_EQ(aom_codec_control(&dec, AV1_COPY_NEW_FRAME_IMAGE, valid_dec_img),
+            AOM_CODEC_OK);
+  aom_image_t dec_new = {};
+  ASSERT_EQ(aom_codec_control(&dec, AV1_GET_NEW_FRAME_IMAGE, &dec_new),
+            AOM_CODEC_OK);
+  check_planes_equal(*valid_dec_img, dec_new, kWidth, kHeight);
+  av1_ref_frame_t valid_ext_ref = {};
+  valid_ext_ref.idx = 0;
+  valid_ext_ref.use_external_ref = 1;
+  valid_ext_ref.img = *valid_dec_img;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &valid_ext_ref),
+            AOM_CODEC_OK);
+
+  // Encoder AV1_COPY_NEW_FRAME_IMAGE: border (enc_border - 15) has the same
+  // 32-byte-aligned stride as enc_border, so it must be rejected.
+  aom_image_t enc_new = {};
+  ASSERT_EQ(aom_codec_control(&enc, AV1_GET_NEW_FRAME_IMAGE, &enc_new),
+            AOM_CODEC_OK);
+  const int enc_border = (enc_new.stride[AOM_PLANE_Y] - kWidth) / 2;
+  ASSERT_GE(enc_border, 32);
+  aom_image_t *short_enc_img = aom_img_alloc_with_border(
+      nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32, 8, enc_border - 15);
+  ASSERT_NE(short_enc_img, nullptr);
+  EXPECT_EQ(aom_codec_control(&enc, AV1_COPY_NEW_FRAME_IMAGE, short_enc_img),
+            AOM_CODEC_ERROR);
+
+  aom_image_t *valid_enc_img = aom_img_alloc_with_border(
+      nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32, 8, enc_border);
+  ASSERT_NE(valid_enc_img, nullptr);
+  ASSERT_EQ(aom_codec_control(&enc, AV1_COPY_NEW_FRAME_IMAGE, valid_enc_img),
+            AOM_CODEC_OK);
+  check_planes_equal(*valid_enc_img, enc_new, kWidth, kHeight);
+
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  aom_img_free(valid_enc_img);
+  aom_img_free(short_enc_img);
+  aom_img_free(valid_dec_img);
+  aom_img_free(short_dec_img);
+  aom_img_free(src);
+
+  // An image with border 0 whose stride alignment matches the bordered frame
+  // stride (128 + 2*64 = 256) must also be rejected.
+  constexpr int kWideW = 128;
+  constexpr int kWideH = 128;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWideW;
+  cfg.g_h = kWideH;
+  cfg.g_lag_in_frames = 0;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *wide_img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWideW, kWideH, 256);
+  ASSERT_NE(wide_img, nullptr);
+  FillImage(wide_img, 128);
+  ASSERT_EQ(aom_codec_encode(&enc, wide_img, 0, 1, 0), AOM_CODEC_OK);
+
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_NEW_FRAME_IMAGE, wide_img),
+            AOM_CODEC_ERROR);
+
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  aom_img_free(wide_img);
+}
+#endif  // CONFIG_AV1_DECODER
+
+#if CONFIG_AV1_DECODER && CONFIG_AV1_HIGHBITDEPTH
+// The bit depth of the decoder's reference frames comes from the stream, so
+// AV1_COPY_REFERENCE and AV1_SET_REFERENCE must reject an 8-bit image when the
+// stream is 10-bit.
+TEST(EncodeAPI, DecoderCopyReferenceRejectsBitDepthMismatch) {
+  constexpr int kWidth = 320;
+  constexpr int kHeight = 192;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_bit_depth = AOM_BITS_10;
+  cfg.g_input_bit_depth = 10;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, AOM_CODEC_USE_HIGHBITDEPTH),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *img16 =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I42016, kWidth, kHeight, 32);
+  ASSERT_NE(img16, nullptr);
+  for (int p = 0; p < 3; ++p) {
+    const int h = p == 0 ? kHeight : kHeight / 2;
+    const int w = p == 0 ? kWidth : kWidth / 2;
+    for (int r = 0; r < h; ++r) {
+      uint16_t *row =
+          reinterpret_cast<uint16_t *>(img16->planes[p] + r * img16->stride[p]);
+      for (int c = 0; c < w; ++c) row[c] = 512;
+    }
+  }
+  ASSERT_EQ(aom_codec_encode(&enc, img16, 0, 1, 0), AOM_CODEC_OK);
+
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), nullptr, 0),
+            AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  aom_codec_iter_t dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+
+  aom_image_t *img8 =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32);
+  ASSERT_NE(img8, nullptr);
+  av1_ref_frame_t ref;
+  ref.idx = 0;
+  ref.use_external_ref = 0;
+  ref.img = *img8;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &ref), AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &ref), AOM_CODEC_ERROR);
+
+  aom_img_free(img8);
+  aom_img_free(img16);
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, ReferenceControlsRejectMisalignedHbd) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+  constexpr int kBorder = 64;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_bit_depth = AOM_BITS_10;
+  cfg.g_input_bit_depth = 10;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, AOM_CODEC_USE_HIGHBITDEPTH),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *valid_hbd = aom_img_alloc_with_border(
+      nullptr, AOM_IMG_FMT_I42016, kWidth, kHeight, 32, 8, kBorder);
+  ASSERT_NE(valid_hbd, nullptr);
+  valid_hbd->bit_depth = 10;
+  for (int p = 0; p < 3; ++p) {
+    const int h = p == 0 ? kHeight : kHeight / 2;
+    const int w = p == 0 ? kWidth : kWidth / 2;
+    for (int r = 0; r < h; ++r) {
+      uint16_t *row = reinterpret_cast<uint16_t *>(valid_hbd->planes[p] +
+                                                   r * valid_hbd->stride[p]);
+      for (int c = 0; c < w; ++c) row[c] = 512;
+    }
+  }
+  ASSERT_EQ(aom_codec_encode(&enc, valid_hbd, 0, 1, 0), AOM_CODEC_OK);
+
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), nullptr, 0),
+            AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    ASSERT_EQ(aom_codec_decode(
+                  &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz, nullptr),
+              AOM_CODEC_OK);
+  }
+  aom_codec_iter_t dec_iter = nullptr;
+  ASSERT_NE(aom_codec_get_frame(&dec, &dec_iter), nullptr);
+
+  // Relocate the bordered HBD image to an odd base address preceded by a canary
+  // byte (0xab); truncating bit 0 would write into odd_base[-1].
+  std::vector<uint8_t> odd_storage(valid_hbd->sz + 3, 0xab);
+  uint8_t *odd_base =
+      odd_storage.data() +
+      ((reinterpret_cast<uintptr_t>(odd_storage.data()) & 1) ? 2 : 1);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(odd_base) & 1u, 1u);
+  aom_image_t misaligned = *valid_hbd;
+  misaligned.img_data = odd_base;
+  for (int p = 0; p < 3; ++p) {
+    misaligned.planes[p] =
+        odd_base + (valid_hbd->planes[p] - valid_hbd->img_data);
+  }
+
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_NEW_FRAME_IMAGE, &misaligned),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(odd_base[-1], 0xab);
+
+  std::fill(odd_storage.begin(), odd_storage.end(), 0xab);
+  av1_ref_frame_t ref = {};
+  ref.idx = 0;
+  ref.img = misaligned;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &ref), AOM_CODEC_ERROR);
+  EXPECT_EQ(misaligned.planes[AOM_PLANE_Y][-1], 0xab);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &ref), AOM_CODEC_ERROR);
+  ref.use_external_ref = 1;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &ref), AOM_CODEC_ERROR);
+
+  // Also reject odd byte strides on HBD images.
+  av1_ref_frame_t odd_stride = {};
+  odd_stride.idx = 0;
+  odd_stride.img = *valid_hbd;
+  odd_stride.img.stride[AOM_PLANE_Y] += 1;
+  EXPECT_EQ(aom_codec_control(&dec, AV1_COPY_REFERENCE, &odd_stride),
+            AOM_CODEC_ERROR);
+  EXPECT_EQ(aom_codec_control(&dec, AV1_SET_REFERENCE, &odd_stride),
+            AOM_CODEC_ERROR);
+
+  aom_img_free(valid_hbd);
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+#endif  // CONFIG_AV1_DECODER && CONFIG_AV1_HIGHBITDEPTH
+
 // Test for issue: 505976409.
 TEST(EncodeAPI, SvcSourceLastTL0Uninitialized) {
   aom_codec_iface_t *iface = aom_codec_av1_cx();
