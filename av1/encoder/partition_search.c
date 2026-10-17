@@ -414,9 +414,6 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
   MB_MODE_INFO *mbmi = mi_4x4[0];
   const int seg_skip =
       segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_SKIP);
-  const int mis = cm->mi_params.mi_stride;
-  const int mi_width = mi_size_wide[bsize];
-  const int mi_height = mi_size_high[bsize];
   const int is_inter = is_inter_block(mbmi);
 
   // Initialize tx_mode and tx_size_search_method
@@ -546,7 +543,6 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
       }
       assert(IMPLIES(is_rect_tx(mbmi->tx_size), is_rect_tx_allowed(xd, mbmi)));
     } else {
-      int i, j;
       TX_SIZE intra_tx_size;
       // The new intra coding scheme requires no change of transform size
       if (is_inter) {
@@ -560,11 +556,16 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
         intra_tx_size = mbmi->tx_size;
       }
 
-      const int cols = AOMMIN(cm->mi_params.mi_cols - mi_col, mi_width);
-      const int rows = AOMMIN(cm->mi_params.mi_rows - mi_row, mi_height);
-      for (j = 0; j < rows; j++) {
-        for (i = 0; i < cols; i++) mi_4x4[mis * j + i]->tx_size = intra_tx_size;
-      }
+      // av1_update_state() points every mi unit of the block to mbmi.
+#ifndef NDEBUG
+      const CommonModeInfoParams *const mi_params = &cm->mi_params;
+      const int last_row =
+          AOMMIN(mi_params->mi_rows - mi_row, mi_size_high[bsize]) - 1;
+      const int last_col =
+          AOMMIN(mi_params->mi_cols - mi_col, mi_size_wide[bsize]) - 1;
+      assert(mi_4x4[last_row * mi_params->mi_stride + last_col] == mbmi);
+#endif  // NDEBUG
+      mbmi->tx_size = intra_tx_size;
 
       if (intra_tx_size != max_txsize_rect_lookup[bsize])
         ++x->txfm_search_info.txb_split_count;
