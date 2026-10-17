@@ -9,10 +9,13 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <limits.h>
 #include <stdlib.h>
+#include <algorithm>
 #include <ostream>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -21,6 +24,8 @@
 
 #include "aom_ports/aom_timer.h"
 #include "aom_ports/mem.h"
+#include "av1/encoder/encoder.h"
+#include "av1/encoder/mcomp.h"
 #include "test/acm_random.h"
 #include "test/register_state_check.h"
 #include "test/util.h"
@@ -730,6 +735,154 @@ TEST_P(VectorVarTest, DISABLED_Speed) {
   EXPECT_EQ(sum_c_var, sum_simd_var) << "Output mismatch \n";
 }
 
+constexpr int kVectorMaxValue = 510;
+
+enum class VectorFill { kRandom, kExtreme, kPeriodic };
+
+std::vector<int16_t> MakeVector(int size, VectorFill fill, ACMRandom *rnd) {
+  std::vector<int16_t> v(size);
+  for (int i = 0; i < size; ++i) {
+    switch (fill) {
+      case VectorFill::kRandom:
+        v[i] = static_cast<int16_t>(rnd->Rand16() % (kVectorMaxValue + 1));
+        break;
+      case VectorFill::kExtreme:
+        v[i] = static_cast<int16_t>((rnd->Rand16() & 1) * kVectorMaxValue);
+        break;
+      case VectorFill::kPeriodic:
+        v[i] = static_cast<int16_t>((i % 3) * 255);
+        break;
+    }
+  }
+  return v;
+}
+
+using VectorXcorrFunc = void (*)(const int16_t *ref, const int16_t *src,
+                                 int bwl, int32_t *xcorr);
+
+class VectorXcorrTest
+    : public ::testing::TestWithParam<std::tuple<int, VectorXcorrFunc>> {
+ protected:
+  void CheckOutput(const std::vector<int16_t> &ref,
+                   const std::vector<int16_t> &src) {
+    const int bwl = GET_PARAM(0);
+    int32_t ref_xcorr[16];
+    int32_t simd_xcorr[16];
+    aom_vector_xcorr_x16_c(ref.data(), src.data(), bwl, ref_xcorr);
+    API_REGISTER_STATE_CHECK(
+        GET_PARAM(1)(ref.data(), src.data(), bwl, simd_xcorr));
+    for (int i = 0; i < 16; ++i) {
+      ASSERT_EQ(ref_xcorr[i], simd_xcorr[i]) << "offset " << i;
+    }
+  }
+
+  // The last of the 16 offsets ends at the last element of ref.
+  int RefSize() const { return Width() + 15; }
+  int Width() const { return 4 << GET_PARAM(0); }
+
+  ACMRandom rnd_{ ACMRandom::DeterministicSeed() };
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(VectorXcorrTest);
+
+TEST_P(VectorXcorrTest, MaxValue) {
+  CheckOutput(std::vector<int16_t>(RefSize(), kVectorMaxValue),
+              std::vector<int16_t>(Width(), kVectorMaxValue));
+}
+
+TEST_P(VectorXcorrTest, Random) {
+  for (int i = 0; i < 1000; ++i) {
+    CheckOutput(MakeVector(RefSize(), VectorFill::kRandom, &rnd_),
+                MakeVector(Width(), VectorFill::kRandom, &rnd_));
+    CheckOutput(MakeVector(RefSize(), VectorFill::kExtreme, &rnd_),
+                MakeVector(Width(), VectorFill::kExtreme, &rnd_));
+  }
+}
+
+// Compares the full search in av1_vector_match() with a plain loop.
+class VectorMatchTest : public ::testing::TestWithParam<int> {
+ protected:
+  void CheckOutput(const std::vector<int16_t> &ref,
+                   const std::vector<int16_t> &src) {
+    const int bw = static_cast<int>(ref.size() - src.size());
+    int best_var = INT_MAX;
+    int best_offset = 0;
+    for (int d = 0; d <= bw; ++d) {
+      const int var = aom_vector_var_c(&ref[d], src.data(), GetParam());
+      if (var < best_var) {
+        best_var = var;
+        best_offset = d;
+      }
+    }
+
+    const int top = bw / 2;
+    int sad = -1;
+    const int offset = av1_vector_match(ref.data(), src.data(), GetParam(), top,
+                                        bw - top, /*full_search=*/1, &sad);
+    ASSERT_EQ(best_offset - top, offset) << "bw " << bw;
+    ASSERT_EQ(best_var, sad) << "bw " << bw;
+  }
+
+  int Width() const { return 4 << GetParam(); }
+
+  ACMRandom rnd_{ ACMRandom::DeterministicSeed() };
+};
+
+TEST_P(VectorMatchTest, FullSearch) {
+  for (int bw = 0; bw <= 2048; bw = bw < 64 ? bw + 1 : 2 * bw) {
+    for (VectorFill fill :
+         { VectorFill::kRandom, VectorFill::kExtreme, VectorFill::kPeriodic }) {
+      const std::vector<int16_t> ref = MakeVector(bw + Width(), fill, &rnd_);
+      CheckOutput(ref, MakeVector(Width(), fill, &rnd_));
+      // An exact copy of one position gives variance 0.
+      const int pos = rnd_.Rand16() % (bw + 1);
+      CheckOutput(ref, std::vector<int16_t>(ref.begin() + pos,
+                                            ref.begin() + pos + Width()));
+    }
+  }
+}
+
+TEST_P(VectorMatchTest, DISABLED_Speed) {
+  constexpr int kBw = 1024;
+  constexpr int kNumIter = 20000;
+  const std::vector<int16_t> ref =
+      MakeVector(kBw + Width(), VectorFill::kRandom, &rnd_);
+  const std::vector<int16_t> src =
+      MakeVector(Width(), VectorFill::kRandom, &rnd_);
+
+  int64_t loop_sum = 0;
+  aom_usec_timer loop_timer;
+  aom_usec_timer_start(&loop_timer);
+  for (int i = 0; i < kNumIter; ++i) {
+    int best_var = INT_MAX;
+    for (int d = 0; d <= kBw; ++d) {
+      best_var =
+          std::min(best_var, aom_vector_var(&ref[d], src.data(), GetParam()));
+    }
+    loop_sum += best_var;
+  }
+  aom_usec_timer_mark(&loop_timer);
+
+  int64_t match_sum = 0;
+  aom_usec_timer match_timer;
+  aom_usec_timer_start(&match_timer);
+  for (int i = 0; i < kNumIter; ++i) {
+    int sad;
+    av1_vector_match(ref.data(), src.data(), GetParam(), kBw / 2, kBw / 2,
+                     /*full_search=*/1, &sad);
+    match_sum += sad;
+  }
+  aom_usec_timer_mark(&match_timer);
+
+  EXPECT_EQ(loop_sum, match_sum);
+  const auto loop_time = aom_usec_timer_elapsed(&loop_timer);
+  const auto match_time = aom_usec_timer_elapsed(&match_timer);
+  printf("width %d: loop %d us, av1_vector_match %d us, gain %4.2f\n", Width(),
+         static_cast<int>(loop_time), static_cast<int>(match_time),
+         static_cast<double>(loop_time) / static_cast<double>(match_time));
+}
+
+INSTANTIATE_TEST_SUITE_P(Full, VectorMatchTest, ::testing::Range(2, 6));
+
 using std::make_tuple;
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1089,6 +1242,27 @@ INSTANTIATE_TEST_SUITE_P(
         SatdTestParam<SatdFunc>(256, &aom_satd_c, &aom_satd_avx512),
         SatdTestParam<SatdFunc>(1024, &aom_satd_c, &aom_satd_avx512)));
 #endif  // CONFIG_HIGHWAY && HAVE_AVX512
+
+#if HAVE_NEON
+INSTANTIATE_TEST_SUITE_P(
+    NEON, VectorXcorrTest,
+    ::testing::Combine(::testing::Range(2, 6),
+                       ::testing::Values(&aom_vector_xcorr_x16_neon)));
+#endif  // HAVE_NEON
+
+#if HAVE_SSE2
+INSTANTIATE_TEST_SUITE_P(
+    SSE2, VectorXcorrTest,
+    ::testing::Combine(::testing::Range(2, 6),
+                       ::testing::Values(&aom_vector_xcorr_x16_sse2)));
+#endif  // HAVE_SSE2
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, VectorXcorrTest,
+    ::testing::Combine(::testing::Range(2, 6),
+                       ::testing::Values(&aom_vector_xcorr_x16_avx2)));
+#endif  // HAVE_AVX2
 
 #if HAVE_SSE2
 INSTANTIATE_TEST_SUITE_P(

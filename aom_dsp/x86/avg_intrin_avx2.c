@@ -17,6 +17,7 @@
 #include "aom/aom_integer.h"
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/x86/bitdepth_conversion_avx2.h"
+#include "aom_dsp/x86/mem_sse2.h"
 #include "aom_dsp/x86/synonyms_avx2.h"
 #include "aom_ports/mem.h"
 
@@ -864,4 +865,35 @@ int aom_vector_var_avx2(const int16_t *ref, const int16_t *src, int bwl) {
     CALC_VAR_FROM_MEAN_SSE(mean, sse)
   }
   return var;
+}
+
+// ref: [0 - 510]
+// src: [0 - 510]
+// bwl: {2, 3, 4, 5}
+void aom_vector_xcorr_x16_avx2(const int16_t *ref, const int16_t *src, int bwl,
+                               int32_t *xcorr) {
+  assert(bwl >= 2 && bwl <= 5);
+  const int width = 4 << bwl;
+  // Lane j of sum_even holds offset 2 * j, lane j of sum_odd holds offset
+  // 2 * j + 1.
+  __m256i sum_even = _mm256_setzero_si256();
+  __m256i sum_odd = _mm256_setzero_si256();
+  for (int i = 0; i < width; i += 2) {
+    // (src[i], src[i + 1]) in each 32-bit lane, so madd adds the two
+    // products of one offset.
+    const __m256i s = _mm256_set1_epi32(loadu_int32(src + i));
+    const __m256i r0 = _mm256_loadu_si256((const __m256i *)(ref + i));
+    const __m256i r1 = _mm256_loadu_si256((const __m256i *)(ref + i + 1));
+    sum_even = _mm256_add_epi32(sum_even, _mm256_madd_epi16(r0, s));
+    sum_odd = _mm256_add_epi32(sum_odd, _mm256_madd_epi16(r1, s));
+  }
+
+  // Interleave the even and odd offsets back into order. The unpacks work
+  // within 128-bit lanes, so lo holds offsets 0-3 and 8-11, hi 4-7 and
+  // 12-15.
+  const __m256i lo = _mm256_unpacklo_epi32(sum_even, sum_odd);
+  const __m256i hi = _mm256_unpackhi_epi32(sum_even, sum_odd);
+  __m256i *out = (__m256i *)xcorr;
+  _mm256_storeu_si256(out + 0, _mm256_permute2x128_si256(lo, hi, 0x20));
+  _mm256_storeu_si256(out + 1, _mm256_permute2x128_si256(lo, hi, 0x31));
 }

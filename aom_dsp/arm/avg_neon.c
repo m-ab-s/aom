@@ -287,6 +287,56 @@ int aom_vector_var_neon(const int16_t *ref, const int16_t *src, int bwl) {
   return sse - ((mean_abs * mean_abs) >> (bwl + 2));
 }
 
+static inline void vector_xcorr_accumulate_x16(int32x4_t sum[4],
+                                               const int16_t *ref,
+                                               int16x4_t src) {
+  const int16x8_t r0 = vld1q_s16(ref);
+  const int16x8_t r1 = vld1q_s16(ref + 8);
+
+  sum[0] = vmlal_s16(sum[0], vget_low_s16(r0), src);
+  sum[1] = vmlal_s16(sum[1], vget_high_s16(r0), src);
+  sum[2] = vmlal_s16(sum[2], vget_low_s16(r1), src);
+  sum[3] = vmlal_s16(sum[3], vget_high_s16(r1), src);
+}
+
+// ref: [0 - 510]
+// src: [0 - 510]
+// bwl: {2, 3, 4, 5}
+void aom_vector_xcorr_x16_neon(const int16_t *ref, const int16_t *src, int bwl,
+                               int32_t *xcorr) {
+  assert(bwl >= 2 && bwl <= 5);
+  const int width = 4 << bwl;
+  // Each lane holds one of 16 consecutive ref offsets. Several sets of
+  // accumulators hide the multiply-accumulate latency. Armv7 has only 16 Neon
+  // registers, so it uses two sets to avoid spills.
+#if AOM_ARCH_AARCH64
+  enum { kSets = 4 };
+#else
+  enum { kSets = 2 };
+#endif
+  int32x4_t sum[kSets][4];
+  for (int j = 0; j < kSets; ++j) {
+    for (int k = 0; k < 4; ++k) sum[j][k] = vdupq_n_s32(0);
+  }
+
+  for (int i = 0; i < width; i += 4) {
+    const int16x4_t s = vld1_s16(src + i);
+    vector_xcorr_accumulate_x16(sum[0], ref + i + 0, vdup_lane_s16(s, 0));
+    vector_xcorr_accumulate_x16(sum[1], ref + i + 1, vdup_lane_s16(s, 1));
+    vector_xcorr_accumulate_x16(sum[2 % kSets], ref + i + 2,
+                                vdup_lane_s16(s, 2));
+    vector_xcorr_accumulate_x16(sum[3 % kSets], ref + i + 3,
+                                vdup_lane_s16(s, 3));
+  }
+
+  // xcorr: dynamic range 25 bits.
+  for (int k = 0; k < 4; ++k) {
+    int32x4_t total = sum[0][k];
+    for (int j = 1; j < kSets; ++j) total = vaddq_s32(total, sum[j][k]);
+    vst1q_s32(xcorr + 4 * k, total);
+  }
+}
+
 void aom_minmax_8x8_neon(const uint8_t *a, int a_stride, const uint8_t *b,
                          int b_stride, int *min, int *max) {
   // Load and concatenate.

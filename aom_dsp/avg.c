@@ -573,3 +573,18 @@ int aom_vector_var_c(const int16_t *ref, const int16_t *src, int bwl) {
   var = sse - ((mean_abs * mean_abs) >> (bwl + 2));
   return var;
 }
+
+// ref: [0 - 510]
+// src: [0 - 510]
+// bwl: {2, 3, 4, 5}
+void aom_vector_xcorr_x16_c(const int16_t *ref, const int16_t *src, int bwl,
+                            int32_t *xcorr) {
+  assert(bwl >= 2 && bwl <= 5);
+  const int width = 4 << bwl;
+  for (int d = 0; d < 16; ++d) {
+    // sum: dynamic range 25 bits.
+    int32_t sum = 0;
+    for (int i = 0; i < width; ++i) sum += ref[d + i] * src[i];
+    xcorr[d] = sum;
+  }
+}

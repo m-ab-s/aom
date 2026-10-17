@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <immintrin.h>
 
 #include "config/aom_dsp_rtcd.h"
@@ -696,4 +697,37 @@ void aom_int_pro_col_sse2(int16_t *vbuf, const uint8_t *ref,
     s0 = _mm_add_epi16(s0, s1);
     vbuf[ht] = _mm_cvtsi128_si32(s0) >> norm_factor;
   }
+}
+
+// ref: [0 - 510]
+// src: [0 - 510]
+// bwl: {2, 3, 4, 5}
+void aom_vector_xcorr_x16_sse2(const int16_t *ref, const int16_t *src, int bwl,
+                               int32_t *xcorr) {
+  assert(bwl >= 2 && bwl <= 5);
+  const int width = 4 << bwl;
+  // Lane j of sum[0] and sum[1] holds offsets 2 * j and 2 * j + 1, lane j of
+  // sum[2] and sum[3] holds offsets 8 + 2 * j and 8 + 2 * j + 1.
+  __m128i sum[4] = { _mm_setzero_si128(), _mm_setzero_si128(),
+                     _mm_setzero_si128(), _mm_setzero_si128() };
+  for (int i = 0; i < width; i += 2) {
+    // (src[i], src[i + 1]) in each 32-bit lane, so madd adds the two
+    // products of one offset.
+    const __m128i s = _mm_set1_epi32(loadu_int32(src + i));
+    const __m128i r0 = _mm_loadu_si128((const __m128i *)(ref + i));
+    const __m128i r1 = _mm_loadu_si128((const __m128i *)(ref + i + 1));
+    const __m128i r2 = _mm_loadu_si128((const __m128i *)(ref + i + 8));
+    const __m128i r3 = _mm_loadu_si128((const __m128i *)(ref + i + 9));
+    sum[0] = _mm_add_epi32(sum[0], _mm_madd_epi16(r0, s));
+    sum[1] = _mm_add_epi32(sum[1], _mm_madd_epi16(r1, s));
+    sum[2] = _mm_add_epi32(sum[2], _mm_madd_epi16(r2, s));
+    sum[3] = _mm_add_epi32(sum[3], _mm_madd_epi16(r3, s));
+  }
+
+  // Interleave the even and odd offsets back into order.
+  __m128i *out = (__m128i *)xcorr;
+  _mm_storeu_si128(out + 0, _mm_unpacklo_epi32(sum[0], sum[1]));
+  _mm_storeu_si128(out + 1, _mm_unpackhi_epi32(sum[0], sum[1]));
+  _mm_storeu_si128(out + 2, _mm_unpacklo_epi32(sum[2], sum[3]));
+  _mm_storeu_si128(out + 3, _mm_unpackhi_epi32(sum[2], sum[3]));
 }

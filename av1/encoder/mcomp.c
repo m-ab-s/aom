@@ -2041,6 +2041,58 @@ int av1_intrabc_hash_search(const AV1_COMP *cpi, const MACROBLOCKD *xd,
   return best_hash_cost;
 }
 
+// Same result as aom_vector_var() at every offset. The ref sums slide with the
+// offset, so only the cross term needs a pass over the whole vector.
+static int vector_match_full_search(const int16_t *ref, const int16_t *src,
+                                    int bwl, int num_offsets, int *best_var) {
+  assert(bwl >= 2 && bwl <= 5);
+  assert(num_offsets >= 1);
+  int best_offset = 0;
+  int best = INT_MAX;
+  // Leave out the last offset, so the sliding sums stay inside ref.
+  const int num_xcorr = (num_offsets - 1) & ~15;
+  if (num_xcorr > 0) {
+    const int width = 4 << bwl;
+    int src_sum = 0;
+    int src_sse = 0;
+    int ref_sum = 0;
+    int ref_sse = 0;
+    for (int i = 0; i < width; ++i) {
+      src_sum += src[i];
+      src_sse += src[i] * src[i];
+      ref_sum += ref[i];
+      ref_sse += ref[i] * ref[i];
+    }
+
+    for (int d = 0; d < num_xcorr; d += 16) {
+      DECLARE_ALIGNED(32, int32_t, xcorr[16]);
+      aom_vector_xcorr_x16(ref + d, src, bwl, xcorr);
+      for (int k = 0; k < 16; ++k) {
+        const int sse = ref_sse - 2 * xcorr[k] + src_sse;
+        const unsigned int mean_abs = abs(ref_sum - src_sum);
+        const int var = sse - ((mean_abs * mean_abs) >> (bwl + 2));
+        if (var < best) {
+          best = var;
+          best_offset = d + k;
+        }
+        const int out = ref[d + k];
+        const int in = ref[d + k + width];
+        ref_sum += in - out;
+        ref_sse += (in - out) * (in + out);
+      }
+    }
+  }
+  for (int d = num_xcorr; d < num_offsets; ++d) {
+    const int var = aom_vector_var(&ref[d], src, bwl);
+    if (var < best) {
+      best = var;
+      best_offset = d;
+    }
+  }
+  *best_var = best;
+  return best_offset;
+}
+
 int av1_vector_match(const int16_t *ref, const int16_t *src, int bwl,
                      int search_size_top, int search_size_bottom,
                      int full_search, int *sad) {
@@ -2051,16 +2103,8 @@ int av1_vector_match(const int16_t *ref, const int16_t *src, int bwl,
   int bw = search_size_top + search_size_bottom;
 
   if (full_search) {
-    for (d = 0; d <= bw; d++) {
-      this_sad = aom_vector_var(&ref[d], src, bwl);
-      if (this_sad < best_sad) {
-        best_sad = this_sad;
-        offset = d;
-      }
-    }
-    center = offset;
-    *sad = best_sad;
-    return (center - search_size_top);
+    offset = vector_match_full_search(ref, src, bwl, bw + 1, sad);
+    return offset - search_size_top;
   }
 
   for (d = 0; d <= bw; d += 16) {
