@@ -236,22 +236,32 @@ int av1_set_active_map(AV1_COMP *cpi, unsigned char *new_map_16x16, int rows,
     assert(mi_rows % 2 == 0 && mi_rows > 0);
     assert(mi_cols % 2 == 0 && mi_cols > 0);
     if (new_map_16x16) {
-      int num_samples = 0;
+      const int num_samples = rows * cols;
       int num_blocks_inactive = 0;
+      // 16x16 blocks that span 4 columns of 4x4 blocks. The last block of a
+      // row spans 2 columns when mi_cols is not a multiple of 4.
+      const int full_cols = mi_cols >> 2;
+      assert(cols - full_cols <= 1);
       for (int r = 0; r < mi_rows; r += 4) {
-        for (int c = 0; c < mi_cols; c += 4) {
-          const uint8_t val = new_map_16x16[(r >> 2) * cols + (c >> 2)]
-                                  ? AM_SEGMENT_ID_ACTIVE
-                                  : AM_SEGMENT_ID_INACTIVE;
-          num_samples++;
+        // Fill the first 4x4 row of this 16x16 row, then copy it down.
+        unsigned char *const row = active_map_4x4 + r * mi_cols;
+        const unsigned char *const map_row = new_map_16x16 + (r >> 2) * cols;
+        for (int c = 0; c < full_cols; ++c) {
+          const uint32_t val =
+              map_row[c] ? AM_SEGMENT_ID_ACTIVE : AM_SEGMENT_ID_INACTIVE;
           if (val == AM_SEGMENT_ID_INACTIVE) num_blocks_inactive++;
-          const int row_max = AOMMIN(4, mi_rows - r);
-          const int col_max = AOMMIN(4, mi_cols - c);
-          for (int x = 0; x < row_max; ++x) {
-            for (int y = 0; y < col_max; ++y) {
-              active_map_4x4[(r + x) * mi_cols + (c + y)] = val;
-            }
-          }
+          const uint32_t val4 = val * 0x01010101u;
+          memcpy(row + 4 * c, &val4, sizeof(val4));
+        }
+        if (full_cols < cols) {
+          const uint8_t val = map_row[full_cols] ? AM_SEGMENT_ID_ACTIVE
+                                                 : AM_SEGMENT_ID_INACTIVE;
+          if (val == AM_SEGMENT_ID_INACTIVE) num_blocks_inactive++;
+          memset(row + 4 * full_cols, val, mi_cols - 4 * full_cols);
+        }
+        const int row_max = AOMMIN(4, mi_rows - r);
+        for (int x = 1; x < row_max; ++x) {
+          memcpy(row + x * mi_cols, row, mi_cols);
         }
       }
       cpi->active_map.enabled = 1;

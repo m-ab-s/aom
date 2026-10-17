@@ -46,6 +46,7 @@
 #include "av1/encoder/context_tree.h"
 #include "av1/encoder/encodeframe.h"
 #include "av1/encoder/encoder.h"
+#include "av1/encoder/encoder_utils.h"
 #include "av1/encoder/intra_mode_search.h"
 #include "av1/encoder/ratectrl.h"
 #include "test/acm_random.h"
@@ -91,6 +92,59 @@ TEST(EncodeInternal, Buganizer558446054) {
   // (-4 < 0), skipping top-right extension of above_row[3]=200 into
   // above_row[4..7] and leaving dst_buf[3] == 127 instead of 200.
   ASSERT_EQ(dst_buf[3], 200);
+}
+
+// Every 4x4 block takes the value of its 16x16 block, also in the partial 16x16
+// blocks at the right and bottom frame edges.
+TEST(EncodeInternal, SetActiveMapFillsAll4x4Blocks) {
+  // mi_rows and mi_cols.
+  constexpr int kSizes[][2] = { { 34, 50 }, { 36, 50 }, { 34, 52 }, { 36, 52 },
+                                { 2, 50 },  { 34, 2 },  { 2, 2 } };
+  constexpr uint8_t kGuard = 0xee;
+  libaom_test::ACMRandom rnd(libaom_test::ACMRandom::DeterministicSeed());
+  std::unique_ptr<AV1_COMP> cpi_test(new AV1_COMP());
+  CommonModeInfoParams *const mi_params = &cpi_test->common.mi_params;
+
+  for (const auto &size : kSizes) {
+    const int mi_rows = size[0];
+    const int mi_cols = size[1];
+    SCOPED_TRACE(testing::Message() << mi_rows << "x" << mi_cols);
+    const int rows = ROUND_POWER_OF_TWO(mi_rows, 2);
+    const int cols = ROUND_POWER_OF_TWO(mi_cols, 2);
+    mi_params->mi_rows = mi_rows;
+    mi_params->mi_cols = mi_cols;
+    mi_params->mb_rows = rows;
+    mi_params->mb_cols = cols;
+
+    std::vector<uint8_t> map_16x16(rows * cols);
+    int num_inactive = 0;
+    for (auto &active : map_16x16) {
+      active = rnd.Rand8() & 1;
+      num_inactive += !active;
+    }
+
+    const size_t map_size = mi_rows * mi_cols;
+    std::vector<uint8_t> map_4x4(map_size + mi_cols, kGuard);
+    cpi_test->active_map.map = map_4x4.data();
+    ASSERT_EQ(av1_set_active_map(cpi_test.get(), map_16x16.data(), rows, cols),
+              0);
+
+    for (int r = 0; r < mi_rows; ++r) {
+      for (int c = 0; c < mi_cols; ++c) {
+        const int expected = map_16x16[(r >> 2) * cols + (c >> 2)]
+                                 ? AM_SEGMENT_ID_ACTIVE
+                                 : AM_SEGMENT_ID_INACTIVE;
+        ASSERT_EQ(map_4x4[r * mi_cols + c], expected)
+            << "row " << r << " column " << c;
+      }
+    }
+    for (size_t i = map_size; i < map_4x4.size(); ++i) {
+      ASSERT_EQ(map_4x4[i], kGuard) << "write past the end of the map";
+    }
+    EXPECT_EQ(
+        cpi_test->rc.percent_blocks_inactive,
+        std::max(num_inactive * 100 / (rows * cols), num_inactive ? 1 : 0));
+  }
 }
 
 TEST(EncodeInternal, Buganizer558463892_558589747) {
