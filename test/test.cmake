@@ -198,7 +198,8 @@ if(NOT BUILD_SHARED_LIBS)
   endif()
 
   list(APPEND AOM_UNIT_TEST_DECODER_SOURCES
-              "${AOM_ROOT}/test/grain_synthesis_test.cc")
+              "${AOM_ROOT}/test/grain_synthesis_test.cc"
+              "${AOM_ROOT}/test/obudec_test.cc")
   if(CONFIG_MULTITHREAD)
     list(APPEND AOM_UNIT_TEST_DECODER_SOURCES
                 "${AOM_ROOT}/test/grain_synthesis_race_test.cc")
