@@ -3849,6 +3849,8 @@ static inline int set_key_frame(AV1_COMP *cpi, unsigned int frame_flags) {
   if (cm->current_frame.frame_number == 0) return 1;
   // Set key frame if forced by frame flags.
   if (frame_flags & FRAMEFLAGS_KEY) return 1;
+  // Inter frame buffers are not allocated in allintra encoding mode.
+  if (cpi->oxcf.kf_cfg.key_freq_max == 0) return 1;
   if (!cpi->ppi->use_svc) {
     // Non-SVC
     if (cpi->oxcf.kf_cfg.auto_key && rc->frames_to_key == 0) return 1;
@@ -3856,8 +3858,7 @@ static inline int set_key_frame(AV1_COMP *cpi, unsigned int frame_flags) {
     // SVC
     if (svc->spatial_layer_id == 0 &&
         (cpi->oxcf.kf_cfg.auto_key &&
-         (cpi->oxcf.kf_cfg.key_freq_max == 0 ||
-          svc->current_superframe % cpi->oxcf.kf_cfg.key_freq_max == 0)))
+         svc->current_superframe % cpi->oxcf.kf_cfg.key_freq_max == 0))
       return 1;
   }
 

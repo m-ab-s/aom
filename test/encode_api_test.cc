@@ -8445,4 +8445,84 @@ TEST(EncodeAPI, LapNoUpdateFlagsStatsLeak) {
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
 #endif  // !CONFIG_REALTIME_ONLY
+
+// Moves the content by `shift` pixels so that the encoder runs motion search.
+void FillMovingBlocks(aom_image_t *img, int shift) {
+  for (unsigned int r = 0; r < img->d_h; ++r) {
+    for (unsigned int c = 0; c < img->d_w; ++c) {
+      img->planes[0][r * img->stride[0] + c] =
+          static_cast<uint8_t>(((c + shift) / 8 + r / 8) * 29);
+    }
+  }
+}
+
+// kf_max_dist 0 skips the inter frame buffers, so every frame has to be a key
+// frame even when automatic key frames are disabled.
+TEST(EncodeAPI, KfMaxDistZeroKfDisabled) {
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = 64;
+  cfg.g_h = 64;
+  cfg.kf_mode = AOM_KF_DISABLED;
+  cfg.kf_max_dist = 0;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+
+  aom_image_t *img = aom_img_alloc(nullptr, AOM_IMG_FMT_I420, 64, 64, 1);
+  ASSERT_NE(img, nullptr);
+  FillImageRandom(img);
+  for (int i = 0; i < 3; ++i) {
+    FillMovingBlocks(img, 4 * i);
+    EncodeOne(&enc, img, i);
+  }
+
+  aom_img_free(img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+// The upper spatial layers have no inter frame buffers with kf_max_dist 0
+// either, so they have to be key frames too.
+TEST(EncodeAPI, KfMaxDistZeroSpatialSvc) {
+  for (int speed : { 5, 6, 10 }) {
+    SCOPED_TRACE(speed);
+    aom_codec_iface_t *iface = aom_codec_av1_cx();
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+              AOM_CODEC_OK);
+    cfg.g_w = 128;
+    cfg.g_h = 128;
+    cfg.rc_end_usage = AOM_CBR;
+    cfg.rc_target_bitrate = 300;
+    cfg.kf_max_dist = 0;
+
+    aom_codec_ctx_t enc;
+    ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, speed), AOM_CODEC_OK);
+    const int num[] = { 1, 1 };
+    const int den[] = { 2, 1 };
+    const int bitrates[] = { 100, 300 };
+    SetSvc(&enc, 2, num, den, bitrates);
+
+    aom_image_t *img = aom_img_alloc(nullptr, AOM_IMG_FMT_I420, 128, 128, 1);
+    ASSERT_NE(img, nullptr);
+    FillImage(img, 128);
+    for (int i = 0; i < 3; ++i) {
+      FillMovingBlocks(img, 4 * i);
+      for (int sl = 0; sl < 2; ++sl) {
+        aom_svc_layer_id_t layer_id = { sl, 0 };
+        ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SVC_LAYER_ID, &layer_id),
+                  AOM_CODEC_OK);
+        EncodeOne(&enc, img, i);
+      }
+    }
+
+    aom_img_free(img);
+    ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  }
+}
+
 }  // namespace
