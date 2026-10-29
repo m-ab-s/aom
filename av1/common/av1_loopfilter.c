@@ -448,8 +448,9 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
     const EDGE_DIR edge_dir, uint32_t mi_col, uint32_t mi_row,
     const struct macroblockd_plane *const plane_ptr, int coord,
     bool is_first_block, TX_SIZE prev_tx_size, const ptrdiff_t mode_step,
-    int *min_dim) {
+    bool check_params, int *min_dim) {
   (void)plane_ptr;
+  (void)check_params;
   assert(mi_col << MI_SIZE_LOG2 < (uint32_t)plane_ptr->dst.width &&
          mi_row << MI_SIZE_LOG2 < (uint32_t)plane_ptr->dst.height);
   const int is_vert = edge_dir == VERT_EDGE;
@@ -459,7 +460,14 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
   MB_MODE_INFO **mi =
       cm->mi_params.mi_grid_base + mi_row * cm->mi_params.mi_stride + mi_col;
   const MB_MODE_INFO *mbmi = mi[0];
-  assert(mbmi);
+  if (mbmi == NULL) {
+    // Not TX_INVALID: the caller indexes tx_size_{wide,high}_unit with the
+    // returned size. The single-edge path also uses TX_4X4 with no filtering.
+    // MI_SIZE keeps this line on the single-edge filter.
+    *tx_size = TX_4X4;
+    *min_dim = MI_SIZE;
+    return;
+  }
 
   const TX_SIZE ts =
       get_transform_size(xd, mi[0], mi_row, mi_col, AOM_PLANE_Y, 0, 0);
@@ -477,8 +485,9 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
   // compiler can compile away this conditional if we pass in is_first_block :=
   // false
   bool curr_skipped = false;
-  if (!is_first_block || coord) {
-    const MB_MODE_INFO *const mi_prev = *(mi - mode_step);
+  const MB_MODE_INFO *const mi_prev =
+      (!is_first_block || coord) ? *(mi - mode_step) : NULL;
+  if ((!is_first_block || coord) && mi_prev != NULL) {
     const int pv_row = is_vert ? mi_row : (mi_row - 1);
     const int pv_col = is_vert ? (mi_col - 1) : mi_col;
     const TX_SIZE pv_ts =
@@ -491,7 +500,6 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
       const BlockLpfInfo prev_binfo = kBlockLpfInfo[mi_prev->bsize];
       *min_dim = is_vert ? prev_binfo.px_high : prev_binfo.px_wide;
     }
-    assert(mi_prev);
     uint8_t level =
         get_filter_level(cm, &cm->lf_info, edge_dir, AOM_PLANE_Y, mbmi);
     if (!level) {
@@ -501,11 +509,16 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
 
     const int32_t pu_edge = mi_prev != mbmi;
 
-    // The quad loop filter assumes that all the transform blocks within a
-    // 8x16/16x8/16x16 prediction block are of the same size.
-    assert(IMPLIES(
-        !pu_edge && (mbmi->bsize >= BLOCK_8X16 && mbmi->bsize <= BLOCK_16X16),
-        pv_ts == ts));
+#ifndef NDEBUG
+    // The batch assumes uniform transform sizes within an 8x16/16x8/16x16
+    // block, guaranteed by the encoder but not the decoder (which instead
+    // verifies params via lpf_lines_match_luma).
+    if (!check_params) {
+      assert(IMPLIES(
+          !pu_edge && (mbmi->bsize >= BLOCK_8X16 && mbmi->bsize <= BLOCK_16X16),
+          pv_ts == ts));
+    }
+#endif  // NDEBUG
 
     if (!pu_edge) {
       curr_skipped = mbmi->skip_txfm && is_inter_block(mbmi);
@@ -521,6 +534,10 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
       const loop_filter_thresh *const limits = cm->lf_info.lfthr + level;
       params->lfthr = limits;
     }
+  } else if (coord) {
+    // The previous block has no mode info, so this edge is left unfiltered.
+    // Keep the line on the single-edge filter.
+    *min_dim = MI_SIZE;
   }
   assert((unsigned)mbmi->bsize < BLOCK_SIZES_ALL);
   const BlockLpfInfo binfo = kBlockLpfInfo[mbmi->bsize];
@@ -537,7 +554,7 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_luma(
     const AV1_COMMON *const cm, const MACROBLOCKD *const xd,
     const EDGE_DIR edge_dir, uint32_t mi_col, uint32_t mi_row,
     const struct macroblockd_plane *const plane_ptr, const uint32_t mi_range,
-    const ptrdiff_t mode_step, int *min_dim) {
+    const ptrdiff_t mode_step, bool check_params, int *min_dim) {
   const int is_vert = edge_dir == VERT_EDGE;
 
   AV1_DEBLOCKING_PARAMETERS *params = params_buf;
@@ -548,7 +565,7 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_luma(
   // Unroll the first iteration of the loop
   set_one_param_for_line_luma(params, tx_size, cm, xd, edge_dir, mi_col, mi_row,
                               plane_ptr, *counter_ptr, true, prev_tx_size,
-                              mode_step, min_dim);
+                              mode_step, check_params, min_dim);
 
   // Advance
   assert(*tx_size < TX_SIZES_ALL);
@@ -562,7 +579,7 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_luma(
   while (*counter_ptr < mi_range) {
     set_one_param_for_line_luma(params, tx_size, cm, xd, edge_dir, mi_col,
                                 mi_row, plane_ptr, *counter_ptr, false,
-                                prev_tx_size, mode_step, min_dim);
+                                prev_tx_size, mode_step, check_params, min_dim);
 
     // Advance
     assert(*tx_size < TX_SIZES_ALL);
@@ -573,6 +590,40 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_luma(
     params += advance_units;
     tx_size += advance_units;
   }
+}
+
+// Returns how many lines, up to num_lines and starting with the line in
+// params_buf/tx_buf, have the same filter parameters, so one dual/quad filter
+// can cover them.
+static int lpf_lines_match_luma(
+    const AV1_DEBLOCKING_PARAMETERS *params_buf, const TX_SIZE *tx_buf,
+    const AV1_COMMON *const cm, const MACROBLOCKD *const xd,
+    const EDGE_DIR edge_dir, uint32_t mi_col, uint32_t mi_row,
+    const struct macroblockd_plane *plane_ptr, const uint32_t mi_range,
+    const ptrdiff_t mode_step, int num_lines) {
+  const int is_vert = edge_dir == VERT_EDGE;
+  const int range = (int)mi_range - (int)(is_vert ? mi_col : mi_row);
+  AV1_DEBLOCKING_PARAMETERS line_params[MAX_MIB_SIZE] = { { 0 } };
+  TX_SIZE line_tx[MAX_MIB_SIZE] = { 0 };
+
+  for (int line = 1; line < num_lines; ++line) {
+    int min_dim = block_size_high[BLOCK_128X128];
+    set_lpf_parameters_for_line_luma(
+        line_params, line_tx, cm, xd, edge_dir, mi_col + (is_vert ? 0 : line),
+        mi_row + (is_vert ? line : 0), plane_ptr, mi_range, mode_step,
+        /*check_params=*/true, &min_dim);
+    for (int i = 0; i < range;) {
+      if (line_tx[i] != tx_buf[i] ||
+          line_params[i].filter_length != params_buf[i].filter_length ||
+          (params_buf[i].filter_length &&
+           line_params[i].lfthr != params_buf[i].lfthr)) {
+        return line;
+      }
+      const TX_SIZE ts = tx_buf[i] == TX_INVALID ? TX_4X4 : tx_buf[i];
+      i += is_vert ? tx_size_wide_unit[ts] : tx_size_high_unit[ts];
+    }
+  }
+  return num_lines;
 }
 
 static AOM_FORCE_INLINE void set_one_param_for_line_chroma(
@@ -601,7 +652,14 @@ static AOM_FORCE_INLINE void set_one_param_for_line_chroma(
   MB_MODE_INFO **mi =
       cm->mi_params.mi_grid_base + mi_row * cm->mi_params.mi_stride + mi_col;
   const MB_MODE_INFO *mbmi = mi[0];
-  assert(mbmi);
+  if (mbmi == NULL) {
+    // Not TX_INVALID: the caller indexes tx_size_{wide,high}_unit with the
+    // returned size. The single-edge path also uses TX_4X4 with no filtering.
+    // MI_SIZE keeps this line on the single-edge filter.
+    *tx_size = TX_4X4;
+    *min_dim = MI_SIZE;
+    return;
+  }
 
   const TX_SIZE ts = get_transform_size(xd, mi[0], mi_row, mi_col, plane,
                                         scale_horz, scale_vert);
@@ -621,9 +679,9 @@ static AOM_FORCE_INLINE void set_one_param_for_line_chroma(
   // compiler can compile away this conditional if we pass in is_first_block :=
   // false
   bool curr_skipped = false;
-  if (!is_first_block || coord) {
-    const MB_MODE_INFO *const mi_prev = *(mi - mode_step);
-    assert(mi_prev);
+  const MB_MODE_INFO *const mi_prev =
+      (!is_first_block || coord) ? *(mi - mode_step) : NULL;
+  if ((!is_first_block || coord) && mi_prev != NULL) {
     const int pv_row = is_vert ? (mi_row) : (mi_row - (1 << scale_vert));
     const int pv_col = is_vert ? (mi_col - (1 << scale_horz)) : (mi_col);
     const TX_SIZE pv_ts =
@@ -668,6 +726,10 @@ static AOM_FORCE_INLINE void set_one_param_for_line_chroma(
       const loop_filter_thresh *const limits = cm->lf_info.lfthr;
       params->lfthr = limits + level;
     }
+  } else if (coord) {
+    // The previous block has no mode info, so this edge is left unfiltered.
+    // Keep the line on the single-edge filter.
+    *min_dim = MI_SIZE;
   }
   const int tx_dim = is_vert ? tx_info.high_px : tx_info.wide_px;
   *min_dim = AOMMIN(*min_dim, tx_dim);
@@ -1939,7 +2001,7 @@ void av1_filter_block_plane_vert_opt(
     const AV1_COMMON *const cm, const MACROBLOCKD *const xd,
     const MACROBLOCKD_PLANE *const plane_ptr, const uint32_t mi_row,
     const uint32_t mi_col, AV1_DEBLOCKING_PARAMETERS *params_buf,
-    TX_SIZE *tx_buf, int num_mis_in_lpf_unit_height_log2) {
+    TX_SIZE *tx_buf, bool check_params, int num_mis_in_lpf_unit_height_log2) {
   uint8_t *const dst_ptr = plane_ptr->dst.buf;
   const int dst_stride = plane_ptr->dst.stride;
   // Ensure that mi_cols/mi_rows are calculated based on frame dimension aligned
@@ -1971,9 +2033,9 @@ void av1_filter_block_plane_vert_opt(
     const uint32_t x_start = mi_col;
     const uint32_t x_end = mi_col + x_range;
     int min_block_height = block_size_high[BLOCK_128X128];
-    set_lpf_parameters_for_line_luma(params_buf, tx_buf, cm, xd, VERT_EDGE,
-                                     x_start, curr_y, plane_ptr, x_end,
-                                     mode_step, &min_block_height);
+    set_lpf_parameters_for_line_luma(
+        params_buf, tx_buf, cm, xd, VERT_EDGE, x_start, curr_y, plane_ptr,
+        x_end, mode_step, check_params, &min_block_height);
 
     AV1_DEBLOCKING_PARAMETERS *params = params_buf;
     TX_SIZE *tx_size = tx_buf;
@@ -1981,14 +2043,25 @@ void av1_filter_block_plane_vert_opt(
 
     uint8_t *p = dst_ptr + y * MI_SIZE * dst_stride;
 
+    // If we are on a row which is a multiple of 4, and the minimum height is
+    // 16 pixels, then the current and right 3 cols must contain the same
+    // prediction block. This is because dim 16 can only happen every unit of
+    // 4 mi's.
+    int num_lines = 1;
     if ((y & 3) == 0 && (y + 3) < y_range && min_block_height >= 16) {
-      // If we are on a row which is a multiple of 4, and the minimum height is
-      // 16 pixels, then the current and right 3 cols must contain the same
-      // prediction block. This is because dim 16 can only happen every unit of
-      // 4 mi's.
+      num_lines = 4;
+    } else if ((y + 1) < y_range && min_block_height >= 8) {
+      num_lines = 2;
+    }
+    if (check_params && num_lines > 1) {
+      num_lines =
+          lpf_lines_match_luma(params_buf, tx_buf, cm, xd, VERT_EDGE, x_start,
+                               curr_y, plane_ptr, x_end, mode_step, num_lines);
+    }
+    if (num_lines == 4) {
       use_filter_type = USE_QUAD;
       y += 3;
-    } else if ((y + 1) < y_range && min_block_height >= 8) {
+    } else if (num_lines >= 2) {
       use_filter_type = USE_DUAL;
       y += 1;
     }
@@ -3225,7 +3298,7 @@ void av1_filter_block_plane_horz_opt(
     const AV1_COMMON *const cm, const MACROBLOCKD *const xd,
     const MACROBLOCKD_PLANE *const plane_ptr, const uint32_t mi_row,
     const uint32_t mi_col, AV1_DEBLOCKING_PARAMETERS *params_buf,
-    TX_SIZE *tx_buf, int num_mis_in_lpf_unit_height_log2) {
+    TX_SIZE *tx_buf, bool check_params, int num_mis_in_lpf_unit_height_log2) {
   uint8_t *const dst_ptr = plane_ptr->dst.buf;
   const int dst_stride = plane_ptr->dst.stride;
   // Ensure that mi_cols/mi_rows are calculated based on frame dimension aligned
@@ -3253,7 +3326,7 @@ void av1_filter_block_plane_horz_opt(
     int min_block_width = block_size_high[BLOCK_128X128];
     set_lpf_parameters_for_line_luma(params_buf, tx_buf, cm, xd, HORZ_EDGE,
                                      curr_x, y_start, plane_ptr, y_end,
-                                     mode_step, &min_block_width);
+                                     mode_step, check_params, &min_block_width);
 
     AV1_DEBLOCKING_PARAMETERS *params = params_buf;
     TX_SIZE *tx_size = tx_buf;
@@ -3261,14 +3334,25 @@ void av1_filter_block_plane_horz_opt(
 
     uint8_t *p = dst_ptr + x * MI_SIZE;
 
+    // If we are on a col which is a multiple of 4, and the minimum width is
+    // 16 pixels, then the current and right 3 cols must contain the same
+    // prediction block. This is because dim 16 can only happen every unit of
+    // 4 mi's.
+    int num_lines = 1;
     if ((x & 3) == 0 && (x + 3) < x_range && min_block_width >= 16) {
-      // If we are on a col which is a multiple of 4, and the minimum width is
-      // 16 pixels, then the current and right 3 cols must contain the same
-      // prediction block. This is because dim 16 can only happen every unit of
-      // 4 mi's.
+      num_lines = 4;
+    } else if ((x + 1) < x_range && min_block_width >= 8) {
+      num_lines = 2;
+    }
+    if (check_params && num_lines > 1) {
+      num_lines =
+          lpf_lines_match_luma(params_buf, tx_buf, cm, xd, HORZ_EDGE, curr_x,
+                               y_start, plane_ptr, y_end, mode_step, num_lines);
+    }
+    if (num_lines == 4) {
       filter_type = USE_QUAD;
       x += 3;
-    } else if ((x + 1) < x_range && min_block_width >= 8) {
+    } else if (num_lines >= 2) {
       filter_type = USE_DUAL;
       x += 1;
     }
