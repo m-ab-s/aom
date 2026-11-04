@@ -9,10 +9,14 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
+#include <stddef.h>
 #include <tmmintrin.h>
 
 #include "config/av1_rtcd.h"
 
+#include "aom_dsp/x86/mem_sse2.h"
+#include "aom_dsp/x86/synonyms.h"
 #include "av1/common/cfl.h"
 
 #include "av1/common/x86/cfl_simd.h"
@@ -301,41 +305,63 @@ static inline void cfl_luma_subsampling_444_hbd_ssse3(const uint16_t *input,
 
 CFL_GET_SUBSAMPLE_FUNCTION(ssse3)
 
-static inline __m128i predict_unclipped(const __m128i *input, __m128i alpha_q12,
-                                        __m128i alpha_sign, __m128i dc_q0) {
-  __m128i ac_q3 = _mm_loadu_si128(input);
+static inline __m128i predict_unclipped_vec(__m128i ac_q3, __m128i alpha_q12,
+                                            __m128i alpha_sign, __m128i dc_q0) {
   __m128i ac_sign = _mm_sign_epi16(alpha_sign, ac_q3);
   __m128i scaled_luma_q0 = _mm_mulhrs_epi16(_mm_abs_epi16(ac_q3), alpha_q12);
   scaled_luma_q0 = _mm_sign_epi16(scaled_luma_q0, ac_sign);
   return _mm_add_epi16(scaled_luma_q0, dc_q0);
 }
 
+static inline __m128i predict_unclipped(const __m128i *input, __m128i alpha_q12,
+                                        __m128i alpha_sign, __m128i dc_q0) {
+  return predict_unclipped_vec(_mm_loadu_si128(input), alpha_q12, alpha_sign,
+                               dc_q0);
+}
+
 static inline void cfl_predict_lbd_ssse3(const int16_t *pred_buf_q3,
                                          uint8_t *dst, int dst_stride,
                                          int alpha_q3, int width, int height) {
+  assert(width == 4 || width == 8 || width == 16 || width == 32);
+  assert(height >= 2 && (height & 1) == 0);
   const __m128i alpha_sign = _mm_set1_epi16(alpha_q3);
   const __m128i alpha_q12 = _mm_slli_epi16(_mm_abs_epi16(alpha_sign), 9);
   const __m128i dc_q0 = _mm_set1_epi16(*dst);
   __m128i *row = (__m128i *)pred_buf_q3;
   const __m128i *row_end = row + height * CFL_BUF_LINE_I128;
+  if (width == 4) {
+    do {
+      const __m128i ac_q3 = xx_loadu_2x64(row + CFL_BUF_LINE_I128, row);
+      __m128i res = predict_unclipped_vec(ac_q3, alpha_q12, alpha_sign, dc_q0);
+      res = _mm_packus_epi16(res, res);
+      xx_storel_32(dst, res);
+      xx_storel_32(dst + dst_stride, _mm_srli_si128(res, 4));
+      dst += (ptrdiff_t)dst_stride * 2;
+    } while ((row += CFL_BUF_LINE_I128 << 1) != row_end);
+    return;
+  }
+  if (width == 8) {
+    do {
+      const __m128i res0 = predict_unclipped(row, alpha_q12, alpha_sign, dc_q0);
+      const __m128i res1 = predict_unclipped(row + CFL_BUF_LINE_I128, alpha_q12,
+                                             alpha_sign, dc_q0);
+      const __m128i res = _mm_packus_epi16(res0, res1);
+      _mm_storel_epi64((__m128i *)dst, res);
+      _mm_storeh_epi64((__m128i *)(dst + dst_stride), res);
+      dst += (ptrdiff_t)dst_stride * 2;
+    } while ((row += CFL_BUF_LINE_I128 << 1) != row_end);
+    return;
+  }
   do {
     __m128i res = predict_unclipped(row, alpha_q12, alpha_sign, dc_q0);
-    if (width < 16) {
-      res = _mm_packus_epi16(res, res);
-      if (width == 4)
-        _mm_storeh_epi32((__m128i *)dst, res);
-      else
-        _mm_storel_epi64((__m128i *)dst, res);
-    } else {
-      __m128i next = predict_unclipped(row + 1, alpha_q12, alpha_sign, dc_q0);
+    __m128i next = predict_unclipped(row + 1, alpha_q12, alpha_sign, dc_q0);
+    res = _mm_packus_epi16(res, next);
+    _mm_storeu_si128((__m128i *)dst, res);
+    if (width == 32) {
+      res = predict_unclipped(row + 2, alpha_q12, alpha_sign, dc_q0);
+      next = predict_unclipped(row + 3, alpha_q12, alpha_sign, dc_q0);
       res = _mm_packus_epi16(res, next);
-      _mm_storeu_si128((__m128i *)dst, res);
-      if (width == 32) {
-        res = predict_unclipped(row + 2, alpha_q12, alpha_sign, dc_q0);
-        next = predict_unclipped(row + 3, alpha_q12, alpha_sign, dc_q0);
-        res = _mm_packus_epi16(res, next);
-        _mm_storeu_si128((__m128i *)(dst + 16), res);
-      }
+      _mm_storeu_si128((__m128i *)(dst + 16), res);
     }
     dst += dst_stride;
   } while ((row += CFL_BUF_LINE_I128) < row_end);
