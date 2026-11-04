@@ -1666,9 +1666,6 @@ static inline void av1_get_block_dimensions(BLOCK_SIZE bsize, int plane,
 // Pointer to a three-dimensional array whose first dimension is PALETTE_SIZES.
 typedef aom_cdf_prob (*MapCdf)[PALETTE_COLOR_INDEX_CONTEXTS]
                               [CDF_SIZE(PALETTE_COLORS)];
-// Pointer to a const three-dimensional array whose first dimension is
-// PALETTE_SIZES.
-typedef const int (*ColorCost)[PALETTE_COLOR_INDEX_CONTEXTS][PALETTE_COLORS];
 /* clang-format on */
 
 typedef struct {
@@ -1679,7 +1676,6 @@ typedef struct {
   int plane_height;
   uint8_t *color_map;
   MapCdf map_cdf;
-  ColorCost color_cost;
 } Av1ColorMapParam;
 
 static inline int is_nontrans_global_motion(const MACROBLOCKD *xd,

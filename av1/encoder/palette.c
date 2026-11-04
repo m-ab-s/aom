@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -32,10 +33,6 @@
 #include "av1/encoder/k_means_template.h"
 #undef AV1_K_MEANS_DIM
 
-static int int16_comparer(const void *a, const void *b) {
-  return (*(int16_t *)a - *(int16_t *)b);
-}
-
 /*!\brief Removes duplicated centroid indices.
  *
  * \ingroup palette_mode_search
@@ -51,7 +48,16 @@ static int int16_comparer(const void *a, const void *b) {
 static int remove_duplicates(int16_t *centroids, int num_centroids) {
   int num_unique;  // number of unique centroids
   int i;
-  qsort(centroids, num_centroids, sizeof(*centroids), int16_comparer);
+  assert(num_centroids >= 1);
+  for (i = 1; i < num_centroids; ++i) {
+    const int16_t val = centroids[i];
+    int j = i;
+    while (j > 0 && centroids[j - 1] > val) {
+      centroids[j] = centroids[j - 1];
+      --j;
+    }
+    centroids[j] = val;
+  }
   // Remove duplicates.
   num_unique = 1;
   for (i = 1; i < num_centroids; ++i) {
@@ -490,44 +496,25 @@ struct ColorCount {
   int count;
 };
 
-static int color_count_comp(const void *c1, const void *c2) {
-  const struct ColorCount *color_count1 = (const struct ColorCount *)c1;
-  const struct ColorCount *color_count2 = (const struct ColorCount *)c2;
-  if (color_count1->count > color_count2->count) return -1;
-  if (color_count1->count < color_count2->count) return 1;
-  if (color_count1->index < color_count2->index) return -1;
-  return 1;
-}
-
 static void find_top_colors(const int *const count_buf, int bit_depth,
                             int n_colors, int16_t *top_colors) {
+  assert(n_colors >= PALETTE_MIN_SIZE && n_colors <= PALETTE_MAX_SIZE);
   // Top color array, serving as a priority queue if more than n_colors are
   // found.
   struct ColorCount top_color_counts[PALETTE_MAX_SIZE] = { { 0 } };
   int n_color_count = 0;
+  int min_count = 0;
   for (int i = 0; i < (1 << bit_depth); ++i) {
-    if (count_buf[i] > 0) {
-      if (n_color_count < n_colors) {
-        // Keep adding to the top colors.
-        top_color_counts[n_color_count].index = i;
-        top_color_counts[n_color_count].count = count_buf[i];
-        ++n_color_count;
-        if (n_color_count == n_colors) {
-          qsort(top_color_counts, n_colors, sizeof(top_color_counts[0]),
-                color_count_comp);
-        }
-      } else {
-        // Check the worst in the sorted top.
-        if (count_buf[i] > top_color_counts[n_colors - 1].count) {
-          int j = n_colors - 1;
-          // Move up to the best one.
-          while (j >= 1 && count_buf[i] > top_color_counts[j - 1].count) --j;
-          memmove(top_color_counts + j + 1, top_color_counts + j,
-                  (n_colors - j - 1) * sizeof(top_color_counts[0]));
-          top_color_counts[j].index = i;
-          top_color_counts[j].count = count_buf[i];
-        }
+    const int count = count_buf[i];
+    if (count > min_count) {
+      int j = n_color_count < n_colors ? n_color_count++ : n_colors - 1;
+      while (j >= 1 && count > top_color_counts[j - 1].count) {
+        top_color_counts[j] = top_color_counts[j - 1];
+        --j;
       }
+      top_color_counts[j].index = i;
+      top_color_counts[j].count = count;
+      min_count = top_color_counts[n_colors - 1].count;
     }
   }
   assert(n_color_count == n_colors);
@@ -793,6 +780,9 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
   av1_get_block_dimensions(bsize, 1, xd, &plane_block_width,
                            &plane_block_height, &rows, &cols);
 
+  // Relax chroma palette color threshold for static screen-content KF groups.
+  const int max_colors_thresh =
+      cpi->ppi->twopass.is_static_sc_kf_group ? 256 : 64;
   mbmi->uv_mode = UV_DC_PRED;
   if (seq_params->use_highbitdepth) {
     int count_buf[1 << 12];      // Maximum (1 << 12) color levels.
@@ -804,9 +794,12 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
                             seq_params->bit_depth, count_buf, count_buf_8bit,
                             &colors_threshold_v, &colors_v);
   } else {
-    int count_buf[1 << 8];
-    av1_count_colors(src_u, src_stride, rows, cols, count_buf, &colors_u);
-    av1_count_colors(src_v, src_stride, rows, cols, count_buf, &colors_v);
+    colors_v = 0;
+    if (av1_count_colors_with_threshold(src_u, src_stride, rows, cols,
+                                        max_colors_thresh, &colors_u)) {
+      av1_count_colors_with_threshold(src_v, src_stride, rows, cols,
+                                      max_colors_thresh, &colors_v);
+    }
     colors_threshold_u = colors_u;
     colors_threshold_v = colors_v;
   }
@@ -817,9 +810,6 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
   colors_threshold = colors_threshold_u > colors_threshold_v
                          ? colors_threshold_u
                          : colors_threshold_v;
-  // Relax chroma palette color threshold for static screen-content KF groups.
-  const int max_colors_thresh =
-      cpi->ppi->twopass.is_static_sc_kf_group ? 256 : 64;
   if (colors_threshold > 1 && colors_threshold <= max_colors_thresh) {
     int r, c, n, i, j;
     const int max_itr = 50;
