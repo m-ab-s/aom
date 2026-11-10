@@ -52,11 +52,8 @@ static void *GetActualMallocAddress(void *const mem) {
   return (void *)(*malloc_addr_location);
 }
 
-void *aom_memalign(size_t align, size_t size) {
+static void *align_and_set_malloc_addr(void *const addr, size_t align) {
   void *x = NULL;
-  if (!check_size_argument_overflow(1, size, align)) return NULL;
-  const size_t aligned_size = size + GetAllocationPaddingSize(align);
-  void *const addr = malloc(aligned_size);
   if (addr) {
     x = aom_align_addr((unsigned char *)addr + ADDRESS_STORAGE_SIZE, align);
     SetActualMallocAddress(x, addr);
@@ -64,13 +61,29 @@ void *aom_memalign(size_t align, size_t size) {
   return x;
 }
 
+void *aom_memalign(size_t align, size_t size) {
+  if (!check_size_argument_overflow(1, size, align)) return NULL;
+  const size_t aligned_size = size + GetAllocationPaddingSize(align);
+  void *const addr = malloc(aligned_size);
+  return align_and_set_malloc_addr(addr, align);
+}
+
 void *aom_malloc(size_t size) { return aom_memalign(DEFAULT_ALIGNMENT, size); }
 
 void *aom_calloc(size_t num, size_t size) {
   if (!check_size_argument_overflow(num, size, DEFAULT_ALIGNMENT)) return NULL;
   const size_t total_size = num * size;
-  void *const x = aom_malloc(total_size);
-  if (x) memset(x, 0, total_size);
+  const size_t aligned_size =
+      total_size + GetAllocationPaddingSize(DEFAULT_ALIGNMENT);
+  // Use calloc() for larger buffers so freshly mapped/sbrk'd pages avoid an
+  // explicit zero-fill pass; keep malloc() + memset() for small buffers.
+  const int use_calloc = aligned_size > 4096;
+  void *const addr =
+      use_calloc ? calloc(1, aligned_size) : malloc(aligned_size);
+  void *const x = align_and_set_malloc_addr(addr, DEFAULT_ALIGNMENT);
+  if (x && !use_calloc) {
+    memset(x, 0, total_size);
+  }
   return x;
 }
 
