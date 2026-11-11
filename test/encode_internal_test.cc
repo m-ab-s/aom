@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -32,6 +33,7 @@
 #include "av1/common/enums.h"
 #include "av1/common/reconintra.h"
 #include "av1/encoder/allintra_vis.h"
+#include "av1/encoder/intra_mode_search.h"
 #include "test/acm_random.h"
 
 namespace {
@@ -1317,5 +1319,118 @@ TEST(EncodeInternal, IntraPredictHbdFacade) {
   }
 }
 #endif  // CONFIG_AV1_HIGHBITDEPTH
+
+void RefCountColors(const uint8_t *src, int stride, int rows, int cols,
+                    int *val_count, int *num_colors) {
+  memset(val_count, 0, 256 * sizeof(val_count[0]));
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      ++val_count[src[static_cast<ptrdiff_t>(r) * stride + c]];
+    }
+  }
+  int n = 0;
+  for (int i = 0; i < 256; ++i) {
+    if (val_count[i]) ++n;
+  }
+  *num_colors = n;
+}
+
+TEST(EncodeInternal, CountColors) {
+  // Non-positive dimensions must clear val_count and return 0 colors.
+  int val_count[256];
+  int num_colors = -1;
+  static constexpr int kBadDims[][2] = {
+    { 0, 0 }, { 0, 8 }, { 4, 0 }, { -1, 8 }, { 4, -3 },
+  };
+  for (const auto &dim : kBadDims) {
+    for (int &c : val_count) c = -7;
+    num_colors = -1;
+    av1_count_colors(nullptr, 8, dim[0], dim[1], val_count, &num_colors);
+    EXPECT_EQ(num_colors, 0) << "rows=" << dim[0] << " cols=" << dim[1];
+    for (int i = 0; i < 256; ++i) {
+      EXPECT_EQ(val_count[i], 0) << "i=" << i;
+    }
+  }
+
+  static constexpr int kRows[] = { 1, 3, 4, 8, 16 };
+  static constexpr int kCols[] = { 1, 2, 7, 8, 9, 15, 16, 17, 32, 64 };
+  static constexpr int kAligns[] = { 0, 1, 3, 7 };
+  libaom_test::ACMRandom rnd(libaom_test::ACMRandom::DeterministicSeed() + 3);
+  int expected_count[256];
+
+  for (int rows : kRows) {
+    for (int cols : kCols) {
+      // Exact unpadded tight buffer catches 1-byte over-reads under ASan.
+      std::vector<uint8_t> tight(static_cast<size_t>(rows) *
+                                 static_cast<size_t>(cols));
+      for (int pattern = 0; pattern < 4; ++pattern) {
+        if (pattern == 0) {
+          memset(tight.data(), 0x5a, tight.size());
+        } else if (pattern == 1) {
+          memset(tight.data(), 0x00, tight.size());
+          tight[0] = 0xff;
+          if (tight.size() > 1) tight.back() = 0x7f;
+        } else if (pattern == 2) {
+          for (uint8_t &v : tight) v = rnd.Rand8();
+        } else {
+          for (size_t i = 0; i < tight.size(); ++i) {
+            tight[i] = static_cast<uint8_t>(i & 0xff);
+          }
+        }
+        RefCountColors(tight.data(), cols, rows, cols, expected_count,
+                       &num_colors);
+        const int expected_colors = num_colors;
+        for (int &c : val_count) c = 99;
+        av1_count_colors(tight.data(), cols, rows, cols, val_count,
+                         &num_colors);
+        ASSERT_EQ(num_colors, expected_colors);
+        ASSERT_EQ(memcmp(val_count, expected_count, sizeof(val_count)), 0);
+
+        // Negative stride walking backward from the final row.
+        for (int &c : val_count) c = 99;
+        const uint8_t *const neg_src =
+            tight.data() + static_cast<ptrdiff_t>(rows - 1) * cols;
+        RefCountColors(neg_src, -cols, rows, cols, expected_count, &num_colors);
+        const int neg_expected = num_colors;
+        av1_count_colors(neg_src, -cols, rows, cols, val_count, &num_colors);
+        ASSERT_EQ(num_colors, neg_expected);
+        ASSERT_EQ(memcmp(val_count, expected_count, sizeof(val_count)), 0);
+      }
+
+      // Unaligned and padded strides.
+      const int stride = cols + 5;
+      std::vector<uint8_t> padded(
+          static_cast<size_t>(rows) * static_cast<size_t>(stride) + 16, 0xa5);
+      for (int align_off : kAligns) {
+        uint8_t *const base = padded.data() + align_off;
+        for (int r = 0; r < rows; ++r) {
+          for (int c = 0; c < cols; ++c) {
+            base[static_cast<ptrdiff_t>(r) * stride + c] = rnd.Rand8();
+          }
+        }
+        RefCountColors(base, stride, rows, cols, expected_count, &num_colors);
+        const int expected_colors = num_colors;
+        for (int &c : val_count) c = -1;
+        av1_count_colors(base, stride, rows, cols, val_count, &num_colors);
+        ASSERT_EQ(num_colors, expected_colors);
+        ASSERT_EQ(memcmp(val_count, expected_count, sizeof(val_count)), 0);
+      }
+    }
+  }
+
+  // Test single-byte difference at every byte offset 0..7 in an 8-byte word.
+  for (int diff_pos = 0; diff_pos < 8; ++diff_pos) {
+    uint8_t buf[16];
+    memset(buf, 0x33, sizeof(buf));
+    buf[diff_pos] = 0xc4;
+    RefCountColors(buf, 16, 1, 16, expected_count, &num_colors);
+    const int expected_colors = num_colors;
+    for (int &c : val_count) c = -1;
+    av1_count_colors(buf, 16, 1, 16, val_count, &num_colors);
+    ASSERT_EQ(num_colors, expected_colors) << "diff_pos=" << diff_pos;
+    ASSERT_EQ(memcmp(val_count, expected_count, sizeof(val_count)), 0)
+        << "diff_pos=" << diff_pos;
+  }
+}
 
 }  // namespace

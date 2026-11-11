@@ -10,6 +10,9 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "av1/common/av1_common_int.h"
 #include "av1/common/cfl.h"
@@ -306,12 +309,30 @@ void av1_count_colors(const uint8_t *src, int stride, int rows, int cols,
                       int *val_count, int *num_colors) {
   const int max_pix_val = 1 << 8;
   memset(val_count, 0, max_pix_val * sizeof(val_count[0]));
+  if (rows <= 0 || cols <= 0) {
+    *num_colors = 0;
+    return;
+  }
   for (int r = 0; r < rows; ++r) {
-    for (int c = 0; c < cols; ++c) {
-      const int this_val = src[r * stride + c];
-      assert(this_val < max_pix_val);
-      ++val_count[this_val];
+    const uint8_t *const row = src + (ptrdiff_t)r * stride;
+    int c = 0;
+    for (; c <= cols - 8; c += 8) {
+      uint64_t w;
+      memcpy(&w, row + c, sizeof(w));
+      if ((w >> 8) == (w & UINT64_C(0x00FFFFFFFFFFFFFF))) {
+        val_count[(uint8_t)w] += 8;
+      } else {
+        ++val_count[(uint8_t)w];
+        ++val_count[(uint8_t)(w >> 8)];
+        ++val_count[(uint8_t)(w >> 16)];
+        ++val_count[(uint8_t)(w >> 24)];
+        ++val_count[(uint8_t)(w >> 32)];
+        ++val_count[(uint8_t)(w >> 40)];
+        ++val_count[(uint8_t)(w >> 48)];
+        ++val_count[(uint8_t)(w >> 56)];
+      }
     }
+    for (; c < cols; ++c) ++val_count[row[c]];
   }
   int n = 0;
   for (int i = 0; i < max_pix_val; ++i) {

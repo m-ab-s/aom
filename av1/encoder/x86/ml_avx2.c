@@ -43,9 +43,10 @@ static inline void nn_propagate_8to1(
     const __m128 low_128 = _mm256_castps256_ps128(in_result);
     const __m128 high_128 = _mm256_extractf128_ps(in_result, 1);
     const __m128 sum_par_0 = _mm_add_ps(low_128, high_128);
-    const __m128 sum_par_1 = _mm_hadd_ps(sum_par_0, sum_par_0);
-    const __m128 sum_tot =
-        _mm_add_ps(_mm_shuffle_ps(sum_par_1, sum_par_1, 0x99), sum_par_1);
+    const __m128 shuf = _mm_movehdup_ps(sum_par_0);
+    const __m128 sums = _mm_add_ps(sum_par_0, shuf);
+    const __m128 high = _mm_movehl_ps(sums, sums);
+    const __m128 sum_tot = _mm_add_ss(high, sums);
 
     bias_val += _mm_cvtss_f32(sum_tot);
     if (is_clip_required) bias_val = AOMMAX(bias_val, 0);
