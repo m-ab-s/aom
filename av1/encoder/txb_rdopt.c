@@ -653,6 +653,16 @@ int av1_optimize_txb_multi(const struct AV1_COMP *cpi, MACROBLOCK *x, int plane,
   int eob = p->eobs[block];
   assert(eob > 1);
   const PLANE_TYPE plane_type = get_plane_type(plane);
+  const int seg_id = xd->mi[0]->segment_id;
+  // Resolve qmatrix pointers before get_txb_rdmult() so xd->mi[0] is loaded
+  // once alongside use_intrabc before av1_get_variance_stats().
+  const qm_val_t *const iqmatrix =
+      tx_type < IDTX ? xd->plane[plane].seg_iqmatrix[seg_id][tx_size] : NULL;
+  const qm_val_t *const qmatrix =
+      (cpi->oxcf.tune_cfg.dist_metric == AOM_DIST_METRIC_QM_PSNR &&
+       tx_type < IDTX)
+          ? xd->plane[plane].seg_qmatrix[seg_id][tx_size]
+          : NULL;
   int is_noise_pattern = 0;
   const int64_t rdmult = get_txb_rdmult(cpi, x, xd, plane, plane_type,
                                         sharpness, &is_noise_pattern);
@@ -660,15 +670,6 @@ int av1_optimize_txb_multi(const struct AV1_COMP *cpi, MACROBLOCK *x, int plane,
   const int16_t *scan = scan_order->scan;
   const int shift = av1_get_tx_scale(tx_size);
   const int16_t *dequant = p->dequant_QTX;
-  const qm_val_t *iqmatrix =
-      tx_type < IDTX
-          ? xd->plane[plane].seg_iqmatrix[xd->mi[0]->segment_id][tx_size]
-          : NULL;
-  const qm_val_t *qmatrix =
-      (cpi->oxcf.tune_cfg.dist_metric == AOM_DIST_METRIC_QM_PSNR &&
-       tx_type < IDTX)
-          ? xd->plane[plane].seg_qmatrix[xd->mi[0]->segment_id][tx_size]
-          : NULL;
   const int block_offset = BLOCK_OFFSET(block);
   tran_low_t *qcoeff = p->qcoeff + block_offset;
   tran_low_t *dqcoeff = p->dqcoeff + block_offset;
