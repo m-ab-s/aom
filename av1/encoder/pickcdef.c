@@ -652,17 +652,26 @@ static void cdef_mse_calc_frame(CdefSearchCtx *cdef_search_ctx,
 //   related to CDEF search context.
 // Returns:
 //   Nothing will be returned. Contents of cdef_search_ctx will be modified.
-static void cdef_alloc_data(AV1_COMMON *cm, CdefSearchCtx *cdef_search_ctx) {
+static void cdef_alloc_data(AV1_COMMON *cm, CdefSearchCtx *cdef_search_ctx,
+                            bool init_mse) {
   const int nvfb = cdef_search_ctx->nvfb;
   const int nhfb = cdef_search_ctx->nhfb;
   CHECK_MEM_ERROR(
       cm, cdef_search_ctx->sb_index,
       aom_malloc(nvfb * nhfb * sizeof(cdef_search_ctx->sb_index[0])));
   cdef_search_ctx->sb_count = 0;
-  CHECK_MEM_ERROR(cm, cdef_search_ctx->mse[0],
-                  aom_malloc(sizeof(**cdef_search_ctx->mse) * nvfb * nhfb));
-  CHECK_MEM_ERROR(cm, cdef_search_ctx->mse[1],
-                  aom_malloc(sizeof(**cdef_search_ctx->mse) * nvfb * nhfb));
+  const size_t mse_size =
+      sizeof(**cdef_search_ctx->mse) * (size_t)nvfb * (size_t)nhfb;
+  CHECK_MEM_ERROR(cm, cdef_search_ctx->mse[0], aom_malloc(mse_size));
+  CHECK_MEM_ERROR(cm, cdef_search_ctx->mse[1], aom_malloc(mse_size));
+  if (init_mse) {
+    // Eagerly fault MSE pages on the allocating thread rather than using
+    // aom_calloc(), which may use libc calloc() and leave mmap zero pages
+    // unfaulted for worker threads.
+    memset(cdef_search_ctx->mse[0], 0, mse_size);
+    if (cdef_search_ctx->num_planes > 1)
+      memset(cdef_search_ctx->mse[1], 0, mse_size);
+  }
 }
 
 // Deallocates the memory allocated for members of CdefSearchCtx.
@@ -900,10 +909,11 @@ void av1_cdef_search(AV1_COMP *cpi) {
   // Initialize parameters related to CDEF search context.
   cdef_params_init(&cm->cur_frame->buf, cpi->source, cm, xd, cdef_search_ctx,
                    pick_method);
+  const bool use_cdef_mt = cpi->mt_info.num_mod_workers[MOD_CDEF_SEARCH] > 1;
   // Allocate CDEF search context buffers.
-  cdef_alloc_data(cm, cdef_search_ctx);
+  cdef_alloc_data(cm, cdef_search_ctx, use_cdef_mt);
   // Frame level mse calculation.
-  if (cpi->mt_info.num_mod_workers[MOD_CDEF_SEARCH] > 1) {
+  if (use_cdef_mt) {
     av1_cdef_mse_calc_frame_mt(cpi);
   } else {
     cdef_mse_calc_frame(cdef_search_ctx, cm->error, adaptive_cdef_mode);
