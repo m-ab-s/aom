@@ -9,18 +9,22 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
+#include "aom_mem/aom_mem.h"
 #include "aom_ports/aom_timer.h"
 #include "av1/common/cdef_block.h"
 #include "test/acm_random.h"
@@ -604,6 +608,85 @@ TEST_P(CDEFFindDirDualTest, TestSIMDNoMismatch) {
   test_finddir_dual(finddir_, ref_finddir_);
 }
 
+TEST_P(CDEFFindDirDualTest, TestCdefBStride) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  std::unique_ptr<uint16_t[], decltype(&aom_free)> inbuf_guard(
+      static_cast<uint16_t *>(
+          aom_memalign(32, CDEF_INBUF_SIZE * sizeof(uint16_t))),
+      &aom_free);
+  ASSERT_NE(inbuf_guard, nullptr);
+  uint16_t *const inbuf = inbuf_guard.get();
+  struct BlockPair {
+    int r1, c1, r2, c2;
+  };
+  static const BlockPair kPairs[] = {
+    { CDEF_VBORDER, CDEF_HBORDER, CDEF_VBORDER, CDEF_HBORDER + 16 },
+    { CDEF_VBORDER, CDEF_HBORDER + 1, CDEF_VBORDER + 16, CDEF_HBORDER + 25 },
+    { CDEF_VBORDER + 8, CDEF_HBORDER + 56, CDEF_VBORDER + 24,
+      CDEF_HBORDER + 8 },
+  };
+  for (int shift = 0; shift <= 4; shift += 2) {
+    const int depth = 8 + shift;
+    const uint16_t max_val = static_cast<uint16_t>((1 << depth) - 1);
+    for (size_t pair = 0; pair < sizeof(kPairs) / sizeof(kPairs[0]); ++pair) {
+      const BlockPair &bp = kPairs[pair];
+      for (int pat = 0; pat < 10; ++pat) {
+        for (size_t idx = 0; idx < static_cast<size_t>(CDEF_INBUF_SIZE);
+             ++idx) {
+          inbuf[idx] = CDEF_VERY_LARGE;
+        }
+        uint16_t *const img1 = inbuf + bp.r1 * CDEF_BSTRIDE + bp.c1;
+        uint16_t *const img2 = inbuf + bp.r2 * CDEF_BSTRIDE + bp.c2;
+        for (int r = 0; r < 8; ++r) {
+          for (int c = 0; c < 8; ++c) {
+            uint16_t v1 = 0;
+            uint16_t v2 = 0;
+            if (pat == 0) {
+              v1 = 0;
+              v2 = max_val;
+            } else if (pat == 1) {
+              v1 = max_val;
+              v2 = 0;
+            } else if (pat == 2) {
+              v1 = ((r ^ c) & 1) ? max_val : 0;
+              v2 = ((r ^ c) & 1) ? 0 : max_val;
+            } else if (pat == 3) {
+              const uint16_t lo = static_cast<uint16_t>((1 << shift) - 1);
+              v1 = (c < 4) ? lo : static_cast<uint16_t>(max_val - lo);
+              v2 = (r < 4) ? static_cast<uint16_t>(max_val - lo) : lo;
+            } else if (pat == 4) {
+              v1 = static_cast<uint16_t>(((r * 31 + c * 3) << shift) & max_val);
+              v2 = static_cast<uint16_t>(((c * 29 + r * 5) << shift) & max_val);
+            } else {
+              v1 = static_cast<uint16_t>(rnd.Rand16() & max_val);
+              v2 = static_cast<uint16_t>(rnd.Rand16() & max_val);
+            }
+            img1[r * CDEF_BSTRIDE + c] = v1;
+            img2[r * CDEF_BSTRIDE + c] = v2;
+          }
+        }
+        int32_t ref_var[2] = { -1, -1 };
+        int32_t tst_var[2] = { -2, -2 };
+        int ref_dir[2] = { -1, -1 };
+        int tst_dir[2] = { -2, -2 };
+        ref_finddir_(img1, img2, CDEF_BSTRIDE, &ref_var[0], &ref_var[1], shift,
+                     &ref_dir[0], &ref_dir[1]);
+        API_REGISTER_STATE_CHECK(finddir_(img1, img2, CDEF_BSTRIDE, &tst_var[0],
+                                          &tst_var[1], shift, &tst_dir[0],
+                                          &tst_dir[1]));
+        for (int j = 0; j < 2; ++j) {
+          ASSERT_EQ(ref_dir[j], tst_dir[j])
+              << "shift=" << shift << " pair=" << pair << " pat=" << pat
+              << " blk=" << j;
+          ASSERT_EQ(ref_var[j], tst_var[j])
+              << "shift=" << shift << " pair=" << pair << " pat=" << pat
+              << " blk=" << j;
+        }
+      }
+    }
+  }
+}
+
 TEST_P(CDEFFindDirDualSpeedTest, DISABLED_TestSpeed) {
   test_finddir_dual_speed(finddir_, ref_finddir_);
 }
@@ -760,6 +843,58 @@ INSTANTIATE_TEST_SUITE_P(
     AVX2, CDEFCopyRect8to16Test,
     ::testing::Values(make_tuple(&cdef_copy_rect8_8bit_to_16bit_c,
                                  &cdef_copy_rect8_8bit_to_16bit_avx2)));
+
+TEST(AVX2, CDEFCopyRect8to16WidthsAndAlignments) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  static const int kWidths[] = { 1,  2,  3,  4,  5,  6,  7,  8,   12,  15,
+                                 16, 31, 32, 63, 64, 79, 95, 127, 128, 135 };
+  static const int kHeights[] = { 2, 4, 6, 8 };
+  constexpr int kSrcStride = 157;
+  constexpr int kDstStride = 163;
+  constexpr int kMaxRows = 12;
+  constexpr uint16_t kCanary = 0x5aa5;
+  std::vector<uint8_t> src_buf(static_cast<size_t>(kSrcStride) * kMaxRows + 32);
+  std::vector<uint16_t> ref_buf(static_cast<size_t>(kDstStride) * kMaxRows +
+                                32);
+  std::vector<uint16_t> tst_buf(static_cast<size_t>(kDstStride) * kMaxRows +
+                                32);
+
+  for (int src_off : { 0, 1, 3, 7 }) {
+    for (int dst_off : { 0, 1, 3 }) {
+      for (int height : kHeights) {
+        for (int width : kWidths) {
+          for (size_t idx = 0; idx < src_buf.size(); ++idx) {
+            src_buf[idx] = rnd.Rand8();
+          }
+          std::fill(ref_buf.begin(), ref_buf.end(), kCanary);
+          std::fill(tst_buf.begin(), tst_buf.end(), kCanary);
+          const uint8_t *const src_ptr = src_buf.data() + src_off;
+          uint16_t *const ref_ptr = ref_buf.data() + dst_off;
+          uint16_t *const tst_ptr = tst_buf.data() + dst_off;
+          cdef_copy_rect8_8bit_to_16bit_c(ref_ptr, kDstStride, src_ptr,
+                                          kSrcStride, width, height);
+          API_REGISTER_STATE_CHECK(cdef_copy_rect8_8bit_to_16bit_avx2(
+              tst_ptr, kDstStride, src_ptr, kSrcStride, width, height));
+          for (size_t idx = 0; idx < ref_buf.size(); ++idx) {
+            const bool in_dst = idx >= static_cast<size_t>(dst_off);
+            const size_t rel = in_dst ? idx - static_cast<size_t>(dst_off) : 0;
+            const size_t r = rel / static_cast<size_t>(kDstStride);
+            const size_t c = rel % static_cast<size_t>(kDstStride);
+            const bool in_rect = in_dst && r < static_cast<size_t>(height) &&
+                                 c < static_cast<size_t>(width);
+            ASSERT_EQ(ref_buf[idx], tst_buf[idx])
+                << (in_rect ? "mismatch"
+                            : (!in_dst ? "pre-dst canary overwrite"
+                                       : "canary overwrite"))
+                << " idx=" << idx << " r=" << r << " c=" << c
+                << " width=" << width << " height=" << height
+                << " src_off=" << src_off << " dst_off=" << dst_off;
+          }
+        }
+      }
+    }
+  }
+}
 
 #if CONFIG_AV1_HIGHBITDEPTH
 INSTANTIATE_TEST_SUITE_P(
