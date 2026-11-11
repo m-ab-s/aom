@@ -951,6 +951,13 @@ typedef struct macroblock {
   CB_COEFF_BUFFER *cb_coef_buff;
   //! Offset of current coding block's coeff buffer relative to the sb.
   uint16_t cb_offset[PLANE_TYPES];
+  /*! \brief Per-plane cursor (in tran_low_t units) into cb_coef_buff.
+   *
+   * Reset per superblock in coding (when cb_offset[PLANE_TYPE_Y] == 0) and
+   * write_modes(). Coefficient writers and av1_write_coeffs_txb() must
+   * advance it in matching order, improving cache locality.
+   */
+  uint16_t tc_pos[MAX_MB_PLANE];
 
   //! Modified source and masks used for fast OBMC search.
   OBMCBuffer obmc_buffer;
