@@ -2443,6 +2443,128 @@ TEST(EncodeAPI, ChromaOnlyChangeRealtime) { TestChromaOnlyChange(false); }
 TEST(EncodeAPI, ChromaOnlyChangeHoldLastRealtime) {
   TestChromaOnlyChange(true);
 }
+
+// Returns 0 or 1, the same for the same seed and 2x2 cell.
+int TextNoise(int seed, int r, int c) {
+  // 64 bit math, since the integer sanitizer reports unsigned wraparound.
+  uint64_t h = (static_cast<uint64_t>(seed) * 2654435761u ^
+                static_cast<uint64_t>(r / 2) * 40503u ^
+                static_cast<uint64_t>(c / 2) * 2246822519u) &
+               0xffffffffu;
+  h ^= h >> 13;
+  h = (h * 0x5bd1e995u) & 0xffffffffu;
+  h ^= h >> 15;
+  return h & 1;
+}
+
+// Fills a 4:2:0 frame with two level text on colored 8x8 cells, moved up by
+// `offset` rows. A chroma sample is the mean of its 2x2 luma positions, so an
+// odd offset moves the chroma by half a pel.
+void FillColoredText(aom_image_t *img, int offset) {
+  for (unsigned int y = 0; y < img->d_h; ++y) {
+    uint8_t *row = img->planes[0] + y * img->stride[0];
+    for (unsigned int x = 0; x < img->d_w; ++x) {
+      row[x] = TextNoise(7, y + offset, x) ? 220 : 40;
+    }
+  }
+  for (unsigned int y = 0; y < (img->d_h + 1) >> 1; ++y) {
+    uint8_t *u = img->planes[1] + y * img->stride[1];
+    uint8_t *v = img->planes[2] + y * img->stride[2];
+    for (unsigned int x = 0; x < (img->d_w + 1) >> 1; ++x) {
+      int cells = 0;
+      for (int i = 0; i < 4; ++i) {
+        cells += TextNoise(11, (2 * y + (i >> 1) + offset) / 8,
+                           (2 * x + (i & 1)) / 8);
+      }
+      u[x] = (cells * 90 + (4 - cells) * 160 + 2) / 4;
+      v[x] = (cells * 170 + (4 - cells) * 100 + 2) / 4;
+    }
+  }
+}
+
+// Scrolls colored text up in realtime mode, by 8 rows and by 5 rows, which
+// puts the chroma at half pel. In the second frame an 8x8 chroma area of the
+// moved text also changes its color a little. The blocks there move and skip,
+// and their decoded chroma must still follow the source.
+TEST(EncodeAPI, ChromaChangeInMovedBlockRealtime) {
+  constexpr int kSize = 128;
+  // Chroma position and size of the area that changes color.
+  constexpr int kPatchX = 40;
+  constexpr int kPatchY = 8;
+  constexpr int kPatchSize = 8;
+  constexpr int kPatchDelta = 12;
+  for (const int scroll : { 8, 5 }) {
+    for (int speed = 7; speed <= 11; ++speed) {
+      SCOPED_TRACE(testing::Message()
+                   << "scroll " << scroll << ", speed " << speed);
+      aom_codec_iface_t *iface = aom_codec_av1_cx();
+      aom_codec_enc_cfg_t cfg;
+      ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+                AOM_CODEC_OK);
+      cfg.g_w = kSize;
+      cfg.g_h = kSize;
+      cfg.g_lag_in_frames = 0;
+      cfg.g_threads = 1;
+      cfg.rc_min_quantizer = 20;
+      cfg.rc_max_quantizer = 20;
+
+      aom_codec_ctx_t enc;
+      ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+      ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, speed), AOM_CODEC_OK);
+      ASSERT_EQ(
+          aom_codec_control(&enc, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN),
+          AOM_CODEC_OK);
+      // Decode to 8 bit buffers even when FORCE_HIGHBITDEPTH_DECODING is on.
+      aom_codec_dec_cfg_t dec_cfg = {};
+      dec_cfg.allow_lowbitdepth = 1;
+      aom_codec_ctx_t dec;
+      ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+                AOM_CODEC_OK);
+
+      aom_image_t *img =
+          aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kSize, kSize, 1);
+      ASSERT_NE(img, nullptr);
+      for (int frame = 0; frame < 2; ++frame) {
+        FillColoredText(img, frame * scroll);
+        if (frame == 1) {
+          for (int y = kPatchY; y < kPatchY + kPatchSize; ++y) {
+            uint8_t *row = img->planes[1] + y * img->stride[1] + kPatchX;
+            for (int x = 0; x < kPatchSize; ++x) row[x] += kPatchDelta;
+          }
+        }
+        ASSERT_EQ(aom_codec_encode(&enc, img, frame, 1, 0), AOM_CODEC_OK);
+        aom_codec_iter_t iter = nullptr;
+        while (const aom_codec_cx_pkt_t *pkt =
+                   aom_codec_get_cx_data(&enc, &iter)) {
+          if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+          ASSERT_EQ(aom_codec_decode(
+                        &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                        pkt->data.frame.sz, nullptr),
+                    AOM_CODEC_OK);
+          aom_codec_iter_t dec_iter = nullptr;
+          const aom_image_t *decoded = aom_codec_get_frame(&dec, &dec_iter);
+          ASSERT_NE(decoded, nullptr);
+          if (frame == 0) continue;
+          int sse = 0;
+          for (int y = kPatchY; y < kPatchY + kPatchSize; ++y) {
+            const uint8_t *src = img->planes[1] + y * img->stride[1];
+            const uint8_t *out = decoded->planes[1] + y * decoded->stride[1];
+            for (int x = kPatchX; x < kPatchX + kPatchSize; ++x) {
+              const int diff = out[x] - src[x];
+              sse += diff * diff;
+            }
+          }
+          // 30 dB or better. The old color gives about 27 dB.
+          EXPECT_LT(sse, 65 * kPatchSize * kPatchSize);
+        }
+      }
+
+      aom_img_free(img);
+      ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+      ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+    }
+  }
+}
 #endif  // CONFIG_AV1_DECODER
 
 #if !CONFIG_REALTIME_ONLY

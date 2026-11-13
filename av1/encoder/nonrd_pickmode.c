@@ -592,14 +592,13 @@ static int ac_thr_factor(int speed, int width, int height, int norm_sum) {
   return 1;
 }
 
-// Builds the inter prediction of one chroma plane and checks if its residual
+// Checks if the residual of one chroma plane against the prediction in dst
 // would quantize to zero.
-static bool is_uv_plane_skippable(const AV1_COMP *cpi, MACROBLOCK *x,
-                                  BLOCK_SIZE bsize, int mi_row, int mi_col,
-                                  int plane) {
-  MACROBLOCKD *const xd = &x->e_mbd;
-  struct macroblock_plane *const puv = &x->plane[plane];
-  struct macroblockd_plane *const puvd = &xd->plane[plane];
+static bool is_uv_plane_skippable(const AV1_COMP *cpi, const MACROBLOCK *x,
+                                  BLOCK_SIZE bsize, int plane) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const struct macroblock_plane *const puv = &x->plane[plane];
+  const struct macroblockd_plane *const puvd = &xd->plane[plane];
   const BLOCK_SIZE uv_bsize =
       get_plane_block_size(bsize, puvd->subsampling_x, puvd->subsampling_y);
   // Adjust these thresholds for UV.
@@ -610,19 +609,17 @@ static bool is_uv_plane_skippable(const AV1_COMP *cpi, MACROBLOCK *x,
   const int64_t uv_ac_thr =
       (puv->dequant_QTX[1] * puv->dequant_QTX[1]) >> shift_ac;
   unsigned int sse;
-  av1_enc_build_inter_predictor(&cpi->common, xd, mi_row, mi_col, NULL, bsize,
-                                plane, plane);
   const unsigned int var = cpi->ppi->fn_ptr[uv_bsize].vf(
       puv->src.buf, puv->src.stride, puvd->dst.buf, puvd->dst.stride, &sse);
   return (var < uv_ac_thr || var == 0) && (sse - var < uv_dc_thr || sse == var);
 }
 
-// Checks the zero mv residual of one chroma plane in parts of 8x8 or less, so
-// a small change in a big block is not averaged out. A part fails when its
-// error is above half the squared quantizer step per pixel.
-static bool is_zero_mv_uv_plane_skippable(const AV1_COMP *cpi,
-                                          const MACROBLOCK *x, BLOCK_SIZE bsize,
-                                          int plane) {
+// Checks the residual of one chroma plane in parts of 8x8 or less, so a small
+// error in a big block is not averaged out. A part fails when its error is
+// above half the squared quantizer step per pixel.
+static bool is_uv_plane_skippable_8x8(const AV1_COMP *cpi, const MACROBLOCK *x,
+                                      BLOCK_SIZE bsize, int plane,
+                                      const struct buf_2d *pred_buf) {
   const MACROBLOCKD *const xd = &x->e_mbd;
   const struct macroblock_plane *const p = &x->plane[plane];
   const struct macroblockd_plane *const pd = &xd->plane[plane];
@@ -639,8 +636,8 @@ static bool is_zero_mv_uv_plane_skippable(const AV1_COMP *cpi,
   // The variance functions return the error in 8 bit scale.
   const uint64_t qstep = p->dequant_QTX[1] >> (xd->bd - 5);
   const uint64_t thr_pel = qstep * qstep;
-  const uint8_t *const pred = pd->pre[0].buf;
-  const int pred_stride = pd->pre[0].stride;
+  const uint8_t *const pred = pred_buf->buf;
+  const int pred_stride = pred_buf->stride;
   unsigned int sse;
   cpi->ppi->fn_ptr[uv_bsize].vf(p->src.buf, p->src.stride, pred, pred_stride,
                                 &sse);
@@ -757,8 +754,9 @@ static inline void set_early_term_based_on_uv_plane(
       int j = plane - 1;
       skip_uv[j] = 1;
       if (x->color_sensitivity[COLOR_SENS_IDX(plane)]) {
-        skip_uv[j] =
-            is_uv_plane_skippable(cpi, x, bsize, mi_row, mi_col, plane);
+        av1_enc_build_inter_predictor(cm, &x->e_mbd, mi_row, mi_col, NULL,
+                                      bsize, plane, plane);
+        skip_uv[j] = is_uv_plane_skippable(cpi, x, bsize, plane);
         if (!skip_uv[j]) break;
       }
     }
@@ -4066,9 +4064,10 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
     txfm_info->skip_txfm = best_pickmode->best_mode_skip_txfm;
   }
   // Color sensitivity is set from the zero mv chroma, so a skipped block with
-  // motion may still have a chroma plane that was never checked. At zero mv
-  // it can still miss a small change, and the uv model averages the error
-  // over the whole block, so every chroma plane gets a local check there.
+  // motion may still have a chroma plane that was never checked. It can also
+  // miss a small change, and the uv model averages the error over the whole
+  // block, so zero mv planes get a local check, and moved planes too when
+  // check_moved_skip_uv_8x8 is set.
   const int num_planes = av1_num_planes(cm);
   if (txfm_info->skip_txfm && num_planes > 1 && xd->is_chroma_ref &&
       is_inter_block(mi) && !has_second_ref(mi)) {
@@ -4077,15 +4076,29 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
     set_ref_ptrs(cm, xd, ref, NONE_FRAME);
     if (search_state.use_scaled_ref_frame[ref])
       xd->block_ref_scale_factors[0] = &sf_no_scale;
+    const bool check_8x8 = zero_mv || cpi->sf.rt_sf.check_moved_skip_uv_8x8;
     for (int plane = AOM_PLANE_U; plane < num_planes; ++plane) {
-      if (!zero_mv && x->color_sensitivity[COLOR_SENS_IDX(plane)]) continue;
-      xd->plane[plane].pre[0] = search_state.yv12_mb[ref][plane];
-      const bool skippable =
-          zero_mv ? (ref == LAST_FRAME && x->uv_unchanged_sb[plane - 1]) ||
-                        is_zero_mv_uv_plane_skippable(cpi, x, bsize, plane) ||
-                        is_uv_source_unchanged(cpi, x, bsize, plane)
-                  : is_uv_plane_skippable(cpi, x, bsize, mi_row, mi_col, plane);
-      if (!skippable) {
+      const bool color_sensitive = x->color_sensitivity[COLOR_SENS_IDX(plane)];
+      if (!zero_mv && color_sensitive && !check_8x8) continue;
+      struct macroblockd_plane *const uv_pd = &xd->plane[plane];
+      uv_pd->pre[0] = search_state.yv12_mb[ref][plane];
+      const struct buf_2d *pred = &uv_pd->pre[0];
+      bool skippable = true;
+      if (!zero_mv) {
+        av1_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
+                                      plane, plane);
+        pred = &uv_pd->dst;
+        // A moved plane left out of the mode search must pass the whole block
+        // check.
+        if (!color_sensitive)
+          skippable = is_uv_plane_skippable(cpi, x, bsize, plane);
+      }
+      const bool uv_unchanged =
+          zero_mv && ref == LAST_FRAME && x->uv_unchanged_sb[plane - 1];
+      if (!skippable ||
+          (check_8x8 && !uv_unchanged &&
+           !is_uv_plane_skippable_8x8(cpi, x, bsize, plane, pred) &&
+           !(zero_mv && is_uv_source_unchanged(cpi, x, bsize, plane)))) {
         txfm_info->skip_txfm = 0;
         best_pickmode->best_mode_skip_txfm = 0;
         search_state.best_rdc.skip_txfm = 0;

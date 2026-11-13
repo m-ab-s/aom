@@ -2221,6 +2221,10 @@ typedef struct REAL_TIME_SPEED_FEATURES {
 
   // Skip NEWMV mode evaluation based on sad for screen content.
   int skip_newmv_mode_sad_screen;
+
+  // Checks the chroma of a skipped block with motion in 8x8 parts, like the
+  // check for zero motion. Only used for nonrd_pickmode.
+  bool check_moved_skip_uv_8x8;
 } REAL_TIME_SPEED_FEATURES;
 
 /*!\endcond */
