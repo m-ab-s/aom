@@ -2229,6 +2229,11 @@ typedef struct REAL_TIME_SPEED_FEATURES {
   // Checks the chroma of a skipped block with motion in 8x8 parts, like the
   // check for zero motion. Only used for nonrd_pickmode.
   bool check_moved_skip_uv_8x8;
+
+  // Splits a 128x128, 64x64 or 32x32 block in 4:2:0 when an 8x8 chroma area
+  // would lose its detail in the chroma transforms of the block. Only used for
+  // nonrd partitioning.
+  bool split_for_chroma_detail;
 } REAL_TIME_SPEED_FEATURES;
 
 /*!\endcond */

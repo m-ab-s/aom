@@ -4200,6 +4200,7 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
 #endif  // COLLECT_NONRD_PICK_MODE_STAT
 
   *rd_cost = search_state.best_rdc;
+  x->best_pred_sse_y = best_pickmode->best_sse;
 
   mi->num_proj_ref = 0;
   if (warped_motion_update_num_proj_ref(cpi, mi)) {

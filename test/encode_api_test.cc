@@ -2723,6 +2723,163 @@ TEST(EncodeAPI, ChromaChangeAtFrameEdgeRealtime) {
     }
   }
 }
+
+// Superblock size, which is also the frame width. Then the frame height, the
+// chroma position and size of a dot, and the quantizer.
+struct ChromaDotCase {
+  int sb_size;
+  int height;
+  int x;
+  int y;
+  int size;
+  int q;
+};
+
+// Codes a flat screen of one superblock width in realtime mode. In the second
+// frame a chroma dot appears and the luma changes to the given level. Checks
+// that the decoded dot keeps its color.
+void CodeChromaDot(const ChromaDotCase &dot, int bit_depth, int luma,
+                   int speed) {
+  // Color change of the dot.
+  constexpr int kDotDelta = 30;
+  const int width = dot.sb_size;
+  const int shift = bit_depth - 8;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = width;
+  cfg.g_h = dot.height;
+  cfg.g_bit_depth = static_cast<aom_bit_depth_t>(bit_depth);
+  cfg.g_input_bit_depth = bit_depth;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_threads = 1;
+  cfg.rc_min_quantizer = dot.q;
+  cfg.rc_max_quantizer = dot.q;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg,
+                               shift ? AOM_CODEC_USE_HIGHBITDEPTH : 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, speed), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SUPERBLOCK_SIZE,
+                              dot.sb_size == 128 ? AOM_SUPERBLOCK_SIZE_128X128
+                                                 : AOM_SUPERBLOCK_SIZE_64X64),
+            AOM_CODEC_OK);
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.allow_lowbitdepth = 1;
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+
+  aom_image_t *img =
+      aom_img_alloc(nullptr, shift ? AOM_IMG_FMT_I42016 : AOM_IMG_FMT_I420,
+                    width, dot.height, 1);
+  ASSERT_NE(img, nullptr);
+  // Sets count samples of a row to an 8 bit level.
+  const auto fill = [&](int plane, int y, int x, int count, int value) {
+    uint8_t *row = img->planes[plane] + y * img->stride[plane];
+    if (shift == 0) {
+      memset(row + x, value, count);
+      return;
+    }
+    uint16_t *row16 = reinterpret_cast<uint16_t *>(row);
+    for (int i = x; i < x + count; ++i) {
+      row16[i] = static_cast<uint16_t>(value << shift);
+    }
+  };
+  // The decoder may return 16 bit buffers for an 8 bit stream.
+  const auto sample = [](const aom_image_t *image, int plane, int x, int y) {
+    const uint8_t *row = image->planes[plane] + y * image->stride[plane];
+    if (image->fmt & AOM_IMG_FMT_HIGHBITDEPTH) {
+      return static_cast<int>(reinterpret_cast<const uint16_t *>(row)[x]);
+    }
+    return static_cast<int>(row[x]);
+  };
+  for (int frame = 0; frame < 2; ++frame) {
+    for (int y = 0; y < dot.height; ++y) {
+      fill(0, y, 0, width, frame ? luma : 128);
+    }
+    for (int plane = 1; plane < 3; ++plane) {
+      for (int y = 0; y < dot.height / 2; ++y) {
+        fill(plane, y, 0, width / 2, 128);
+        if (frame == 1 && y >= dot.y && y < dot.y + dot.size) {
+          fill(plane, y, dot.x, dot.size,
+               plane == 1 ? 128 + kDotDelta : 128 - kDotDelta);
+        }
+      }
+    }
+    ASSERT_EQ(aom_codec_encode(&enc, img, frame, 1, 0), AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+      if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+      ASSERT_EQ(aom_codec_decode(
+                    &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                    pkt->data.frame.sz, nullptr),
+                AOM_CODEC_OK);
+      aom_codec_iter_t dec_iter = nullptr;
+      const aom_image_t *decoded = aom_codec_get_frame(&dec, &dec_iter);
+      ASSERT_NE(decoded, nullptr);
+      if (frame == 0) continue;
+      for (int plane = 1; plane < 3; ++plane) {
+        int sse = 0;
+        for (int y = dot.y; y < dot.y + dot.size; ++y) {
+          for (int x = dot.x; x < dot.x + dot.size; ++x) {
+            const int diff =
+                sample(decoded, plane, x, y) - sample(img, plane, x, y);
+            sse += diff * diff;
+          }
+        }
+        // 30 dB or better in 8 bit scale. A lost dot gives 19 to 28 dB.
+        EXPECT_LT(sse, (65 * dot.size * dot.size) << (2 * shift))
+            << "plane " << plane;
+      }
+    }
+  }
+
+  aom_img_free(img);
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+// The luma stays flat, so the block stays as large as the superblock, and its
+// 32x32 chroma transforms must not lose a chroma dot. A smaller dot must not be
+// lost in the 16x16 chroma transform of the 32x32 block it ends up in either.
+// With the same luma the block is coded inter, with a new luma level intra. In
+// the 64x48 frame the dot is in a quarter that crosses the bottom edge, and
+// only the inter block is coded, since the intra one keeps the dot anyway. In
+// the 128x128 frame the dot is in the last quarter of the superblock. 10 bit
+// codes the 64x64 frame only.
+TEST(EncodeAPI, ChromaDotInFlatBlockRealtime) {
+  constexpr ChromaDotCase kDots[] = {
+    { 64, 64, 8, 8, 4, 20 },     { 64, 64, 4, 4, 2, 18 },
+    { 64, 48, 8, 18, 4, 20 },    { 64, 48, 4, 18, 2, 18 },
+    { 128, 128, 40, 40, 4, 20 }, { 128, 128, 36, 36, 2, 18 },
+  };
+#if CONFIG_AV1_HIGHBITDEPTH
+  constexpr int kBitDepths[] = { 8, 10 };
+#else
+  constexpr int kBitDepths[] = { 8 };
+#endif
+  for (const int bit_depth : kBitDepths) {
+    for (const ChromaDotCase &dot : kDots) {
+      if (bit_depth > 8 && dot.height != 64) continue;
+      for (const int luma : { 128, 60 }) {
+        if (luma != 128 && dot.height == 48) continue;
+        for (const int speed : { 7, 9, 11 }) {
+          SCOPED_TRACE(testing::Message()
+                       << "bit depth " << bit_depth << ", superblock "
+                       << dot.sb_size << ", height " << dot.height
+                       << ", dot size " << dot.size << ", luma " << luma
+                       << ", speed " << speed);
+          CodeChromaDot(dot, bit_depth, luma, speed);
+        }
+      }
+    }
+  }
+}
 #endif  // CONFIG_AV1_DECODER
 
 #if !CONFIG_REALTIME_ONLY
