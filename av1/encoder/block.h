@@ -1379,6 +1379,11 @@ typedef struct macroblock {
    * of moving color objects.
    */
   uint8_t color_sensitivity_sb[MAX_MB_PLANE - 1];
+  /*!
+   * Set for a chroma plane whose superblock SAD against LAST at zero mv is
+   * the same as in the previous frame, see SbUvSad.
+   */
+  bool uv_unchanged_sb[MAX_MB_PLANE - 1];
   //! Color sensitivity flag for the superblock for golden reference.
   uint8_t color_sensitivity_sb_g[MAX_MB_PLANE - 1];
   //! Color sensitivity flag for the superblock for altref reference.

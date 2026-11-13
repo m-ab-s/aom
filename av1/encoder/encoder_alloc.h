@@ -469,6 +469,10 @@ static inline void dealloc_compressor_data(AV1_COMP *cpi) {
   cpi->consec_zero_mv = NULL;
   cpi->consec_zero_mv_alloc_size = 0;
 
+  aom_free(cpi->sb_uv_sad);
+  cpi->sb_uv_sad = NULL;
+  cpi->sb_uv_sad_alloc_size = 0;
+
   aom_free(cpi->src_sad_blk_64x64);
   cpi->src_sad_blk_64x64 = NULL;
 

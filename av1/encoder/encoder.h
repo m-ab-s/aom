@@ -2923,6 +2923,26 @@ typedef struct AV1_PRIMARY {
 } AV1_PRIMARY;
 
 /*!
+ * \brief Chroma SAD of a superblock against LAST at zero mv, kept for the
+ * next frame.
+ */
+typedef struct {
+  /*!
+   * SAD of each chroma plane.
+   */
+  unsigned int uv_sad[MAX_MB_PLANE - 1];
+  /*!
+   * Frame number plus one of the frame that measured the SAD, 0 if none did.
+   */
+  unsigned int frame;
+  /*!
+   * Set when a block of the superblock was coded as anything but a zero mv
+   * LAST skip in that frame.
+   */
+  bool coded;
+} SbUvSad;
+
+/*!
  * \brief Top level encoder structure.
  */
 typedef struct AV1_COMP {
@@ -3554,6 +3574,16 @@ typedef struct AV1_COMP {
    * Allocated memory size for |consec_zero_mv|.
    */
   int consec_zero_mv_alloc_size;
+
+  /*!
+   * Chroma SAD of each superblock in the previous frame.
+   */
+  SbUvSad *sb_uv_sad;
+
+  /*!
+   * Allocated number of entries in |sb_uv_sad|.
+   */
+  int sb_uv_sad_alloc_size;
 
   /*!
    * Block size of first pass encoding
@@ -4232,6 +4262,17 @@ static inline int has_no_stats_stage(const AV1_COMP *const cpi) {
 static inline int is_one_pass_rt_lag_params(const AV1_COMP *cpi) {
   return cpi->oxcf.pass == AOM_RC_ONE_PASS &&
          cpi->oxcf.gf_cfg.lag_in_frames > 0 && cpi->oxcf.mode == REALTIME;
+}
+
+// Returns the chroma SAD entry of the superblock at mi_row, mi_col, or NULL
+// when the table does not cover the frame.
+static inline SbUvSad *av1_get_sb_uv_sad(const AV1_COMP *cpi, int mi_row,
+                                         int mi_col) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const int sb_log2 = cm->seq_params->mib_size_log2;
+  const int sb_cols = CEIL_POWER_OF_TWO(cm->mi_params.mi_cols, sb_log2);
+  const int index = (mi_row >> sb_log2) * sb_cols + (mi_col >> sb_log2);
+  return index < cpi->sb_uv_sad_alloc_size ? &cpi->sb_uv_sad[index] : NULL;
 }
 
 static inline int is_one_pass_rt_params(const AV1_COMP *cpi) {

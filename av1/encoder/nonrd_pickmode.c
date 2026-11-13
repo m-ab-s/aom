@@ -617,6 +617,83 @@ static bool is_uv_plane_skippable(const AV1_COMP *cpi, MACROBLOCK *x,
   return (var < uv_ac_thr || var == 0) && (sse - var < uv_dc_thr || sse == var);
 }
 
+// Checks the zero mv residual of one chroma plane in parts of 8x8 or less, so
+// a small change in a big block is not averaged out. A part fails when its
+// error is above half the squared quantizer step per pixel.
+static bool is_zero_mv_uv_plane_skippable(const AV1_COMP *cpi,
+                                          const MACROBLOCK *x, BLOCK_SIZE bsize,
+                                          int plane) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const struct macroblock_plane *const p = &x->plane[plane];
+  const struct macroblockd_plane *const pd = &xd->plane[plane];
+  const BLOCK_SIZE uv_bsize =
+      get_plane_block_size(bsize, pd->subsampling_x, pd->subsampling_y);
+  int bw = block_size_wide[uv_bsize];
+  int bh = block_size_high[uv_bsize];
+  if (xd->mb_to_right_edge < 0)
+    bw += xd->mb_to_right_edge >> (3 + pd->subsampling_x);
+  if (xd->mb_to_bottom_edge < 0)
+    bh += xd->mb_to_bottom_edge >> (3 + pd->subsampling_y);
+  bw = AOMMAX(ALIGN_POWER_OF_TWO(bw, 2), 4);
+  bh = AOMMAX(ALIGN_POWER_OF_TWO(bh, 2), 4);
+  // The variance functions return the error in 8 bit scale.
+  const uint64_t qstep = p->dequant_QTX[1] >> (xd->bd - 5);
+  const uint64_t thr_pel = qstep * qstep;
+  const uint8_t *const pred = pd->pre[0].buf;
+  const int pred_stride = pd->pre[0].stride;
+  unsigned int sse;
+  cpi->ppi->fn_ptr[uv_bsize].vf(p->src.buf, p->src.stride, pred, pred_stride,
+                                &sse);
+  // No part can fail when the whole block is below the smallest part limit.
+  const int min_w = (bw & 7) ? 4 : 8;
+  const int min_h = (bh & 7) ? 4 : 8;
+  if (sse <= (thr_pel * min_w * min_h) >> 1) return true;
+  for (int r = 0; r < bh; r += 8) {
+    const int h = AOMMIN(bh - r, 8);
+    for (int c = 0; c < bw; c += 8) {
+      const int w = AOMMIN(bw - c, 8);
+      const BLOCK_SIZE sub_bsize = w == 8 ? (h == 8 ? BLOCK_8X8 : BLOCK_8X4)
+                                          : (h == 8 ? BLOCK_4X8 : BLOCK_4X4);
+      cpi->ppi->fn_ptr[sub_bsize].vf(p->src.buf + r * p->src.stride + c,
+                                     p->src.stride, pred + r * pred_stride + c,
+                                     pred_stride, &sse);
+      if (sse > (thr_pel * w * h) >> 1) return false;
+    }
+  }
+  return true;
+}
+
+// Returns true when the source of a chroma plane of the block did not change
+// since LAST was coded. Its error is then old, and coding the block again at
+// a lower q only spends bits.
+static bool is_uv_source_unchanged(const AV1_COMP *cpi, const MACROBLOCK *x,
+                                   BLOCK_SIZE bsize, int plane) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const YV12_BUFFER_CONFIG *const last_src = cpi->last_source;
+  if (xd->mi[0]->ref_frame[0] != LAST_FRAME || last_src == NULL ||
+      last_src->y_width != cpi->source->y_width ||
+      last_src->y_height != cpi->source->y_height)
+    return false;
+  // Without SVC the last source is the previous frame, so LAST has to be the
+  // previous frame too.
+  if (!cpi->ppi->use_svc &&
+      get_ref_frame_buf(cm, LAST_FRAME)->display_order_hint + 1 !=
+          cm->current_frame.display_order_hint)
+    return false;
+  const struct macroblock_plane *const p = &x->plane[plane];
+  const struct macroblockd_plane *const pd = &xd->plane[plane];
+  const BLOCK_SIZE uv_bsize =
+      get_plane_block_size(bsize, pd->subsampling_x, pd->subsampling_y);
+  struct buf_2d last;
+  setup_pred_plane(&last, bsize, last_src->buffers[plane],
+                   last_src->uv_crop_width, last_src->uv_crop_height,
+                   last_src->uv_stride, xd->mi_row, xd->mi_col, NULL,
+                   pd->subsampling_x, pd->subsampling_y);
+  return cpi->ppi->fn_ptr[uv_bsize].sdf(p->src.buf, p->src.stride, last.buf,
+                                        last.stride) == 0;
+}
+
 // Sets early_term flag based on chroma planes prediction
 static inline void set_early_term_based_on_uv_plane(
     AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int mi_row, int mi_col,
@@ -3989,18 +4066,26 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
     txfm_info->skip_txfm = best_pickmode->best_mode_skip_txfm;
   }
   // Color sensitivity is set from the zero mv chroma, so a skipped block with
-  // motion may still have a chroma plane that was never checked.
+  // motion may still have a chroma plane that was never checked. At zero mv
+  // it can still miss a small change, and the uv model averages the error
+  // over the whole block, so every chroma plane gets a local check there.
   const int num_planes = av1_num_planes(cm);
   if (txfm_info->skip_txfm && num_planes > 1 && xd->is_chroma_ref &&
-      is_inter_block(mi) && !has_second_ref(mi) && mi->mv[0].as_int != 0) {
+      is_inter_block(mi) && !has_second_ref(mi)) {
     const MV_REFERENCE_FRAME ref = mi->ref_frame[0];
+    const bool zero_mv = mi->mv[0].as_int == 0;
     set_ref_ptrs(cm, xd, ref, NONE_FRAME);
     if (search_state.use_scaled_ref_frame[ref])
       xd->block_ref_scale_factors[0] = &sf_no_scale;
     for (int plane = AOM_PLANE_U; plane < num_planes; ++plane) {
-      if (x->color_sensitivity[COLOR_SENS_IDX(plane)]) continue;
+      if (!zero_mv && x->color_sensitivity[COLOR_SENS_IDX(plane)]) continue;
       xd->plane[plane].pre[0] = search_state.yv12_mb[ref][plane];
-      if (!is_uv_plane_skippable(cpi, x, bsize, mi_row, mi_col, plane)) {
+      const bool skippable =
+          zero_mv ? (ref == LAST_FRAME && x->uv_unchanged_sb[plane - 1]) ||
+                        is_zero_mv_uv_plane_skippable(cpi, x, bsize, plane) ||
+                        is_uv_source_unchanged(cpi, x, bsize, plane)
+                  : is_uv_plane_skippable(cpi, x, bsize, mi_row, mi_col, plane);
+      if (!skippable) {
         txfm_info->skip_txfm = 0;
         best_pickmode->best_mode_skip_txfm = 0;
         search_state.best_rdc.skip_txfm = 0;

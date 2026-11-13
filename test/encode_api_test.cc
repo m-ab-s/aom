@@ -2180,6 +2180,122 @@ TEST(EncodeAPI, IntraBCKeyFrameCodesChroma) {
   ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
+
+// Fills the luma with a static text like pattern and the chroma with gray.
+void FillStaticScreen(aom_image_t *img) {
+  for (unsigned int y = 0; y < img->d_h; ++y) {
+    uint8_t *row = img->planes[0] + y * img->stride[0];
+    for (unsigned int x = 0; x < img->d_w; ++x) {
+      row[x] = ((x * 7 + y * 3) % 11 < 3 && ((x ^ y) & 4)) ? 32 : 224;
+    }
+  }
+  const unsigned int uv_w = (img->d_w + 1) >> 1;
+  const unsigned int uv_h = (img->d_h + 1) >> 1;
+  for (int plane = 1; plane < 3; ++plane) {
+    for (unsigned int y = 0; y < uv_h; ++y) {
+      memset(img->planes[plane] + y * img->stride[plane], 128, uv_w);
+    }
+  }
+}
+
+// Encodes a static screen in realtime mode. In the second frame new luma in
+// the left half of the first superblock hides the color change of an 8x8
+// chroma area in its static right half from the superblock chroma check. The
+// block there keeps zero motion and the same luma, and its decoded chroma
+// must still follow the source. With hold_last the second frame does not
+// refresh LAST and a third frame repeats its source.
+void TestChromaOnlyChange(bool hold_last) {
+  constexpr int kWidth = 128;
+  constexpr int kHeight = 128;
+  // Chroma position and size of the area that changes color.
+  constexpr int kPatchX = 20;
+  constexpr int kPatchY = 8;
+  constexpr int kPatchSize = 8;
+  constexpr int kPatchU = 192;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_threads = 1;
+  cfg.rc_min_quantizer = 20;
+  cfg.rc_max_quantizer = 20;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 11), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN),
+            AOM_CODEC_OK);
+  // Decode to 8 bit buffers even when FORCE_HIGHBITDEPTH_DECODING is on.
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.allow_lowbitdepth = 1;
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+
+  aom_image_t *img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1);
+  ASSERT_NE(img, nullptr);
+  FillStaticScreen(img);
+  ::libaom_test::ACMRandom rnd(::libaom_test::ACMRandom::DeterministicSeed());
+  const int num_frames = hold_last ? 3 : 2;
+  for (int frame = 0; frame < num_frames; ++frame) {
+    if (frame == 1) {
+      for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 32; ++x) {
+          img->planes[0][y * img->stride[0] + x] = rnd.Rand8();
+        }
+      }
+      for (int y = kPatchY; y < kPatchY + kPatchSize; ++y) {
+        memset(img->planes[1] + y * img->stride[1] + kPatchX, kPatchU,
+               kPatchSize);
+      }
+    }
+    if (hold_last) {
+      aom_svc_ref_frame_config_t ref_frame_config = {};
+      ref_frame_config.reference[0] = 1;
+      ref_frame_config.refresh[0] = frame != 1;
+      ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SVC_REF_FRAME_CONFIG,
+                                  &ref_frame_config),
+                AOM_CODEC_OK);
+    }
+    ASSERT_EQ(aom_codec_encode(&enc, img, frame, 1, 0), AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+      if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+      ASSERT_EQ(aom_codec_decode(
+                    &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                    pkt->data.frame.sz, nullptr),
+                AOM_CODEC_OK);
+      aom_codec_iter_t dec_iter = nullptr;
+      const aom_image_t *decoded = aom_codec_get_frame(&dec, &dec_iter);
+      ASSERT_NE(decoded, nullptr);
+      if (frame == 0) continue;
+      int sse = 0;
+      for (int y = kPatchY; y < kPatchY + kPatchSize; ++y) {
+        const uint8_t *row = decoded->planes[1] + y * decoded->stride[1];
+        for (int x = kPatchX; x < kPatchX + kPatchSize; ++x) {
+          const int diff = row[x] - kPatchU;
+          sse += diff * diff;
+        }
+      }
+      // 30 dB or better. The old color gives about 12 dB.
+      EXPECT_LT(sse, 65 * kPatchSize * kPatchSize);
+    }
+  }
+
+  aom_img_free(img);
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, ChromaOnlyChangeRealtime) { TestChromaOnlyChange(false); }
+
+TEST(EncodeAPI, ChromaOnlyChangeHoldLastRealtime) {
+  TestChromaOnlyChange(true);
+}
 #endif  // CONFIG_AV1_DECODER
 
 #if !CONFIG_REALTIME_ONLY

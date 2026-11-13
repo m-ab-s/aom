@@ -2190,6 +2190,13 @@ static void encode_b_nonrd(const AV1_COMP *const cpi, TileDataEnc *tile_data,
   encode_superblock(cpi, tile_data, td, tp, dry_run, bsize, rate);
   if (!dry_run) {
     update_cb_offsets(x, bsize, subsampling_x, subsampling_y);
+    // A coded block can change LAST for the next frame, see SbUvSad.
+    SbUvSad *const sb_uv_sad = av1_get_sb_uv_sad(cpi, mi_row, mi_col);
+    if (sb_uv_sad != NULL &&
+        !(is_inter_block(mbmi) && mbmi->ref_frame[0] == LAST_FRAME &&
+          mbmi->ref_frame[1] == NONE_FRAME && mbmi->mv[0].as_int == 0 &&
+          mbmi->motion_mode == SIMPLE_TRANSLATION && mbmi->skip_txfm))
+      sb_uv_sad->coded = true;
     if (has_second_ref(mbmi)) {
       if (mbmi->compound_idx == 0 ||
           mbmi->interinter_comp.type == COMPOUND_AVERAGE)

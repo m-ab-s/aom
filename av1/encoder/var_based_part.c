@@ -984,6 +984,31 @@ void av1_set_variance_partition_thresholds(AV1_COMP *cpi, int qindex,
   }
 }
 
+// Marks the chroma planes whose superblock SAD against LAST at zero mv is the
+// same as in the previous frame, where every block was a zero mv LAST skip.
+// LAST did not change there, so the chroma source most likely did not change
+// either. Without SVC LAST has to be the previous frame.
+static inline void set_uv_unchanged_sb(AV1_COMP *cpi, MACROBLOCK *x, int mi_row,
+                                       int mi_col, const unsigned int *uv_sad,
+                                       bool zero_mv_last) {
+  const AV1_COMMON *const cm = &cpi->common;
+  if (cpi->ppi->use_svc) return;
+  SbUvSad *const sb = av1_get_sb_uv_sad(cpi, mi_row, mi_col);
+  if (sb == NULL) return;
+  const unsigned int frame = cm->current_frame.frame_number;
+  const bool valid =
+      zero_mv_last &&
+      get_ref_frame_buf(cm, LAST_FRAME)->display_order_hint + 1 ==
+          cm->current_frame.display_order_hint;
+  const bool prev_valid = valid && sb->frame == frame && !sb->coded;
+  for (int i = 0; i < MAX_MB_PLANE - 1; ++i) {
+    x->uv_unchanged_sb[i] = prev_valid && sb->uv_sad[i] == uv_sad[i];
+    sb->uv_sad[i] = uv_sad[i];
+  }
+  sb->frame = valid ? frame + 1 : 0;
+  sb->coded = false;
+}
+
 static inline void chroma_check(AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
                                 unsigned int y_sad, unsigned int y_sad_g,
                                 unsigned int y_sad_alt, bool is_key_frame,
@@ -1755,6 +1780,8 @@ int av1_choose_var_based_partitioning(AV1_COMP *cpi, const TileInfo *const tile,
   av1_zero(uv_sad);
   chroma_check(cpi, x, bsize, y_sad_last, y_sad_g, y_sad_alt, is_key_frame,
                is_zero_motion, uv_sad);
+  set_uv_unchanged_sb(cpi, x, mi_row, mi_col, uv_sad,
+                      !is_key_frame && is_zero_motion && !scaled_ref_last);
 
   x->force_zeromv_skip_for_sb = 0;
 

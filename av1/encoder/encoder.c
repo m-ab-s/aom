@@ -3199,6 +3199,21 @@ static int encode_without_recode(AV1_COMP *cpi) {
     memset(cpi->consec_zero_mv, 0, current_size * sizeof(*cpi->consec_zero_mv));
   }
 
+  if (cpi->oxcf.mode == REALTIME && sf->rt_sf.use_nonrd_pick_mode &&
+      sf->part_sf.partition_search_type == VAR_BASED_PARTITION) {
+    // A size change also scales LAST, so old entries are never used.
+    const int sb_log2 = cm->seq_params->mib_size_log2;
+    const int sb_count = CEIL_POWER_OF_TWO(cm->mi_params.mi_rows, sb_log2) *
+                         CEIL_POWER_OF_TWO(cm->mi_params.mi_cols, sb_log2);
+    if (cpi->sb_uv_sad_alloc_size < sb_count) {
+      aom_free(cpi->sb_uv_sad);
+      cpi->sb_uv_sad_alloc_size = 0;
+      CHECK_MEM_ERROR(cm, cpi->sb_uv_sad,
+                      aom_calloc(sb_count, sizeof(*cpi->sb_uv_sad)));
+      cpi->sb_uv_sad_alloc_size = sb_count;
+    }
+  }
+
   if (cpi->scaled_last_source_available) {
     cpi->last_source = &cpi->scaled_last_source;
     cpi->scaled_last_source_available = 0;
