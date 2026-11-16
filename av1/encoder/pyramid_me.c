@@ -348,7 +348,7 @@ static inline void get_qp_based_search_area_scale(int qp_index, int *weight,
   *weight = AOMMAX(10, qp);
   *denom = MAXQ / 4;
   if (qp >= 46) {
-    const double expo = -(AOMMAX(40, (double)qp) - 35) / 10;
+    const double expo = -((double)qp - 35.0) / 10.0;
     double q_weight = exp(expo);
     q_weight = 1.05 - q_weight;
     q_weight *= 10000;
@@ -630,7 +630,7 @@ void av1_pme_sad_loop_kernel_c(const uint8_t *src, int src_stride,
                                const uint8_t *ref, int ref_stride,
                                int block_width, int block_height,
                                int *best_cost, FULLPEL_MV *best_mv,
-                               int src_stride_org, int search_area_width,
+                               int search_ref_stride, int search_area_width,
                                int search_area_height,
                                const PmeMvCost *mv_cost) {
   assert(mv_cost != NULL);
@@ -663,7 +663,7 @@ void av1_pme_sad_loop_kernel_c(const uint8_t *src, int src_stride,
       }
     }
 
-    ref += src_stride_org;
+    ref += search_ref_stride;
   }
 }
 
@@ -946,6 +946,7 @@ static void calc_zero_mv_sad(
   int best_sad = INT_MAX;
 
   const int zero_sad_thresh = cpi->sf.pme_sf.zero_mv_sad_thresh;
+  const int zero_sad_pct = cpi->sf.pme_sf.zero_mv_sad_pct;
   const int zero_sad_safe_lmt_thresh =
       cpi->sf.pme_sf.zero_mv_sad_safe_lmt_thresh;
 
@@ -992,8 +993,8 @@ static void calc_zero_mv_sad(
       if (rf_idx + 1 == LAST_FRAME) continue;
 
       PmeSbStats *const this_sb_stats = &(*pme_sb_stats)[rf_idx];
-      if ((this_sb_stats->zero_mv_sad - best_sad) * 100 >
-          zero_sad_thresh * best_sad)
+      if ((int64_t)(this_sb_stats->zero_mv_sad - best_sad) * 100 >
+          (int64_t)zero_sad_pct * best_sad)
         this_sb_stats->prune_ref = true;
     }
   }
@@ -1109,11 +1110,7 @@ static void pre_pyramid_me(
     // Copy motion data of forward ref frame to backward ref frame.
     const int fwd_rf_idx = get_mirror_rf_idx(
         ref_disp_order_idx, cur_disp_order_idx, ref_disp_order_idx[rf_idx]);
-    if (fwd_rf_idx == -1) {
-      aom_internal_error(cpi->common.error, AOM_CODEC_ERROR,
-                         "No forward reference frame mirrors the backward "
-                         "reference frame in pre pyramid ME.");
-    }
+    assert(fwd_rf_idx != -1);
     for (int search_zone = 0; search_zone < PRE_PME_SEARCH_ZONES;
          ++search_zone) {
       (*pre_pme_stats)[rf_idx][search_zone] =
@@ -1132,10 +1129,12 @@ static void pre_pyramid_me(
       if (is_fwd_ref_frame(cur_disp_order_idx, ref_disp_order_idx[rf_idx]))
         continue;
 
+      if ((*pme_sb_stats)[rf_idx].prune_ref) continue;
+
       const int best_zone_cost = AOMMIN((*pre_pme_stats)[rf_idx][0].cost,
                                         (*pre_pme_stats)[rf_idx][1].cost);
-      if ((best_zone_cost - best_cost) * 100.0 >
-          pre_pme_sad_pct * best_zone_cost) {
+      if ((int64_t)(best_zone_cost - best_cost) * 100 >
+          (int64_t)pre_pme_sad_pct * best_zone_cost) {
         (*pme_sb_stats)[rf_idx].prune_ref = true;
       }
     }
@@ -1414,8 +1413,8 @@ static void post_pyramid_me(AV1_COMP *const cpi, ImagePyramid *cur_pyr,
     // Prune references whose SAD is much worse than the best reference.
     if (prune_ref_sad_thresh != INT_MAX && ref_frame != LAST_FRAME &&
         ref_frame != BWDREF_FRAME) {
-      if ((this_sb_stats->best_pme_stats.cost - best_pme_cost) * 100 >
-          prune_ref_sad_thresh * best_pme_cost) {
+      if ((int64_t)(this_sb_stats->best_pme_stats.cost - best_pme_cost) * 100 >
+          (int64_t)prune_ref_sad_thresh * best_pme_cost) {
         this_sb_stats->prune_ref = true;
         continue;
       }
@@ -1685,6 +1684,23 @@ static bool skip_frame_for_pme(const AV1_COMP *cpi,
   return update_type == INTNL_OVERLAY_UPDATE || update_type == OVERLAY_UPDATE;
 }
 
+// Updates the reference slots refreshed by the frame. When the frame refreshes
+// several slots (e.g. a switch frame), it is kept in the first one and the
+// others are marked free, as in init_ref_map_pair().
+static void update_refreshed_slots(int refresh_mask, int frame_idx,
+                                   int disp_order, int pyr_level,
+                                   RefFrameMapPair *ref_frame_map_pairs,
+                                   int *ref_picture_map) {
+  bool is_first_slot = true;
+  for (int slot = 0; slot < REF_FRAMES; ++slot) {
+    if (!(refresh_mask & (1 << slot))) continue;
+    ref_frame_map_pairs[slot].disp_order = is_first_slot ? disp_order : -1;
+    ref_frame_map_pairs[slot].pyr_level = is_first_slot ? pyr_level : -1;
+    ref_picture_map[slot] = frame_idx;
+    is_first_slot = false;
+  }
+}
+
 // Sets up the reference buffers, the frames of the sub-GOP and the frames
 // beyond it, with the reference frames of each frame.
 static void init_gop_frames_for_pme(
@@ -1701,6 +1717,14 @@ static void init_gop_frames_for_pme(
   int pframe_qindex = 0;
   int leaf_qindex = 0;
   int num_frames = 0;
+
+  // Empty entry, used by the disabled reference frames.
+  PmeFrameStats *const disabled_ref_stats =
+      &pme_data->frame_stats_ptr[PME_DISABLED_REF_IDX];
+  disabled_ref_stats->src = NULL;
+  disabled_ref_stats->buf_id = NULL;
+  disabled_ref_stats->src_pyr = NULL;
+  disabled_ref_stats->display_index = 0;
 
   // Reference buffers.
   for (int i = 0; i < REF_FRAMES; ++i) {
@@ -1786,20 +1810,14 @@ static void init_gop_frames_for_pme(
         av1_get_refresh_frame_flags(cpi, &frame_params, frame_update_type,
                                     gf_index, true_disp, ref_frame_map_pairs);
     if (gf_group->is_frame_non_ref[gf_index]) refresh_mask = 0;
-    const int refresh_frame_map_index =
-        av1_get_refresh_ref_frame_map(refresh_mask);
-    if (refresh_frame_map_index < REF_FRAMES &&
-        refresh_frame_map_index != INVALID_IDX) {
-      ref_frame_map_pairs[refresh_frame_map_index].disp_order =
-          AOMMAX(0, true_disp);
-      ref_frame_map_pairs[refresh_frame_map_index].pyr_level =
-          get_true_pyr_level(gf_group->layer_depth[gf_index], true_disp,
-                             gf_group->max_layer_depth);
-    }
     for (int i = LAST_FRAME; i <= ALTREF_FRAME; ++i)
       frame_stats->ref_map_index[i - LAST_FRAME] =
           ref_picture_map[remapped_ref_idx[i - LAST_FRAME]];
-    if (refresh_mask) ref_picture_map[refresh_frame_map_index] = gf_index;
+    update_refreshed_slots(
+        refresh_mask, gf_index, AOMMAX(0, true_disp),
+        get_true_pyr_level(gf_group->layer_depth[gf_index], true_disp,
+                           gf_group->max_layer_depth),
+        ref_frame_map_pairs, ref_picture_map);
     ++num_frames;
   }
 
@@ -1849,24 +1867,22 @@ static void init_gop_frames_for_pme(
     const int refresh_mask =
         av1_get_refresh_frame_flags(cpi, &frame_params, frame_update_type,
                                     gf_index, true_disp, ref_frame_map_pairs);
-    const int refresh_frame_map_index =
-        av1_get_refresh_ref_frame_map(refresh_mask);
-    if (refresh_frame_map_index < REF_FRAMES &&
-        refresh_frame_map_index != INVALID_IDX) {
-      ref_frame_map_pairs[refresh_frame_map_index].disp_order =
-          AOMMAX(0, true_disp);
-      ref_frame_map_pairs[refresh_frame_map_index].pyr_level =
-          get_true_pyr_level(gf_group->layer_depth[gf_index], true_disp,
-                             gf_group->max_layer_depth);
-    }
     for (int i = LAST_FRAME; i <= ALTREF_FRAME; ++i)
       frame_stats->ref_map_index[i - LAST_FRAME] =
           ref_picture_map[remapped_ref_idx[i - LAST_FRAME]];
-    frame_stats->ref_map_index[ALTREF_FRAME - LAST_FRAME] = -1;
-    frame_stats->ref_map_index[LAST3_FRAME - LAST_FRAME] = -1;
-    frame_stats->ref_map_index[BWDREF_FRAME - LAST_FRAME] = -1;
-    frame_stats->ref_map_index[ALTREF2_FRAME - LAST_FRAME] = -1;
-    if (refresh_mask) ref_picture_map[refresh_frame_map_index] = gf_index;
+    // Disabled reference frames point at the empty entry, not at slot 0.
+    frame_stats->ref_map_index[ALTREF_FRAME - LAST_FRAME] =
+        PME_DISABLED_REF_IDX;
+    frame_stats->ref_map_index[LAST3_FRAME - LAST_FRAME] = PME_DISABLED_REF_IDX;
+    frame_stats->ref_map_index[BWDREF_FRAME - LAST_FRAME] =
+        PME_DISABLED_REF_IDX;
+    frame_stats->ref_map_index[ALTREF2_FRAME - LAST_FRAME] =
+        PME_DISABLED_REF_IDX;
+    update_refreshed_slots(
+        refresh_mask, gf_index, AOMMAX(0, true_disp),
+        get_true_pyr_level(gf_group->layer_depth[gf_index], true_disp,
+                           gf_group->max_layer_depth),
+        ref_frame_map_pairs, ref_picture_map);
 
     ++num_frames;
     ++extend_frame_count;
@@ -1948,6 +1964,9 @@ static int init_frame_for_pme(AV1_COMP *cpi, int frame_idx) {
   int ref_frame_flags =
       get_ref_frame_flags(&cpi->sf, is_one_pass_rt_params(cpi),
                           ref_frames_ordered, cpi->ext_flags.ref_frame_flags);
+  for (int idx = 0; idx < INTER_REFS_PER_FRAME; ++idx) {
+    if (ref_frames[idx] == NULL) ref_frame_flags &= ~(1 << idx);
+  }
   enforce_max_ref_frames(cpi, &ref_frame_flags, ref_frame_display_indices,
                          frame_stats->display_index);
   for (int idx = 0; idx < INTER_REFS_PER_FRAME; ++idx) {

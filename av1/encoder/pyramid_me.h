@@ -69,6 +69,11 @@ struct EncodeFrameParams;
 #define MAX_PME_FRAME_IDX (2 * MAX_LAG_BUFFERS)
 // Length of the frame arrays: the processed frames and the reference buffers.
 #define MAX_LENGTH_PME_FRAME_STATS (MAX_PME_FRAME_IDX + REF_FRAMES + 1)
+// Frame index of the empty entry used by the disabled reference frames.
+// Indices 0 and up are the processed frames, and -1 to -REF_FRAMES are the
+// reference buffer slots (slot i at -i - 1). The entry just before the slots
+// is kept empty, so a disabled reference frame never points at a real buffer.
+#define PME_DISABLED_REF_IDX (-REF_FRAMES - 1)
 
 typedef enum {
   PYR_LEVEL0 = 0,  // full resolution frame

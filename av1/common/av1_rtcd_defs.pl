@@ -354,7 +354,7 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
 
   if (aom_config("CONFIG_PYRAMID_ME") eq "yes") {
     # Pyramid motion estimation SAD functions.
-    add_proto qw/void av1_pme_sad_loop_kernel/, "const uint8_t *src, int src_stride, const uint8_t *ref, int ref_stride, int block_width, int block_height, int *best_cost, FULLPEL_MV *best_mv, int src_stride_org, int search_area_width, int search_area_height, const struct PmeMvCost *mv_cost";
+    add_proto qw/void av1_pme_sad_loop_kernel/, "const uint8_t *src, int src_stride, const uint8_t *ref, int ref_stride, int block_width, int block_height, int *best_cost, FULLPEL_MV *best_mv, int search_ref_stride, int search_area_width, int search_area_height, const struct PmeMvCost *mv_cost";
 
     add_proto qw/void av1_pme_sad_calc_8x8_16x16/, "struct MvStats *best_b8, struct MvStats *best_b16, uint8_t *src, int src_stride, uint8_t *ref, int ref_stride, int_mv mv, int sad16x16_arr[16][8], int search_index, int skip_row, const struct PmeMvCost *mv_cost";
 

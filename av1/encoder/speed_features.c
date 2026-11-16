@@ -2594,6 +2594,7 @@ static inline void init_pme_sf(PYRAMID_ME_SPEED_FEATURES *pme_sf) {
   pme_sf->use_alt_rows_for_sad = true;
 
   pme_sf->zero_mv_sad_thresh = 0;
+  pme_sf->zero_mv_sad_pct = 0;
   pme_sf->zero_mv_sad_safe_lmt_thresh = 0;
 
   pme_sf->early_exit_thresh = 0;

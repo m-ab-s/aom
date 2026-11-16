@@ -622,9 +622,13 @@ typedef struct PYRAMID_ME_SPEED_FEATURES {
   // it to the full block.
   bool use_alt_rows_for_sad;
 
-  // Zero MV SAD: SAD threshold below which the remaining references are
-  // pruned, and SAD threshold of the safe limit for reference pruning.
+  // Zero MV SAD based reference pruning. When the best zero MV SAD over the
+  // references is below zero_mv_sad_thresh (an absolute 64x64 SAD), a reference
+  // is pruned if its zero MV SAD exceeds the best one by more than
+  // zero_mv_sad_pct percent. zero_mv_sad_safe_lmt_thresh is the SAD threshold
+  // of the safe limit for reference pruning.
   int zero_mv_sad_thresh;
+  int zero_mv_sad_pct;
   int zero_mv_sad_safe_lmt_thresh;
 
   // Zero MV SAD threshold for the early exit, shared by all the stages. Each

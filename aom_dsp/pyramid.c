@@ -213,9 +213,16 @@ ImagePyramid *aom_alloc_pyramid(int width, int height, bool image_is_16bit) {
   return pyr;
 }
 
-void aom_fill_border(uint8_t *img_buf, const int width, const int height,
-                     const int stride, int border, int extra_right_border,
-                     int extra_bottom_border) {
+// Fill the border region of a pyramid frame, by replicating the outermost
+// pixels: border columns on the left, border + extra_right_border columns on
+// the right, border rows above, and border + extra_bottom_border rows below.
+// This must be called after the main image area is filled out.
+// `img_buf` should point to the first pixel in the image area,
+// ie. it should be pyr->level_buffer + pyr->level_loc[level].
+static inline void fill_border(uint8_t *img_buf, const int width,
+                               const int height, const int stride, int border,
+                               int extra_right_border,
+                               int extra_bottom_border) {
   const int right_border = border + extra_right_border;
   const int bottom_border = border + extra_bottom_border;
   const int filled_width = border + width + right_border;
@@ -297,8 +304,8 @@ static inline int fill_pyramid(const YV12_BUFFER_CONFIG *frame, int bit_depth,
         }
       }
 
-      aom_fill_border(pyr_buffer, frame_width, frame_height, pyr_stride, border,
-                      extra_right_border, extra_bottom_border);
+      fill_border(pyr_buffer, frame_width, frame_height, pyr_stride, border,
+                  extra_right_border, extra_bottom_border);
     } else if (copy_8bit_level0) {
       const uint8_t *src = frame->y_buffer;
       uint8_t *dst = first_layer->buffer;
@@ -308,9 +315,9 @@ static inline int fill_pyramid(const YV12_BUFFER_CONFIG *frame, int bit_depth,
         dst += first_layer->stride;
       }
 
-      aom_fill_border(first_layer->buffer, frame_width, frame_height,
-                      first_layer->stride, border, extra_right_border,
-                      extra_bottom_border);
+      fill_border(first_layer->buffer, frame_width, frame_height,
+                  first_layer->stride, border, extra_right_border,
+                  extra_bottom_border);
     } else {
       // For frames stored in an 8-bit buffer, we don't need to copy anything -
       // we can just reference the original image buffer
@@ -379,8 +386,8 @@ static inline int fill_pyramid(const YV12_BUFFER_CONFIG *frame, int bit_depth,
       return -1;
     }
 
-    aom_fill_border(this_buffer, this_width, this_height, this_stride, border,
-                    extra_right_border, extra_bottom_border);
+    fill_border(this_buffer, this_width, this_height, this_stride, border,
+                extra_right_border, extra_bottom_border);
   }
 
   frame_pyr->filled_levels = n_levels;
