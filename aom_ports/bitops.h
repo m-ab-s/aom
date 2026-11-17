@@ -105,7 +105,6 @@ static inline int aom_clzll(uint64_t n) {
   (void)bit_set;
   return 63 ^ (int)first_set_bit;
 }
-#undef USE_MSC_INTRINSICS
 #else
 static inline int aom_clzll(uint64_t n) {
   assert(n != 0);
@@ -119,6 +118,70 @@ static inline int aom_clzll(uint64_t n) {
   return res;
 }
 #endif
+
+// Returns the number of trailing zero bits in n. n must be != 0.
+#if defined(__GNUC__) && \
+    ((__GNUC__ == 3 && __GNUC_MINOR__ >= 4) || __GNUC__ >= 4)
+static inline int aom_ctz(uint32_t n) {
+  assert(n != 0);
+  return __builtin_ctz(n);
+}
+
+static inline int aom_ctzll(uint64_t n) {
+  assert(n != 0);
+  return __builtin_ctzll(n);
+}
+#elif defined(USE_MSC_INTRINSICS)
+#pragma intrinsic(_BitScanForward)
+#if defined(_M_X64) || defined(_M_ARM64)
+#pragma intrinsic(_BitScanForward64)
+#endif
+
+static inline int aom_ctz(uint32_t n) {
+  assert(n != 0);
+  unsigned long first_set_bit;  // NOLINT(runtime/int)
+  const unsigned char bit_set =
+      _BitScanForward(&first_set_bit, (unsigned long)n);  // NOLINT(runtime/int)
+  assert(bit_set != 0);
+  (void)bit_set;
+  return (int)first_set_bit;
+}
+
+static inline int aom_ctzll(uint64_t n) {
+  assert(n != 0);
+#if defined(_M_X64) || defined(_M_ARM64)
+  unsigned long first_set_bit;  // NOLINT(runtime/int)
+  const unsigned char bit_set =
+      _BitScanForward64(&first_set_bit, (unsigned __int64)n);
+  assert(bit_set != 0);
+  (void)bit_set;
+  return (int)first_set_bit;
+#else   // !(defined(_M_X64) || defined(_M_ARM64))
+  const uint32_t lo = (uint32_t)n;
+  if (lo != 0u) return aom_ctz(lo);
+  return 32 + aom_ctz((uint32_t)(n >> 32));
+#endif  // defined(_M_X64) || defined(_M_ARM64)
+}
+#else
+static inline int aom_ctz(uint32_t n) {
+  assert(n != 0);
+  int res = 0;
+  while ((n & 1u) == 0u) {
+    n >>= 1;
+    res++;
+  }
+  return res;
+}
+
+static inline int aom_ctzll(uint64_t n) {
+  assert(n != 0);
+  const uint32_t lo = (uint32_t)n;
+  if (lo != 0u) return aom_ctz(lo);
+  return 32 + aom_ctz((uint32_t)(n >> 32));
+}
+#endif
+
+#undef USE_MSC_INTRINSICS
 
 #ifdef __cplusplus
 }  // extern "C"

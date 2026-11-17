@@ -11,6 +11,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 
 #include "aom_ports/bitops.h"
 #include "gtest/gtest.h"
@@ -47,4 +48,22 @@ TEST(Log2Test, AomCeilLog2) {
 
   // INT_MAX = 2^31 - 1
   EXPECT_EQ(aom_ceil_log2(INT_MAX), 31);
+}
+
+TEST(Log2Test, AomCtz) {
+  for (int bit = 0; bit < 32; ++bit) {
+    const uint32_t v = 1u << bit;
+    EXPECT_EQ(aom_ctz(v), bit);
+    EXPECT_EQ(aom_ctz(v | (1u << 31)), bit);
+    EXPECT_EQ(aom_ctz((UINT32_MAX >> bit) << bit), bit);
+  }
+}
+
+TEST(Log2Test, AomCtzll) {
+  for (int bit = 0; bit < 64; ++bit) {
+    const uint64_t v = 1ULL << bit;
+    EXPECT_EQ(aom_ctzll(v), bit);
+    EXPECT_EQ(aom_ctzll(v | (1ULL << 63)), bit);
+    EXPECT_EQ(aom_ctzll((UINT64_MAX >> bit) << bit), bit);
+  }
 }
