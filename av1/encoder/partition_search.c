@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <float.h>
 #include <inttypes.h>
 
@@ -1606,6 +1607,8 @@ static void encode_sb(const AV1_COMP *const cpi, ThreadData *td,
   assert(bsize < BLOCK_SIZES_ALL);
   const AV1_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  if (mi_row >= mi_params->mi_rows || mi_col >= mi_params->mi_cols) return;
+  assert(pc_tree != NULL);
   MACROBLOCK *const x = &td->mb;
   MACROBLOCKD *const xd = &x->e_mbd;
   assert(bsize < BLOCK_SIZES_ALL);
@@ -1622,7 +1625,6 @@ static void encode_sb(const AV1_COMP *const cpi, ThreadData *td,
   BLOCK_SIZE bsize2 = get_partition_subsize(bsize, PARTITION_SPLIT);
 #endif
 
-  if (mi_row >= mi_params->mi_rows || mi_col >= mi_params->mi_cols) return;
   if (subsize == BLOCK_INVALID) return;
 
   if (!dry_run && ctx >= 0) {
@@ -1749,6 +1751,62 @@ static inline int is_adjust_var_based_part_enabled(
   return 0;
 }
 
+// Clears RD-specific fields (mic, mbmi_ext_best, skippable, rd_mode_is_ready)
+// that a fresh av1_alloc_pmc() would zero, beyond what av1_reset_pmc() resets.
+static void reset_pmc_rd(PICK_MODE_CONTEXT *ctx) {
+  av1_reset_pmc(ctx);
+  av1_zero(ctx->mic);
+  av1_zero(ctx->mbmi_ext_best);
+  ctx->skippable = 0;
+#if CONFIG_INTERNAL_STATS
+  ctx->best_mode_index = 0;
+#endif  // CONFIG_INTERNAL_STATS
+  ctx->rd_mode_is_ready = 0;
+}
+
+static PICK_MODE_CONTEXT *get_or_reset_pmc_rd(const AV1_COMP *cpi,
+                                              ThreadData *td,
+                                              PICK_MODE_CONTEXT **ctx,
+                                              BLOCK_SIZE bsize) {
+  assert(bsize < BLOCK_SIZES_ALL);
+  if (*ctx == NULL) {
+    *ctx = av1_alloc_pmc(cpi, bsize, &td->shared_coeff_buf);
+    if (!*ctx) {
+      aom_internal_error(td->mb.e_mbd.error_info, AOM_CODEC_MEM_ERROR,
+                         "Failed to allocate PICK_MODE_CONTEXT");
+    }
+  } else {
+    assert((*ctx)->num_4x4_blk ==
+           (block_size_wide[bsize] * block_size_high[bsize]) / 16);
+    reset_pmc_rd(*ctx);
+  }
+  if (cpi->sf.rt_sf.skip_tx_no_split_var_based_partition &&
+      td->mb.try_merge_partition &&
+      (!frame_is_intra_only(&cpi->common) || av1_allow_intrabc(&cpi->common))) {
+    av1_zero_array((*ctx)->eobs[0], (*ctx)->num_4x4_blk);
+  }
+  return *ctx;
+}
+
+static void get_or_reset_split_node(ThreadData *td, PC_TREE *pc_tree, int index,
+                                    BLOCK_SIZE bsize) {
+  assert(pc_tree != NULL);
+  assert(index >= 0 && index < SUB_PARTITIONS_SPLIT);
+  assert(bsize < BLOCK_SIZES_ALL);
+  if (pc_tree->split[index] == NULL) {
+    pc_tree->split[index] = av1_alloc_pc_tree_node(bsize);
+    if (!pc_tree->split[index]) {
+      aom_internal_error(td->mb.e_mbd.error_info, AOM_CODEC_MEM_ERROR,
+                         "Failed to allocate PC_TREE");
+    }
+    pc_tree->split[index]->index = index;
+  } else {
+    assert(pc_tree->split[index]->index == index);
+    pc_tree->split[index]->partitioning = PARTITION_NONE;
+    pc_tree->split[index]->block_size = bsize;
+  }
+}
+
 /*!\brief AV1 block partition search (partition estimation and partial search).
 *
 * \ingroup partition_search
@@ -1808,14 +1866,6 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   int use_partition_none = 0;
   x->try_merge_partition = 0;
 
-  if (pc_tree->none == NULL) {
-    pc_tree->none = av1_alloc_pmc(cpi, bsize, &td->shared_coeff_buf);
-    if (!pc_tree->none)
-      aom_internal_error(xd->error_info, AOM_CODEC_MEM_ERROR,
-                         "Failed to allocate PICK_MODE_CONTEXT");
-  }
-  PICK_MODE_CONTEXT *ctx_none = pc_tree->none;
-
   if (mi_row >= mi_params->mi_rows || mi_col >= mi_params->mi_cols) return;
 
   assert(mi_size_wide[bsize] == mi_size_high[bsize]);
@@ -1852,6 +1902,8 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     mib[0]->bsize = bsize;
     pc_tree->partitioning = PARTITION_NONE;
     x->try_merge_partition = 1;
+    PICK_MODE_CONTEXT *const ctx_none =
+        get_or_reset_pmc_rd(cpi, td, &pc_tree->none, bsize);
     pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &none_rdc, PARTITION_NONE,
                   bsize, ctx_none, invalid_rdc);
 
@@ -1871,45 +1923,35 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     pc_tree->partitioning = partition;
   }
 
-  for (int i = 0; i < SUB_PARTITIONS_SPLIT; ++i) {
-    pc_tree->split[i] = av1_alloc_pc_tree_node(subsize);
-    if (!pc_tree->split[i])
-      aom_internal_error(xd->error_info, AOM_CODEC_MEM_ERROR,
-                         "Failed to allocate PC_TREE");
-    pc_tree->split[i]->index = i;
-  }
   switch (partition) {
-    case PARTITION_NONE:
+    case PARTITION_NONE: {
+      PICK_MODE_CONTEXT *const ctx_none =
+          get_or_reset_pmc_rd(cpi, td, &pc_tree->none, bsize);
       pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &last_part_rdc,
                     PARTITION_NONE, bsize, ctx_none, invalid_rdc);
       break;
-    case PARTITION_HORZ:
+    }
+    case PARTITION_HORZ: {
       if (use_partition_none) {
         av1_invalid_rd_stats(&last_part_rdc);
         break;
       }
 
-      for (int i = 0; i < SUB_PARTITIONS_RECT; ++i) {
-        pc_tree->horizontal[i] =
-            av1_alloc_pmc(cpi, subsize, &td->shared_coeff_buf);
-        if (!pc_tree->horizontal[i])
-          aom_internal_error(xd->error_info, AOM_CODEC_MEM_ERROR,
-                             "Failed to allocate PICK_MODE_CONTEXT");
-      }
+      PICK_MODE_CONTEXT *const ctx_h0 =
+          get_or_reset_pmc_rd(cpi, td, &pc_tree->horizontal[0], subsize);
       pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &last_part_rdc,
-                    PARTITION_HORZ, subsize, pc_tree->horizontal[0],
-                    invalid_rdc);
+                    PARTITION_HORZ, subsize, ctx_h0, invalid_rdc);
       if (last_part_rdc.rate != INT_MAX && bsize >= BLOCK_8X8 &&
           mi_row + hbs < mi_params->mi_rows) {
         RD_STATS tmp_rdc;
-        const PICK_MODE_CONTEXT *const ctx_h = pc_tree->horizontal[0];
         av1_init_rd_stats(&tmp_rdc);
-        av1_update_state(cpi, td, ctx_h, mi_row, mi_col, subsize, 1);
+        av1_update_state(cpi, td, ctx_h0, mi_row, mi_col, subsize, 1);
         encode_superblock(cpi, tile_data, td, tp, DRY_RUN_NORMAL, subsize,
                           NULL);
+        PICK_MODE_CONTEXT *const ctx_h1 =
+            get_or_reset_pmc_rd(cpi, td, &pc_tree->horizontal[1], subsize);
         pick_sb_modes(cpi, tile_data, x, mi_row + hbs, mi_col, &tmp_rdc,
-                      PARTITION_HORZ, subsize, pc_tree->horizontal[1],
-                      invalid_rdc);
+                      PARTITION_HORZ, subsize, ctx_h1, invalid_rdc);
         if (tmp_rdc.rate == INT_MAX || tmp_rdc.dist == INT64_MAX) {
           av1_invalid_rd_stats(&last_part_rdc);
           break;
@@ -1919,32 +1961,29 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         last_part_rdc.rdcost += tmp_rdc.rdcost;
       }
       break;
-    case PARTITION_VERT:
+    }
+    case PARTITION_VERT: {
       if (use_partition_none) {
         av1_invalid_rd_stats(&last_part_rdc);
         break;
       }
 
-      for (int i = 0; i < SUB_PARTITIONS_RECT; ++i) {
-        pc_tree->vertical[i] =
-            av1_alloc_pmc(cpi, subsize, &td->shared_coeff_buf);
-        if (!pc_tree->vertical[i])
-          aom_internal_error(xd->error_info, AOM_CODEC_MEM_ERROR,
-                             "Failed to allocate PICK_MODE_CONTEXT");
-      }
+      PICK_MODE_CONTEXT *const ctx_v0 =
+          get_or_reset_pmc_rd(cpi, td, &pc_tree->vertical[0], subsize);
       pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &last_part_rdc,
-                    PARTITION_VERT, subsize, pc_tree->vertical[0], invalid_rdc);
+                    PARTITION_VERT, subsize, ctx_v0, invalid_rdc);
       if (last_part_rdc.rate != INT_MAX && bsize >= BLOCK_8X8 &&
           mi_col + hbs < mi_params->mi_cols) {
         RD_STATS tmp_rdc;
-        const PICK_MODE_CONTEXT *const ctx_v = pc_tree->vertical[0];
         av1_init_rd_stats(&tmp_rdc);
-        av1_update_state(cpi, td, ctx_v, mi_row, mi_col, subsize, 1);
+        av1_update_state(cpi, td, ctx_v0, mi_row, mi_col, subsize, 1);
         encode_superblock(cpi, tile_data, td, tp, DRY_RUN_NORMAL, subsize,
                           NULL);
+        PICK_MODE_CONTEXT *const ctx_v1 =
+            get_or_reset_pmc_rd(cpi, td, &pc_tree->vertical[1], subsize);
         pick_sb_modes(cpi, tile_data, x, mi_row, mi_col + hbs, &tmp_rdc,
                       PARTITION_VERT, subsize,
-                      pc_tree->vertical[bsize > BLOCK_8X8], invalid_rdc);
+                      (bsize > BLOCK_8X8) ? ctx_v1 : ctx_v0, invalid_rdc);
         if (tmp_rdc.rate == INT_MAX || tmp_rdc.dist == INT64_MAX) {
           av1_invalid_rd_stats(&last_part_rdc);
           break;
@@ -1954,6 +1993,7 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         last_part_rdc.rdcost += tmp_rdc.rdcost;
       }
       break;
+    }
     case PARTITION_SPLIT:
       if (use_partition_none) {
         av1_invalid_rd_stats(&last_part_rdc);
@@ -1971,6 +2011,8 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         if ((mi_row + y_idx >= mi_params->mi_rows) ||
             (mi_col + x_idx >= mi_params->mi_cols))
           continue;
+
+        get_or_reset_split_node(td, pc_tree, i, subsize);
 
         av1_init_rd_stats(&tmp_rdc);
         av1_rd_use_partition(
@@ -2027,16 +2069,11 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         continue;
 
       av1_save_context(x, &x_ctx, mi_row, mi_col, bsize, num_planes);
-      pc_tree->split[i]->partitioning = PARTITION_NONE;
-      if (pc_tree->split[i]->none == NULL)
-        pc_tree->split[i]->none =
-            av1_alloc_pmc(cpi, split_subsize, &td->shared_coeff_buf);
-      if (!pc_tree->split[i]->none)
-        aom_internal_error(xd->error_info, AOM_CODEC_MEM_ERROR,
-                           "Failed to allocate PICK_MODE_CONTEXT");
+      get_or_reset_split_node(td, pc_tree, i, split_subsize);
+      PICK_MODE_CONTEXT *const split_ctx =
+          get_or_reset_pmc_rd(cpi, td, &pc_tree->split[i]->none, split_subsize);
       pick_sb_modes(cpi, tile_data, x, mi_row + y_idx, mi_col + x_idx, &tmp_rdc,
-                    PARTITION_SPLIT, split_subsize, pc_tree->split[i]->none,
-                    invalid_rdc);
+                    PARTITION_SPLIT, split_subsize, split_ctx, invalid_rdc);
 
       av1_restore_context(x, &x_ctx, mi_row, mi_col, bsize, num_planes);
       if (tmp_rdc.rate == INT_MAX || tmp_rdc.dist == INT64_MAX) {
@@ -2080,11 +2117,20 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   // No other opportunities for success.
   if (bsize == cm->seq_params->sb_size)
     assert(chosen_rdc.rate < INT_MAX && chosen_rdc.dist < INT64_MAX);
+  // If a sub-block hits invalid RD, avoid recursing into unpopulated/stale
+  // split children in encode_sb(); at root SB, fail rather than skipping recon.
+  if (chosen_rdc.rate == INT_MAX || chosen_rdc.dist == INT64_MAX) {
+    pc_tree->partitioning = PARTITION_NONE;
+    if (bsize == cm->seq_params->sb_size) {
+      aom_internal_error(xd->error_info, AOM_CODEC_ERROR,
+                         "No valid partition for superblock");
+    }
+  }
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, encode_sb_time);
 #endif
-  if (do_recon) {
+  if (do_recon && chosen_rdc.rate < INT_MAX && chosen_rdc.dist < INT64_MAX) {
     if (bsize == cm->seq_params->sb_size) {
       // NOTE: To get estimate for rate due to the tokens, use:
       // int rate_coeffs = 0;

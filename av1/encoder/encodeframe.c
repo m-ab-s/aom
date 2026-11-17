@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <limits.h>
 #include <float.h>
 #include <math.h>
@@ -869,13 +870,11 @@ static inline void encode_rd_sb(AV1_COMP *cpi, ThreadData *td,
                                 const int seg_skip) {
   AV1_COMMON *const cm = &cpi->common;
   MACROBLOCK *const x = &td->mb;
-  MACROBLOCKD *const xd = &x->e_mbd;
   const SPEED_FEATURES *const sf = &cpi->sf;
   const TileInfo *const tile_info = &tile_data->tile_info;
   MB_MODE_INFO **mi = cm->mi_params.mi_grid_base +
                       get_mi_grid_idx(&cm->mi_params, mi_row, mi_col);
   const BLOCK_SIZE sb_size = cm->seq_params->sb_size;
-  const int num_planes = av1_num_planes(cm);
   int dummy_rate;
   int64_t dummy_dist;
   RD_STATS dummy_rdc;
@@ -883,6 +882,9 @@ static inline void encode_rd_sb(AV1_COMP *cpi, ThreadData *td,
 
 #if CONFIG_REALTIME_ONLY
   (void)seg_skip;
+#else
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const int num_planes = av1_num_planes(cm);
 #endif  // CONFIG_REALTIME_ONLY
 
   init_encode_rd_sb(cpi, td, tile_data, sms_root, &dummy_rdc, mi_row, mi_col,
@@ -897,15 +899,11 @@ static inline void encode_rd_sb(AV1_COMP *cpi, ThreadData *td,
 #if CONFIG_COLLECT_COMPONENT_TIMING
     start_timing(cpi, rd_use_partition_time);
 #endif
-    td->pc_root = av1_alloc_pc_tree_node(sb_size);
-    if (!td->pc_root)
-      aom_internal_error(xd->error_info, AOM_CODEC_MEM_ERROR,
-                         "Failed to allocate PC_TREE");
+    assert(td->pc_root != NULL);
+    td->pc_root->partitioning = PARTITION_NONE;
+    td->pc_root->block_size = sb_size;
     av1_rd_use_partition(cpi, td, tile_data, mi, tp, mi_row, mi_col, sb_size,
                          &dummy_rate, &dummy_dist, 1, td->pc_root);
-    av1_free_pc_tree_recursive(td->pc_root, num_planes, 0, 0,
-                               sf->part_sf.partition_search_type);
-    td->pc_root = NULL;
 #if CONFIG_COLLECT_COMPONENT_TIMING
     end_timing(cpi, rd_use_partition_time);
 #endif
@@ -2735,10 +2733,12 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
       av1_encode_tiles_mt(cpi);
     } else {
       const int num_planes = av1_num_planes(cm);
-      // Preallocate the pc_tree for realtime coding to reduce the cost of
-      // memory allocation.
-      const int use_nonrd_mode = cpi->sf.rt_sf.use_nonrd_pick_mode;
-      if (use_nonrd_mode) {
+      // Preallocate the pc_tree for nonrd and variance-based partitioning to
+      // reduce the cost of memory allocation.
+      const bool reuse_pc_tree =
+          cpi->sf.rt_sf.use_nonrd_pick_mode ||
+          cpi->sf.part_sf.partition_search_type == VAR_BASED_PARTITION;
+      if (reuse_pc_tree) {
         av1_init_pc_tree_root(cm, td);
       } else {
         av1_free_pc_tree_root(td, num_planes, SEARCH_PARTITION);

@@ -714,9 +714,10 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   const int num_planes = av1_num_planes(cm);
   int cur_tile_id = enc_row_mt->thread_id_to_tile_id[thread_id];
 
-  // Preallocate the pc_tree for realtime coding to reduce the cost of memory
-  // allocation.
-  if (cpi->sf.rt_sf.use_nonrd_pick_mode) {
+  // Preallocate the pc_tree for nonrd and variance-based partitioning to reduce
+  // the cost of memory allocation.
+  if (cpi->sf.rt_sf.use_nonrd_pick_mode ||
+      cpi->sf.part_sf.partition_search_type == VAR_BASED_PARTITION) {
     av1_init_pc_tree_root(cm, thread_data->td);
   } else {
     av1_free_pc_tree_root(thread_data->td, num_planes, SEARCH_PARTITION);
@@ -851,9 +852,10 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   error_info->setjmp = 1;
 
   const int num_planes = av1_num_planes(cm);
-  // Preallocate the pc_tree for realtime coding to reduce the cost of memory
-  // allocation.
-  if (cpi->sf.rt_sf.use_nonrd_pick_mode) {
+  // Preallocate the pc_tree for nonrd and variance-based partitioning to reduce
+  // the cost of memory allocation.
+  if (cpi->sf.rt_sf.use_nonrd_pick_mode ||
+      cpi->sf.part_sf.partition_search_type == VAR_BASED_PARTITION) {
     av1_init_pc_tree_root(cm, thread_data->td);
   } else {
     av1_free_pc_tree_root(thread_data->td, num_planes, SEARCH_PARTITION);
