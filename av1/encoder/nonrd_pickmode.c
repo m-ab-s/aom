@@ -625,14 +625,17 @@ static bool is_uv_plane_skippable_8x8(const AV1_COMP *cpi, const MACROBLOCK *x,
   const struct macroblockd_plane *const pd = &xd->plane[plane];
   const BLOCK_SIZE uv_bsize =
       get_plane_block_size(bsize, pd->subsampling_x, pd->subsampling_y);
-  int bw = block_size_wide[uv_bsize];
-  int bh = block_size_high[uv_bsize];
-  if (xd->mb_to_right_edge < 0)
-    bw += xd->mb_to_right_edge >> (3 + pd->subsampling_x);
-  if (xd->mb_to_bottom_edge < 0)
-    bh += xd->mb_to_bottom_edge >> (3 + pd->subsampling_y);
-  bw = AOMMAX(ALIGN_POWER_OF_TWO(bw, 2), 4);
-  bh = AOMMAX(ALIGN_POWER_OF_TWO(bh, 2), 4);
+  // Only pixels inside the frame count toward a part limit, since the border
+  // past the frame edge is never shown.
+  const int x0 =
+      (MI_SIZE * (xd->mi_col & ~pd->subsampling_x)) >> pd->subsampling_x;
+  const int y0 =
+      (MI_SIZE * (xd->mi_row & ~pd->subsampling_y)) >> pd->subsampling_y;
+  const int vis_w = AOMMIN(block_size_wide[uv_bsize], p->src.width - x0);
+  const int vis_h = AOMMIN(block_size_high[uv_bsize], p->src.height - y0);
+  assert(vis_w > 0 && vis_h > 0);
+  const int bw = ALIGN_POWER_OF_TWO(vis_w, 2);
+  const int bh = ALIGN_POWER_OF_TWO(vis_h, 2);
   // The variance functions return the error in 8 bit scale.
   const uint64_t qstep = p->dequant_QTX[1] >> (xd->bd - 5);
   const uint64_t thr_pel = qstep * qstep;
@@ -642,19 +645,21 @@ static bool is_uv_plane_skippable_8x8(const AV1_COMP *cpi, const MACROBLOCK *x,
   cpi->ppi->fn_ptr[uv_bsize].vf(p->src.buf, p->src.stride, pred, pred_stride,
                                 &sse);
   // No part can fail when the whole block is below the smallest part limit.
-  const int min_w = (bw & 7) ? 4 : 8;
-  const int min_h = (bh & 7) ? 4 : 8;
+  const int min_w = (vis_w & 7) ? (vis_w & 7) : 8;
+  const int min_h = (vis_h & 7) ? (vis_h & 7) : 8;
   if (sse <= (thr_pel * min_w * min_h) >> 1) return true;
   for (int r = 0; r < bh; r += 8) {
     const int h = AOMMIN(bh - r, 8);
+    const int part_vis_h = AOMMIN(vis_h - r, 8);
     for (int c = 0; c < bw; c += 8) {
       const int w = AOMMIN(bw - c, 8);
+      const int part_vis_w = AOMMIN(vis_w - c, 8);
       const BLOCK_SIZE sub_bsize = w == 8 ? (h == 8 ? BLOCK_8X8 : BLOCK_8X4)
                                           : (h == 8 ? BLOCK_4X8 : BLOCK_4X4);
       cpi->ppi->fn_ptr[sub_bsize].vf(p->src.buf + r * p->src.stride + c,
                                      p->src.stride, pred + r * pred_stride + c,
                                      pred_stride, &sse);
-      if (sse > (thr_pel * w * h) >> 1) return false;
+      if (sse > (thr_pel * part_vis_w * part_vis_h) >> 1) return false;
     }
   }
   return true;
