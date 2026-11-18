@@ -335,8 +335,8 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
         }
         const int thissme = av1_full_pixel_search(
             smv.as_fullmv, &full_ms_params, pme_step_param,
-            cond_cost_list(cpi, cost_list), &this_best_mv, &this_mv_stats,
-            &this_second_best_mv);
+            cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_SINGLE), &this_best_mv,
+            &this_mv_stats, &this_second_best_mv);
 
         if (thissme < bestsme) {
           bestsme = thissme;
@@ -432,7 +432,7 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
 
     SUBPEL_MOTION_SEARCH_PARAMS ms_params;
     av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &ref_mv,
-                                      cost_list);
+                                      cost_list, SUBPEL_SEARCH_SINGLE);
     MV subpel_start_mv = get_mv_from_fullmv(&best_mv->as_fullmv);
     assert(av1_is_subpelmv_in_range(&ms_params.mv_limits, subpel_start_mv));
 
@@ -442,9 +442,10 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
           const int try_second = second_best_mv.as_int != INVALID_MV &&
                                  second_best_mv.as_int != best_mv->as_int &&
                                  (mv_sf->disable_second_mv <= 1);
-          const int best_mv_var = mv_search_params->find_fractional_mv_step(
-              xd, cm, &ms_params, subpel_start_mv, &best_mv_stats,
-              &best_mv->as_mv, &dis, &x->pred_sse[ref], fractional_ms_list);
+          const int best_mv_var =
+              mv_search_params->find_fractional_mv_step[SUBPEL_SEARCH_SINGLE](
+                  xd, cm, &ms_params, subpel_start_mv, &best_mv_stats,
+                  &best_mv->as_mv, &dis, &x->pred_sse[ref], fractional_ms_list);
 
           if (try_second) {
             struct macroblockd_plane *p = xd->plane;
@@ -458,9 +459,11 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
             if (av1_is_subpelmv_in_range(&ms_params.mv_limits,
                                          subpel_start_mv)) {
               unsigned int sse;
-              const int this_var = mv_search_params->find_fractional_mv_step(
-                  xd, cm, &ms_params, subpel_start_mv, NULL, &this_best_mv,
-                  &dis, &sse, fractional_ms_list);
+              const int this_var =
+                  mv_search_params
+                      ->find_fractional_mv_step[SUBPEL_SEARCH_SINGLE](
+                          xd, cm, &ms_params, subpel_start_mv, NULL,
+                          &this_best_mv, &dis, &sse, fractional_ms_list);
 
               // If cpi->sf.mv_sf.disable_second_mv is 0 and both MVs are valid,
               // use actual rd cost to choose the better MV.
@@ -509,7 +512,7 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
             }
           }
         } else {
-          mv_search_params->find_fractional_mv_step(
+          mv_search_params->find_fractional_mv_step[SUBPEL_SEARCH_SINGLE](
               xd, cm, &ms_params, subpel_start_mv, &best_mv_stats,
               &best_mv->as_mv, &dis, &x->pred_sse[ref], NULL);
         }
@@ -771,7 +774,8 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
       unsigned int sse;
       SUBPEL_MOTION_SEARCH_PARAMS ms_params;
       av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize,
-                                        &ref_mv[id].as_mv, NULL);
+                                        &ref_mv[id].as_mv, NULL,
+                                        SUBPEL_SEARCH_COMPOUND);
       av1_set_ms_compound_refs(&ms_params.var_params.ms_buffers, second_pred,
                                mask, mask_stride, id);
       ms_params.forced_stop = EIGHTH_PEL;
@@ -780,16 +784,20 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
       }
       MV start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
       assert(av1_is_subpelmv_in_range(&ms_params.mv_limits, start_mv));
-      bestsme = cpi->mv_search_params.find_fractional_mv_step(
-          xd, cm, &ms_params, start_mv, NULL, &best_mv.as_mv, &dis, &sse, NULL);
+      bestsme =
+          cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_COMPOUND](
+              xd, cm, &ms_params, start_mv, NULL, &best_mv.as_mv, &dis, &sse,
+              NULL);
 
       if (try_second) {
         MV this_best_mv;
         MV subpel_start_mv = get_mv_from_fullmv(&second_best_mv.as_fullmv);
         if (av1_is_subpelmv_in_range(&ms_params.mv_limits, subpel_start_mv)) {
-          const int thissme = cpi->mv_search_params.find_fractional_mv_step(
-              xd, cm, &ms_params, subpel_start_mv, NULL, &this_best_mv, &dis,
-              &sse, NULL);
+          const int thissme =
+              cpi->mv_search_params
+                  .find_fractional_mv_step[SUBPEL_SEARCH_COMPOUND](
+                      xd, cm, &ms_params, subpel_start_mv, NULL, &this_best_mv,
+                      &dis, &sse, NULL);
           if (thissme < bestsme) {
             best_mv.as_mv = this_best_mv;
             bestsme = thissme;
@@ -917,15 +925,16 @@ int av1_compound_single_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
     unsigned int sse;
     SUBPEL_MOTION_SEARCH_PARAMS ms_params;
     av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &ref_mv.as_mv,
-                                      NULL);
+                                      NULL, SUBPEL_SEARCH_COMPOUND);
     av1_set_ms_compound_refs(&ms_params.var_params.ms_buffers, second_pred,
                              mask, mask_stride, ref_idx);
     ms_params.forced_stop = EIGHTH_PEL;
     MV start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
     assert(av1_is_subpelmv_in_range(&ms_params.mv_limits, start_mv));
-    bestsme = cpi->mv_search_params.find_fractional_mv_step(
-        xd, cm, &ms_params, start_mv, &best_mv_stats, &best_mv.as_mv, &dis,
-        &sse, NULL);
+    bestsme =
+        cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_COMPOUND](
+            xd, cm, &ms_params, start_mv, &best_mv_stats, &best_mv.as_mv, &dis,
+            &sse, NULL);
   }
 
   // Restore the pointer to the first unscaled prediction buffer.
@@ -1139,9 +1148,10 @@ int_mv av1_simple_motion_search_sse_var(AV1_COMP *const cpi, MACROBLOCK *x,
                                      start_mv, src_search_sites, search_method,
                                      fine_search_interval);
 
-  bestsme = av1_full_pixel_search(start_mv, &full_ms_params, step_param,
-                                  cond_cost_list(cpi, cost_list),
-                                  &best_mv.as_fullmv, &best_mv_stats, NULL);
+  bestsme =
+      av1_full_pixel_search(start_mv, &full_ms_params, step_param,
+                            cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_SMS),
+                            &best_mv.as_fullmv, &best_mv_stats, NULL);
 
   const int use_subpel_search =
       bestsme < INT_MAX && !cpi->common.features.cur_frame_force_integer_mv &&
@@ -1155,14 +1165,14 @@ int_mv av1_simple_motion_search_sse_var(AV1_COMP *const cpi, MACROBLOCK *x,
 
     SUBPEL_MOTION_SEARCH_PARAMS ms_params;
     av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &ref_mv,
-                                      cost_list);
+                                      cost_list, SUBPEL_SEARCH_SMS);
     // TODO(yunqing): integrate this into av1_make_default_subpel_ms_params().
     ms_params.forced_stop = mv_sf->simple_motion_subpel_force_stop;
 
     MV subpel_start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
     assert(av1_is_subpelmv_in_range(&ms_params.mv_limits, subpel_start_mv));
 
-    cpi->mv_search_params.find_fractional_mv_step(
+    cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_SMS](
         xd, cm, &ms_params, subpel_start_mv, &best_mv_stats, &best_mv.as_mv,
         &not_used, &x->pred_sse[ref], NULL);
 

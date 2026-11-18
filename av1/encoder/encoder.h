@@ -2173,15 +2173,7 @@ typedef struct {
    * In MV unit test: av1_return_max_sub_pixel_mv
    *                  av1_return_min_sub_pixel_mv
    */
-  fractional_mv_step_fp *find_fractional_mv_step;
-  /*!
-   * Pointer to sub-pixel search function for TPL motion search.
-   */
-  fractional_mv_step_fp *find_fractional_mv_step_tpl;
-  /*!
-   * Pointer to sub-pixel search function for temporal filtering motion search.
-   */
-  fractional_mv_step_fp *find_fractional_mv_step_tf;
+  fractional_mv_step_fp *find_fractional_mv_step[SUBPEL_SEARCH_CASES];
   /*!
    * Search site configuration for full-pel MV search.
    * search_site_cfg[SS_CFG_SRC]: Used in tpl, rd/non-rd inter mode loop, simple
@@ -4288,15 +4280,21 @@ static inline int get_chessboard_index(int frame_index) {
 }
 
 static inline const int *cond_cost_list_const(const struct AV1_COMP *cpi,
-                                              const int *cost_list) {
-  const int use_cost_list = cpi->sf.mv_sf.subpel_search_method != SUBPEL_TREE &&
-                            cpi->sf.mv_sf.use_fullpel_costlist;
+                                              const int *cost_list,
+                                              SUBPEL_SEARCH_CASE search_case) {
+  assert(search_case < SUBPEL_SEARCH_CASES);
+  const int use_cost_list =
+      cpi->sf.mv_sf.subpel_search_method[search_case] != SUBPEL_TREE &&
+      cpi->sf.mv_sf.use_fullpel_costlist;
   return use_cost_list ? cost_list : NULL;
 }
 
-static inline int *cond_cost_list(const struct AV1_COMP *cpi, int *cost_list) {
-  const int use_cost_list = cpi->sf.mv_sf.subpel_search_method != SUBPEL_TREE &&
-                            cpi->sf.mv_sf.use_fullpel_costlist;
+static inline int *cond_cost_list(const struct AV1_COMP *cpi, int *cost_list,
+                                  SUBPEL_SEARCH_CASE search_case) {
+  assert(search_case < SUBPEL_SEARCH_CASES);
+  const int use_cost_list =
+      cpi->sf.mv_sf.subpel_search_method[search_case] != SUBPEL_TREE &&
+      cpi->sf.mv_sf.use_fullpel_costlist;
   return use_cost_list ? cost_list : NULL;
 }
 

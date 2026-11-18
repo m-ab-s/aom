@@ -111,11 +111,11 @@ static void subblock_motion_search(
   }
 
   av1_full_pixel_search(start_mv, full_ms_params, step_param,
-                        cond_cost_list(cpi, cost_list), &best_mv.as_fullmv,
-                        best_mv_stats, NULL);
+                        cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_TF),
+                        &best_mv.as_fullmv, best_mv_stats, NULL);
 
   av1_make_default_subpel_ms_params(ms_params, cpi, mb, subblock_size, ref_mv,
-                                    cost_list);
+                                    cost_list, SUBPEL_SEARCH_TF);
   ms_params->forced_stop = EIGHTH_PEL;
   ms_params->var_params.subpel_search_type = subpel_ms_type;
   // Since we are merely refining the result from full pixel
@@ -125,7 +125,7 @@ static void subblock_motion_search(
 
   MV subpel_start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
   assert(av1_is_subpelmv_in_range(&ms_params->mv_limits, subpel_start_mv));
-  error = cpi->mv_search_params.find_fractional_mv_step_tf(
+  error = cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_TF](
       &mb->e_mbd, &cpi->common, ms_params, subpel_start_mv, best_mv_stats,
       &best_mv.as_mv, &distortion, &sse, NULL);
 
@@ -348,8 +348,8 @@ static void tf_motion_search(AV1_COMP *cpi, MACROBLOCK *mb,
   }
 
   av1_full_pixel_search(start_mv, &full_ms_params, step_param,
-                        cond_cost_list(cpi, cost_list), &best_mv.as_fullmv,
-                        &best_mv_stats, NULL);
+                        cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_TF),
+                        &best_mv.as_fullmv, &best_mv_stats, NULL);
 
   if (force_integer_mv == 1) {  // Only do full search on the entire block.
     const int mv_row = best_mv.as_mv.row;
@@ -366,7 +366,8 @@ static void tf_motion_search(AV1_COMP *cpi, MACROBLOCK *mb,
     if (src_var <= 2 * (int64_t)error) *is_low_cntras = 1;
   } else {  // Do fractional search on the entire block and all sub-blocks.
     av1_make_default_subpel_ms_params(&ms_params, cpi, mb, block_size,
-                                      &baseline_mv, cost_list);
+                                      &baseline_mv, cost_list,
+                                      SUBPEL_SEARCH_TF);
     ms_params.forced_stop = EIGHTH_PEL;
     ms_params.var_params.subpel_search_type = subpel_search_type;
     // Since we are merely refining the result from full pixel search, we don't
@@ -376,7 +377,7 @@ static void tf_motion_search(AV1_COMP *cpi, MACROBLOCK *mb,
 
     MV subpel_start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
     assert(av1_is_subpelmv_in_range(&ms_params.mv_limits, subpel_start_mv));
-    error = cpi->mv_search_params.find_fractional_mv_step_tf(
+    error = cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_TF](
         &mb->e_mbd, &cpi->common, &ms_params, subpel_start_mv, &best_mv_stats,
         &best_mv.as_mv, &distortion, &sse, NULL);
     block_mse = DIVIDE_AND_ROUND(error, mb_pels);

@@ -236,8 +236,9 @@ static int combined_motion_search(AV1_COMP *cpi, MACROBLOCK *x,
                                      /*fine_search_interval=*/0);
 
   const int full_var_rd = av1_full_pixel_search(
-      start_mv, &full_ms_params, step_param, cond_cost_list(cpi, cost_list),
-      &tmp_mv->as_fullmv, &best_mv_stats, NULL);
+      start_mv, &full_ms_params, step_param,
+      cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_DEFAULT), &tmp_mv->as_fullmv,
+      &best_mv_stats, NULL);
 
   // calculate the bit cost on motion vector
   MV mvp_full = get_mv_from_fullmv(&tmp_mv->as_fullmv);
@@ -251,7 +252,7 @@ static int combined_motion_search(AV1_COMP *cpi, MACROBLOCK *x,
   if (rv && search_subpel) {
     SUBPEL_MOTION_SEARCH_PARAMS ms_params;
     av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &ref_mv,
-                                      cost_list);
+                                      cost_list, SUBPEL_SEARCH_DEFAULT);
     const bool fullpel_performed_well =
         (bsize == BLOCK_64X64 && (int64_t)full_var_rd * 40 < 62267 * 7) ||
         (bsize == BLOCK_32X32 && (int64_t)full_var_rd * 8 < 42380) ||
@@ -270,7 +271,7 @@ static int combined_motion_search(AV1_COMP *cpi, MACROBLOCK *x,
           xd, cm, &ms_params, subpel_start_mv, &best_mv_stats, &tmp_mv->as_mv,
           &dis, &x->pred_sse[ref], NULL);
     else
-      cpi->mv_search_params.find_fractional_mv_step(
+      cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_DEFAULT](
           xd, cm, &ms_params, subpel_start_mv, &best_mv_stats, &tmp_mv->as_mv,
           &dis, &x->pred_sse[ref], NULL);
     *rate_mv =
@@ -346,7 +347,8 @@ static int search_new_mv(AV1_COMP *cpi, MACROBLOCK *x,
     this_ref_frm_newmv->as_mv.col >>= 3;
 
     SUBPEL_MOTION_SEARCH_PARAMS ms_params;
-    av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &ref_mv, NULL);
+    av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &ref_mv, NULL,
+                                      SUBPEL_SEARCH_DEFAULT);
     if (cpi->sf.rt_sf.reduce_mv_pel_precision_highmotion ||
         cpi->sf.rt_sf.reduce_mv_pel_precision_lowcomplex) {
       FULLPEL_MV start_mv = { .row = 0, .col = 0 };
@@ -355,7 +357,7 @@ static int search_new_mv(AV1_COMP *cpi, MACROBLOCK *x,
     }
     MV start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
     assert(av1_is_subpelmv_in_range(&ms_params.mv_limits, start_mv));
-    cpi->mv_search_params.find_fractional_mv_step(
+    cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_DEFAULT](
         xd, cm, &ms_params, start_mv, NULL, &best_mv.as_mv, &dis,
         &x->pred_sse[ref_frame], NULL);
     this_ref_frm_newmv->as_int = best_mv.as_int;
@@ -1432,7 +1434,8 @@ static void search_motion_mode(AV1_COMP *cpi, MACROBLOCK *x, RD_STATS *this_rdc,
           const int_mv ref_mv = av1_get_ref_mv(x, 0);
           SUBPEL_MOTION_SEARCH_PARAMS ms_params;
           av1_make_default_subpel_ms_params(&ms_params, cpi, x, bsize,
-                                            &ref_mv.as_mv, NULL);
+                                            &ref_mv.as_mv, NULL,
+                                            SUBPEL_SEARCH_DEFAULT);
 
           // Refine MV in a small range.
           av1_refine_warped_mv(xd, cm, &ms_params, bsize, pts0, pts_inref0,
