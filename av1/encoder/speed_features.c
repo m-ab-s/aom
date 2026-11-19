@@ -929,6 +929,8 @@ static void set_good_speed_feature_framesize_dependent(
     } else {
       sf->mv_sf.disable_second_mv = boosted ? 0 : 2;
       sf->mv_sf.auto_mv_step_size = 1;
+      sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_COMPOUND] =
+          SUBPEL_TREE_PRUNED;
     }
 
     if (!is_720p_or_larger) {
@@ -951,6 +953,15 @@ static void set_good_speed_feature_framesize_dependent(
     const int low_q = get_mode_q_level(cpi) <= 80;
     const int is_top_pyr =
         boosted || cpi->ppi->gf_group.layer_depth[cpi->gf_frame_index] <= 2;
+    if (low_q && is_lf_frame) {
+      set_subpel_search_methods(sf->mv_sf.subpel_search_method,
+                                SUBPEL_TREE_PRUNED_MORE);
+    } else {
+      set_subpel_search_methods(sf->mv_sf.subpel_search_method,
+                                SUBPEL_TREE_PRUNED);
+    }
+    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TF] = SUBPEL_TREE_PRUNED;
+    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TPL] = SUBPEL_TREE_PRUNED;
     sf->inter_sf.enable_fast_wedge_mask_search = 1;
     sf->inter_sf.skip_newmv_in_drl = 4;
     sf->inter_sf.skip_ext_comp_nearmv_mode = 1;
@@ -1038,6 +1049,8 @@ static void set_good_speed_feature_framesize_dependent(
     const int high_q = get_mode_q_level(cpi) > 145;
     sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning =
         (speed >= 5 || !boosted || !high_q) ? 2 : 1;
+    set_subpel_search_methods(sf->mv_sf.subpel_search_method,
+                              SUBPEL_TREE_PRUNED_MORE);
     sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
     if (is_720p_or_larger) {
       sf->part_sf.partition_search_breakout_dist_thr = (1 << 26);
@@ -1383,6 +1396,10 @@ static void set_good_speed_features_framesize_independent(
     sf->mv_sf.simple_motion_subpel_force_stop = QUARTER_PEL;
     sf->mv_sf.subpel_iters_per_step = 1;
     sf->mv_sf.reduce_search_range = 1;
+    if (cm->current_frame.pyramid_level > 3) {
+      sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SINGLE] = SUBPEL_TREE_PRUNED;
+    }
+    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SMS] = SUBPEL_TREE_PRUNED;
 
     // TODO(chiyotsai@google.com): We can get 10% speed up if we move
     // adaptive_rd_thresh to speed 1. But currently it performs poorly on some
@@ -1489,15 +1506,6 @@ static void set_good_speed_features_framesize_independent(
       }
     }
 
-    if (low_q && is_lf_frame) {
-      set_subpel_search_methods(sf->mv_sf.subpel_search_method,
-                                SUBPEL_TREE_PRUNED_MORE);
-    } else {
-      set_subpel_search_methods(sf->mv_sf.subpel_search_method,
-                                SUBPEL_TREE_PRUNED);
-    }
-    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TF] = SUBPEL_TREE_PRUNED;
-    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TPL] = SUBPEL_TREE_PRUNED;
     sf->mv_sf.simple_motion_subpel_force_stop =
         (is_deep_lf_frame || (low_q && is_lf_frame)) ? HALF_PEL : QUARTER_PEL;
     sf->mv_sf.search_method = DIAMOND;
@@ -1607,8 +1615,6 @@ static void set_good_speed_features_framesize_independent(
 #if CONFIG_PYRAMID_ME
     sf->pme_sf.enable_pyramid_me = false;
 #endif  // CONFIG_PYRAMID_ME
-    set_subpel_search_methods(sf->mv_sf.subpel_search_method,
-                              SUBPEL_TREE_PRUNED_MORE);
 
     sf->gm_sf.prune_zero_mv_with_sse = 2;
     sf->gm_sf.downsample_level = 1;
