@@ -413,11 +413,13 @@ void BuildSmallActiveMap(uint8_t *map) {
 }
 
 // With fixed_window the window stays where it is on frame 1 and scrolls one
-// line per frame.
+// line per frame. From scene_cut_frame on the luma goes to the other end of
+// its range.
 class ScrollingWindowSource : public ::libaom_test::DummyVideoSource {
  public:
-  explicit ScrollingWindowSource(bool fixed_window)
-      : fixed_window_(fixed_window), doc_(kWinSize * kDocHeight) {
+  ScrollingWindowSource(bool fixed_window, int scene_cut_frame)
+      : fixed_window_(fixed_window), scene_cut_frame_(scene_cut_frame),
+        doc_(kWinSize * kDocHeight) {
     SetSize(kSrcWidth, kSrcHeight);
     set_limit(kNumFrames);
     ::libaom_test::ACMRandom rnd(0x5eed);
@@ -457,6 +459,12 @@ class ScrollingWindowSource : public ::libaom_test::DummyVideoSource {
       memcpy(y_plane + (win_y + y) * y_stride + win_x,
              &doc_[(scroll + y) * kWinSize], kWinSize);
     }
+    if (scene_cut_frame_ >= 0 && frame >= scene_cut_frame_) {
+      for (int y = 0; y < kSrcHeight; ++y) {
+        uint8_t *const row = y_plane + y * y_stride;
+        for (int x = 0; x < kSrcWidth; ++x) row[x] = row[x] < 128 ? 250 : 10;
+      }
+    }
 
     if (frame == 0) return;
 
@@ -473,6 +481,7 @@ class ScrollingWindowSource : public ::libaom_test::DummyVideoSource {
 
  private:
   bool fixed_window_;
+  int scene_cut_frame_;
   std::vector<uint8_t> doc_;
 };
 
@@ -514,7 +523,19 @@ class InactiveAreaTest
       encoder->Control(AV1E_SET_AQ_MODE, aq_mode_);
       encoder->Control(AV1E_SET_TUNE_CONTENT, content_);
       encoder->Control(AV1E_SET_ROW_MT, cfg_.g_threads > 1);
+      if (content_change_) encoder->Control(AV1E_SET_ENABLE_ORDER_HINT, 0);
       return;
+    }
+    if (content_change_) {
+      frame_flags_ = IsContentKeyFrame(frame) ? AOM_EFLAG_FORCE_KF : 0;
+      if (frame % kContentChangeInterval == 0) {
+        const int other_content = content_ == AOM_CONTENT_SCREEN
+                                      ? AOM_CONTENT_DEFAULT
+                                      : AOM_CONTENT_SCREEN;
+        const bool use_other = (frame / kContentChangeInterval) % 2 == 1;
+        encoder->Control(AV1E_SET_TUNE_CONTENT,
+                         use_other ? other_content : content_);
+      }
     }
     if (resize_ && frame == kResizeFrame) {
       aom_scaling_mode_t mode = { AOME_ONETWO, AOME_ONETWO };
@@ -562,7 +583,9 @@ class InactiveAreaTest
     // Only check that the encoder and decoder match.
     if (resize_) return;
     const int frame = static_cast<int>(pts);
-    if (frame > 0 && !skip_ref_golden_) {
+    // A key frame codes the inactive area again.
+    const bool key_frame = content_change_ && IsContentKeyFrame(frame);
+    if (frame > 0 && !skip_ref_golden_ && !key_frame) {
       uint8_t map[kMapRows * kMapCols];
       BuildMap(frame, map);
       std::vector<uint8_t> near_active(kSrcWidth * kSrcHeight, 0);
@@ -611,6 +634,16 @@ class InactiveAreaTest
   void BuildMap(int frame, uint8_t *map) const {
     if (map_once_) {
       BuildSmallActiveMap(map);
+    } else if (content_change_ && frame == kSceneCutFrame) {
+      // Enough active blocks for scene detection. The top of the window
+      // position before the last move stays inactive.
+      memset(map, 1, kMapRows * kMapCols);
+      int win_x;
+      int win_y;
+      WindowPos(frame - kContentChangeInterval, &win_x, &win_y);
+      for (int r = win_y / 16; r < win_y / 16 + 4; ++r) {
+        memset(&map[r * kMapCols + win_x / 16], 0, kWinSize / 16);
+      }
     } else {
       BuildActiveMap(frame, map);
     }
@@ -625,13 +658,28 @@ class InactiveAreaTest
     config_change_ = config_change;
     // More bits let q drop low enough while the map stays set.
     if (map_once) cfg_.rc_target_bitrate = 1000;
-    ScrollingWindowSource video(map_once);
+    ScrollingWindowSource video(map_once,
+                                content_change_ ? kSceneCutFrame : -1);
     ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
   }
+
+  static bool IsContentKeyFrame(int frame) {
+    return frame == kContentKeyFrame || frame == kSwitchKeyFrame;
+  }
+
+  static constexpr int kContentChangeInterval = 10;
+  // Inside a stretch with the other content type.
+  static constexpr int kContentKeyFrame = 15;
+  // Changes the content type on the same frame.
+  static constexpr int kSwitchKeyFrame = 40;
+  // Starts a new golden frame interval right after the content type changed
+  // back without a key frame.
+  static constexpr int kSceneCutFrame = 21;
 
   int cpu_used_;
   int aq_mode_;
   int content_;
+  bool content_change_ = false;
   bool use_roi_ = false;
   bool skip_ref_golden_ = false;
   bool map_once_ = false;
@@ -658,6 +706,16 @@ TEST_P(InactiveAreaTest, ActiveMapSetOnceResize) {
 // A new bitrate set with aom_codec_enc_config_set() keeps the map.
 TEST_P(InactiveAreaTest, ActiveMapSetOnceConfigChange) {
   DoTest(false, false, true, false, true);
+}
+
+// Switches between screen and camera content every few frames without order
+// hints, with key frames inside a stretch and on a switch, so the encoder may
+// change which reference slots it keeps. A scene cut starts a new golden frame
+// interval between key frames. The inactive area must still show the previous
+// frame.
+TEST_P(InactiveAreaTest, ActiveMapContentChange) {
+  content_change_ = true;
+  DoTest(false);
 }
 
 AV1_INSTANTIATE_TEST_SUITE(

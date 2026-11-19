@@ -2548,6 +2548,11 @@ typedef struct RTC_REF {
    * for recovery from past loss, and it should be biased for improved coding.
    */
   bool bias_recovery_frame;
+  /*!
+   * Whether the one layer structure keeps LAST in a single slot, set on key
+   * frames for screen content.
+   */
+  bool one_last_slot;
 } RTC_REF;
 /*!\endcond */
 
