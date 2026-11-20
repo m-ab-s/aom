@@ -7871,6 +7871,89 @@ TEST(EncodeAPI, CyclicRefreshSkippedOnNoUpdateFlagsNonRef) {
                                      no_upd_flags, no_op);
 }
 
+static void InitRealtimeAomQEncoder(unsigned int width, unsigned int height,
+                                    unsigned int target_bitrate,
+                                    aom_codec_ctx_t *enc) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = width;
+  cfg.g_h = height;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_threads = 1;
+  cfg.rc_end_usage = AOM_Q;
+  cfg.rc_target_bitrate = target_bitrate;
+  cfg.rc_min_quantizer = 10;
+  cfg.rc_max_quantizer = 60;
+  cfg.use_fixed_qp_offsets = 2;
+  ASSERT_EQ(aom_codec_enc_init(enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AOME_SET_CQ_LEVEL, 45), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AV1E_SET_ENABLE_ORDER_HINT, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+}
+
+static void EncodeConstantQualitySequence(
+    unsigned int width, unsigned int height, unsigned int target_bitrate,
+    std::vector<std::vector<uint8_t>> *packets) {
+  packets->clear();
+  std::unique_ptr<aom_image_t, decltype(&aom_img_free)> img(
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, width, height, 1),
+      &aom_img_free);
+  ASSERT_NE(img, nullptr);
+  FillImageRandom(img.get());
+
+  aom_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeAomQEncoder(width, height, target_bitrate, &enc));
+
+  for (int i = 0; i < 6; ++i) {
+    const aom_enc_frame_flags_t flags = (i == 0) ? AOM_EFLAG_FORCE_KF : 0;
+    EncodedFrame frame = EncodeFrame(&enc, img.get(), i, flags);
+    EXPECT_FALSE(frame.bytes.empty());
+    packets->push_back(std::move(frame.bytes));
+  }
+
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+static void ExpectConstantQualityIgnoresTargetBitrate(unsigned int width,
+                                                      unsigned int height) {
+  std::vector<std::vector<uint8_t>> bitrate_0;
+  std::vector<std::vector<uint8_t>> bitrate_1;
+  std::vector<std::vector<uint8_t>> bitrate_default;
+  std::vector<std::vector<uint8_t>> bitrate_high;
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeConstantQualitySequence(width, height, 0, &bitrate_0));
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeConstantQualitySequence(width, height, 1, &bitrate_1));
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeConstantQualitySequence(width, height, 256, &bitrate_default));
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeConstantQualitySequence(width, height, 50000, &bitrate_high));
+
+  for (size_t i = 0; i < bitrate_high.size(); ++i) {
+    EXPECT_EQ(bitrate_0[i], bitrate_high[i]) << "frame " << i;
+    EXPECT_EQ(bitrate_1[i], bitrate_high[i]) << "frame " << i;
+    EXPECT_EQ(bitrate_default[i], bitrate_high[i]) << "frame " << i;
+  }
+}
+
+// Reproduces b/588102265: in AOM_Q (constant quality) mode at >= 640x360 and
+// speed >= 8 with cyclic refresh AQ, rc_target_bitrate does not control rate
+// control and must not alter or disable CR_SEGMENT_ID_BOOST2.
+TEST(EncodeAPI, CyclicRefreshConstantQualityIgnoresTargetBitrate) {
+  ExpectConstantQualityIgnoresTargetBitrate(640, 360);
+}
+
+// Reproduces b/588102265 at <= 352x288: AOM_Q must ignore unused
+// rc_target_bitrate when configuring low-resolution cyclic refresh parameters.
+TEST(EncodeAPI, CyclicRefreshConstantQualityLowResIgnoresTargetBitrate) {
+  ExpectConstantQualityIgnoresTargetBitrate(256, 256);
+}
+
 #if CONFIG_AV1_DECODER
 // Encodes a static screen in realtime mode, then fades a small flat area a
 // few levels per frame. Each frame changes less than one level per 64x64

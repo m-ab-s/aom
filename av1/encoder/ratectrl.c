@@ -123,7 +123,12 @@ static int kf_low_rtc = 400;
 // Temporary replacement for rcf_mult and rate_thresh_mult.
 static double resize_rate_factor(const FrameDimensionCfg *const frm_dim_cfg,
                                  int width, int height) {
-  return (double)(frm_dim_cfg->width * frm_dim_cfg->height) / (width * height);
+  if (width <= 0 || height <= 0 || frm_dim_cfg->width <= 0 ||
+      frm_dim_cfg->height <= 0) {
+    return 1.0;
+  }
+  return (double)((int64_t)frm_dim_cfg->width * frm_dim_cfg->height) /
+         (double)((int64_t)width * height);
 }
 
 // Functions to compute the active minq lookup table entries based on a
@@ -1030,7 +1035,8 @@ void av1_rc_update_rate_correction_factors(AV1_COMP *cpi, int is_encode_stage,
 
   // Adjustment to delta Q and number of blocks updated in cyclic refresh
   // based on over or under shoot of target in current frame.
-  if (cyclic_refresh_active && cpi->rc.this_frame_target > 0) {
+  if (cyclic_refresh_active &&
+      (cpi->rc.this_frame_target > 0 || cpi->oxcf.rc_cfg.mode == AOM_Q)) {
     CYCLIC_REFRESH *const cr = cpi->cyclic_refresh;
     if (correction_factor > 1.25) {
       cr->percent_refresh_adjustment =
@@ -2424,16 +2430,22 @@ void av1_rc_set_frame_target(AV1_COMP *cpi, int target, int width, int height) {
   rc->this_frame_target = target;
 
   // Modify frame size target when down-scaled.
-  if (av1_frame_scaled(cm) && cpi->oxcf.rc_cfg.mode != AOM_CBR) {
+  if (av1_frame_scaled(cm) && cpi->oxcf.rc_cfg.mode != AOM_CBR &&
+      rc->this_frame_target > 0 && width > 0 && height > 0) {
     rc->this_frame_target = saturate_cast_double_to_int(
         rc->this_frame_target *
         resize_rate_factor(&cpi->oxcf.frm_dim_cfg, width, height));
   }
 
-  // Target rate per SB64 (including partial SB64s.
-  const int64_t sb64_target_rate =
-      ((int64_t)rc->this_frame_target << 12) / (width * height);
-  rc->sb64_target_rate = (int)AOMMIN(sb64_target_rate, INT_MAX);
+  // Target rate per SB64 (including partial SB64s).
+  if (rc->this_frame_target > 0 && width > 0 && height > 0) {
+    const int64_t num_pixels = (int64_t)width * height;
+    const int64_t sb64_target_rate =
+        ((int64_t)rc->this_frame_target << 12) / num_pixels;
+    rc->sb64_target_rate = (int)AOMMIN(sb64_target_rate, INT_MAX);
+  } else {
+    rc->sb64_target_rate = 0;
+  }
 }
 
 static void update_alt_ref_frame_stats(AV1_COMP *cpi) {

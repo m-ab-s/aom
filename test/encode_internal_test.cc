@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <algorithm>
 #include <climits>
 #include <csetjmp>
 #include <cstddef>
@@ -2212,5 +2213,182 @@ TEST(EncodeInternal, PartitionArenaGoodInterAndSbReconfig) {
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
 #endif  // !CONFIG_REALTIME_ONLY
+
+void RunCyclicRefreshSetup(AV1_COMP *cpi, std::vector<int8_t> *cr_map,
+                           aom_rc_mode mode, int speed, int width, int height,
+                           int frame_target) {
+  cpi->oxcf.rc_cfg.mode = mode;
+  cpi->oxcf.speed = speed;
+  cpi->oxcf.frm_dim_cfg.width = width;
+  cpi->oxcf.frm_dim_cfg.height = height;
+  cpi->common.width = width;
+  cpi->common.height = height;
+  cpi->cyclic_refresh->sb_index = 0;
+  cpi->cyclic_refresh->apply_cyclic_refresh = 1;
+  std::fill(cr_map->begin(), cr_map->end(), 0);
+  av1_rc_set_frame_target(cpi, frame_target, width, height);
+  av1_cyclic_refresh_setup(cpi);
+}
+
+// Reproduces b/588102265: cyclic refresh thresh_rate_sb must preserve
+// fractional bits/SB64 without truncating low bitrate targets to 0.
+TEST_F(CyclicRefreshTest, ThreshRateSbPreservesFractionalPrecision) {
+  // Low bitrate targets where integer sb64_target_rate truncates to 0:
+  // 1280x720 (< 225 bits), 1920x1080 (< 506 bits), 3840x2160 (< 2025 bits).
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 1280, 720, 200);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+  EXPECT_EQ(cr_.thresh_rate_sb, (int64_t{ 200 } << 22) / (1280LL * 720));
+  EXPECT_GT(cr_.thresh_rate_sb, 0);
+
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 1920, 1080, 400);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+  EXPECT_EQ(cr_.thresh_rate_sb, (int64_t{ 400 } << 22) / (1920LL * 1080));
+  EXPECT_GT(cr_.thresh_rate_sb, 0);
+
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 3840, 2160, 1666);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+  EXPECT_EQ(cr_.thresh_rate_sb, (int64_t{ 1666 } << 22) / (3840LL * 2160));
+  EXPECT_GT(cr_.thresh_rate_sb, 0);
+
+  // Mid-bitrate 4K frame should also preserve fractional bits/SB64.
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 3840, 2160, 10000);
+  EXPECT_EQ(cr_.thresh_rate_sb, (int64_t{ 10000 } << 22) / (3840LL * 2160));
+
+  // Very high target bitrate: ensure no 64-bit overflow at INT_MAX.
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 640, 360, INT_MAX);
+  EXPECT_EQ(cr_.thresh_rate_sb,
+            (static_cast<int64_t>(INT_MAX) << 22) / (640LL * 360));
+
+  // Constrained quality (AOM_CQ) still applies the scaled bitrate threshold.
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CQ, 10, 1920, 1080, 400);
+  EXPECT_EQ(cr_.thresh_rate_sb, (int64_t{ 400 } << 22) / (1920LL * 1080));
+}
+
+TEST_F(CyclicRefreshTest, FrameTargetHandlesNonPositiveAndLargeDimensions) {
+  // Zero and negative targets yield 0 without shifting negative values.
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 640, 360, 0);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+  EXPECT_EQ(cr_.thresh_rate_sb, 0);
+
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 640, 360, -100);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+  EXPECT_EQ(cr_.thresh_rate_sb, 0);
+
+  // Large frame dimensions (width * height > INT_MAX) avoid 32-bit overflow.
+  av1_rc_set_frame_target(cpi_.get(), 1000000, 50000, 50000);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 1);
+
+  // Zero or negative frame dimensions do not divide by zero.
+  av1_rc_set_frame_target(cpi_.get(), 1000, 0, 0);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+  av1_rc_set_frame_target(cpi_.get(), 1000, -640, -360);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+
+  // Scaled VBR mode exercises resize_rate_factor() without 32-bit overflow
+  // or divide-by-zero/NaN/-Inf UB.
+  cpi_->oxcf.rc_cfg.mode = AOM_VBR;
+  cpi_->common.render_width = 640;
+  cpi_->common.render_height = 480;
+  cpi_->common.superres_upscaled_width = 320;
+  cpi_->common.superres_upscaled_height = 240;
+
+  cpi_->oxcf.frm_dim_cfg.width = 50000;
+  cpi_->oxcf.frm_dim_cfg.height = 50000;
+  av1_rc_set_frame_target(cpi_.get(), 1000000, 50000, 50000);
+  EXPECT_EQ(cpi_->rc.this_frame_target, 1000000);
+  EXPECT_EQ(cpi_->rc.sb64_target_rate, 1);
+
+  cpi_->oxcf.frm_dim_cfg.width = 60000;
+  cpi_->oxcf.frm_dim_cfg.height = 60000;
+  av1_rc_set_frame_target(cpi_.get(), 1000, 30000, 30000);
+  EXPECT_EQ(cpi_->rc.this_frame_target, 4000);
+
+  for (int target : { 0, -100, 1000 }) {
+    av1_rc_set_frame_target(cpi_.get(), target, 0, 0);
+    EXPECT_EQ(cpi_->rc.this_frame_target, target);
+    EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+    av1_rc_set_frame_target(cpi_.get(), target, -640, -360);
+    EXPECT_EQ(cpi_->rc.this_frame_target, target);
+    EXPECT_EQ(cpi_->rc.sb64_target_rate, 0);
+  }
+}
+
+TEST_F(CyclicRefreshTest,
+       ConstantQualityRateCorrectionAdjustsWhenFrameTargetZero) {
+  cpi_->common.quant_params.base_qindex = 120;
+  cpi_->common.mi_params.MBs = 100;
+  cpi_->common.seg.enabled = 1;
+  cr_.apply_cyclic_refresh = 1;
+  cr_.actual_num_seg1_blocks = 80;
+  cr_.actual_num_seg2_blocks = 20;
+  cr_.qindex_delta[1] = -20;
+  cr_.qindex_delta[2] = -30;
+  cpi_->rc.is_src_frame_alt_ref = 0;
+
+  const int est_bits = av1_cyclic_refresh_estimate_bits_at_q(cpi_.get(), 1.0);
+  ASSERT_GT(est_bits, 1000);
+
+  // Overshoot with this_frame_target = 0: AOM_CBR skips adjustments while
+  // AOM_Q updates cyclic refresh adaptation.
+  cpi_->rc.this_frame_target = 0;
+  cpi_->rc.projected_frame_size = est_bits * 2;
+  cpi_->oxcf.rc_cfg.mode = AOM_CBR;
+  cr_.percent_refresh_adjustment = 0;
+  cr_.rate_ratio_qdelta_adjustment = 0.1;
+  cpi_->ppi->p_rc.rate_correction_factors[INTER_NORMAL] = 1.0;
+  av1_rc_update_rate_correction_factors(cpi_.get(), 0, 640, 480);
+  EXPECT_EQ(cr_.percent_refresh_adjustment, 0);
+  EXPECT_DOUBLE_EQ(cr_.rate_ratio_qdelta_adjustment, 0.1);
+
+  cpi_->oxcf.rc_cfg.mode = AOM_Q;
+  cpi_->ppi->p_rc.rate_correction_factors[INTER_NORMAL] = 1.0;
+  av1_rc_update_rate_correction_factors(cpi_.get(), 0, 640, 480);
+  EXPECT_EQ(cr_.percent_refresh_adjustment, -1);
+  EXPECT_DOUBLE_EQ(cr_.rate_ratio_qdelta_adjustment, 0.05);
+
+  // Undershoot in AOM_Q with this_frame_target = 0 also adjusts parameters.
+  cpi_->rc.projected_frame_size = est_bits / 4;
+  cr_.percent_refresh_adjustment = 0;
+  cr_.rate_ratio_qdelta_adjustment = 0.1;
+  cpi_->ppi->p_rc.rate_correction_factors[INTER_NORMAL] = 1.0;
+  av1_rc_update_rate_correction_factors(cpi_.get(), 0, 640, 480);
+  EXPECT_EQ(cr_.percent_refresh_adjustment, 1);
+  EXPECT_DOUBLE_EQ(cr_.rate_ratio_qdelta_adjustment, 0.15);
+}
+
+TEST_F(CyclicRefreshTest, ConstantQualityThreshRateIgnoresTargetBitrate) {
+  // Constant quality (AOM_Q) mode: thresh_rate_sb must not depend on the unused
+  // target bitrate, while thresh_dist_sb remains derived from base_qindex.
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_Q, 10, 640, 360, 0);
+  EXPECT_EQ(cr_.thresh_rate_sb, INT64_MAX);
+  EXPECT_GT(cr_.thresh_dist_sb, 0);
+
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_Q, 10, 3840, 2160, 1666);
+  EXPECT_EQ(cr_.thresh_rate_sb, INT64_MAX);
+  EXPECT_GT(cr_.thresh_dist_sb, 0);
+}
+
+TEST_F(CyclicRefreshTest, ConstantQualityLowResIgnoresAvgFrameBandwidth) {
+  // Low-resolution AOM_Q ignores unused avg_frame_bandwidth = 0.
+  cpi_->oxcf.rc_cfg.mode = AOM_Q;
+  cpi_->common.width = 256;
+  cpi_->common.height = 256;
+  cpi_->rc.avg_frame_bandwidth = 0;
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  EXPECT_EQ(cr_.motion_thresh, 32);
+  EXPECT_EQ(cr_.rate_boost_fac, 15);
+  EXPECT_EQ(cr_.max_qdelta_perc, 50);
+}
+
+TEST_F(CyclicRefreshTest, ThreshRateBypassedAtLowSpeedOrLowResolution) {
+  // Low speed and low resolution keep both thresholds bypassed.
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 7, 1280, 720, 200);
+  EXPECT_EQ(cr_.thresh_rate_sb, INT64_MAX);
+  EXPECT_EQ(cr_.thresh_dist_sb, 0);
+
+  RunCyclicRefreshSetup(cpi_.get(), &cr_map_, AOM_CBR, 10, 320, 240, 200);
+  EXPECT_EQ(cr_.thresh_rate_sb, INT64_MAX);
+  EXPECT_EQ(cr_.thresh_dist_sb, 0);
+}
 
 }  // namespace

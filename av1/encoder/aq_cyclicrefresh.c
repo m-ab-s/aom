@@ -15,6 +15,7 @@
 #include "av1/common/pred_common.h"
 #include "av1/common/seg_common.h"
 #include "av1/encoder/aq_cyclicrefresh.h"
+#include "av1/encoder/cost.h"
 #include "av1/encoder/encode_strategy.h"
 #include "av1/encoder/encoder_utils.h"
 #include "av1/encoder/ratectrl.h"
@@ -359,7 +360,7 @@ static void cyclic_refresh_update_map(AV1_COMP *const cpi) {
         cpi->src_sad_blk_64x64 != NULL &&
         cpi->svc.spatial_layer_id == cpi->svc.number_spatial_layers - 1) {
       sb_sad = cpi->src_sad_blk_64x64[sb_col_index + sb_cols * sb_row_index];
-      int scale = (cm->width * cm->height < 640 * 360) ? 6 : 8;
+      int scale = ((int64_t)cm->width * cm->height < 640 * 360) ? 6 : 8;
       int scale_low = 2;
       thresh_sad = (scale * 64 * 64);
       thresh_sad_low = (scale_low * 64 * 64);
@@ -528,12 +529,12 @@ void av1_cyclic_refresh_update_parameters(AV1_COMP *const cpi) {
     cr->rate_ratio_qdelta = 2.25 + cr->rate_ratio_qdelta_adjustment;
   }
   // Adjust some parameters for low resolutions.
-  if (cm->width * cm->height <= 352 * 288) {
+  if ((int64_t)cm->width * cm->height <= 352 * 288) {
     if (cpi->svc.number_temporal_layers > 1) {
       cr->motion_thresh = 32;
       cr->rate_boost_fac = 13;
     } else {
-      if (rc->avg_frame_bandwidth < 3000) {
+      if (cpi->oxcf.rc_cfg.mode != AOM_Q && rc->avg_frame_bandwidth < 3000) {
         cr->motion_thresh = 16;
         cr->rate_boost_fac = 13;
       } else {
@@ -631,16 +632,30 @@ void av1_cyclic_refresh_setup(AV1_COMP *const cpi) {
     cr->counter_encode_maxq_scene_change++;
     const double q = av1_convert_qindex_to_q(cm->quant_params.base_qindex,
                                              cm->seq_params->bit_depth);
-    // Set rate threshold to some multiple (set to 2 for now) of the target
-    // rate (target is given by sb64_target_rate and scaled by 256).
-    cr->thresh_rate_sb = ((int64_t)(rc->sb64_target_rate) << 8) << 2;
+    const int64_t num_pixels =
+        (cm->width > 0 && cm->height > 0) ? (int64_t)cm->width * cm->height : 0;
+    // Set rate threshold to a multiple (2x in AV1_PROB_COST_SHIFT=9 units,
+    // i.e. 1 << (AV1_PROB_COST_SHIFT + 1)) of the target rate per 64x64
+    // superblock (2^12 pixels). Multiply before dividing by num_pixels so low
+    // bitrate targets at high resolutions do not truncate fractional bits to 0.
+    // Note: (int64_t)INT_MAX << 22 < 2^53 < INT64_MAX, so this cannot overflow.
+    if (cpi->oxcf.rc_cfg.mode == AOM_Q) {
+      // Constant quality mode has no target bitrate constraint.
+      cr->thresh_rate_sb = INT64_MAX;
+    } else if (rc->this_frame_target > 0 && num_pixels > 0) {
+      cr->thresh_rate_sb =
+          ((int64_t)rc->this_frame_target << (12 + AV1_PROB_COST_SHIFT + 1)) /
+          num_pixels;
+    } else {
+      cr->thresh_rate_sb = 0;
+    }
     // Distortion threshold, quadratic in Q, scale factor to be adjusted.
     // q will not exceed 457, so (q * q) is within 32bit; see:
     // av1_convert_qindex_to_q(), av1_ac_quant(), ac_qlookup*[].
     cr->thresh_dist_sb = ((int64_t)(q * q)) << 2;
     // For low-resoln or lower speeds, the rate/dist thresholds need to be
     // tuned/updated.
-    if (cpi->oxcf.speed <= 7 || (cm->width * cm->height < 640 * 360)) {
+    if (cpi->oxcf.speed <= 7 || num_pixels < 640 * 360) {
       cr->thresh_dist_sb = 0;
       cr->thresh_rate_sb = INT64_MAX;
     }
