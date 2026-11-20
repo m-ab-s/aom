@@ -956,8 +956,9 @@ void av1_rc_update_rate_correction_factors(AV1_COMP *cpi, int is_encode_stage,
       get_rate_correction_factor(cpi, width, height);
   double adjustment_limit;
   int projected_size_based_on_q = 0;
-  int cyclic_refresh_active =
-      cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ && cpi->common.seg.enabled;
+  int cyclic_refresh_active = cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+                              cpi->cyclic_refresh->apply_cyclic_refresh &&
+                              cpi->common.seg.enabled;
 
   // Do not update the rate factors for arf overlay frames.
   if (cpi->rc.is_src_frame_alt_ref) return;

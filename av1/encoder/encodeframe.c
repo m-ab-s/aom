@@ -52,6 +52,7 @@
 #include "av1/encoder/aq_variance.h"
 #include "av1/encoder/av1_quantize.h"
 #include "av1/encoder/context_tree.h"
+#include "av1/encoder/encode_strategy.h"
 #include "av1/encoder/global_motion_facade.h"
 #include "av1/encoder/encodeframe.h"
 #include "av1/encoder/encodeframe_utils.h"
@@ -184,7 +185,8 @@ void av1_init_rtc_counters(MACROBLOCK *const x) {
 }
 
 void av1_accumulate_rtc_counters(AV1_COMP *cpi, const MACROBLOCK *const x) {
-  if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ)
+  if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+      cpi->cyclic_refresh->apply_cyclic_refresh)
     av1_accumulate_cyclic_refresh_counters(cpi->cyclic_refresh, x);
   cpi->rc.cnt_zeromv += x->cnt_zeromv;
   cpi->rc.num_col_blscroll_last_tl0 += x->sb_col_scroll;
@@ -2628,7 +2630,9 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
     cm->delta_q_info.delta_q_present_flag &= quant_params->base_qindex > 0;
     cm->delta_q_info.delta_lf_present_flag &= quant_params->base_qindex > 0;
   } else if (cpi->cyclic_refresh->apply_cyclic_refresh ||
-             cpi->svc.number_temporal_layers == 1) {
+             (cpi->svc.number_temporal_layers == 1 &&
+              !is_frame_droppable(&cpi->ppi->rtc_ref,
+                                  &cpi->ext_flags.refresh_frame))) {
     cpi->cyclic_refresh->actual_num_seg1_blocks = 0;
     cpi->cyclic_refresh->actual_num_seg2_blocks = 0;
   }

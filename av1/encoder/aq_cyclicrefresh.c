@@ -15,6 +15,7 @@
 #include "av1/common/pred_common.h"
 #include "av1/common/seg_common.h"
 #include "av1/encoder/aq_cyclicrefresh.h"
+#include "av1/encoder/encode_strategy.h"
 #include "av1/encoder/encoder_utils.h"
 #include "av1/encoder/ratectrl.h"
 #include "av1/encoder/segmentation.h"
@@ -460,6 +461,7 @@ void av1_cyclic_refresh_update_parameters(AV1_COMP *const cpi) {
        (cpi->refresh_frame.alt_ref_frame || cpi->rc.is_src_frame_alt_ref)) ||
       cpi->roi.enabled || cpi->rc.high_motion_content_screen_rtc ||
       scene_change_detected || svc->temporal_layer_id > 0 ||
+      is_frame_droppable(&cpi->ppi->rtc_ref, &cpi->ext_flags.refresh_frame) ||
       svc->prev_number_spatial_layers != svc->number_spatial_layers ||
       p_rc->avg_frame_qindex[INTER_FRAME] < qp_thresh ||
       (svc->number_spatial_layers > 1 &&
@@ -572,6 +574,8 @@ static void cyclic_refresh_reset_resize(AV1_COMP *const cpi) {
   cr->counter_encode_maxq_scene_change = 0;
   cr->percent_refresh_adjustment = 5;
   cr->rate_ratio_qdelta_adjustment = 0.25;
+  cr->actual_num_seg1_blocks = 0;
+  cr->actual_num_seg2_blocks = 0;
 }
 
 // Setup cyclic background refresh: set delta q and segmentation map.

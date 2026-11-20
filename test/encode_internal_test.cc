@@ -34,9 +34,13 @@
 #include "av1/common/enums.h"
 #include "av1/common/reconintra.h"
 #include "av1/encoder/allintra_vis.h"
+#include "av1/encoder/aq_cyclicrefresh.h"
+#include "av1/encoder/block.h"
 #include "av1/encoder/context_tree.h"
+#include "av1/encoder/encodeframe.h"
 #include "av1/encoder/encoder.h"
 #include "av1/encoder/intra_mode_search.h"
+#include "av1/encoder/ratectrl.h"
 #include "test/acm_random.h"
 
 namespace {
@@ -1520,6 +1524,214 @@ TEST(EncodeInternal, PmcPoolReuseAndZeroFast) {
     leaf->none = extra[i].release();
     av1_free_pc_tree_recursive(leaf, 3, 0, 0, SEARCH_PARTITION, &shared_bufs);
   }
+}
+
+class CyclicRefreshTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ppi_.reset(new AV1_PRIMARY());
+    cpi_.reset(new AV1_COMP());
+    seq_params_ = {};
+    seq_params_.bit_depth = AOM_BITS_8;
+    seq_params_.sb_size = BLOCK_64X64;
+    seq_params_.mib_size = 16;
+
+    cr_ = {};
+    cr_map_.assign(16 * 16, 0);
+    seg_map_.assign(16 * 16, 0);
+    cr_.map = cr_map_.data();
+    cr_.map_size = cr_map_.size();
+    cr_.apply_cyclic_refresh = 1;
+    cr_.percent_refresh = 10;
+    cr_.max_qdelta_perc = 60;
+    cr_.rate_ratio_qdelta = 2.0;
+    cr_.rate_boost_fac = 15;
+
+    cpi_->ppi = ppi_.get();
+    cpi_->cyclic_refresh = &cr_;
+    cpi_->common.seq_params = &seq_params_;
+    cpi_->common.width = 640;
+    cpi_->common.height = 480;
+    cpi_->oxcf.frm_dim_cfg.width = 640;
+    cpi_->oxcf.frm_dim_cfg.height = 480;
+    cpi_->common.mi_params.mi_rows = 16;
+    cpi_->common.mi_params.mi_cols = 16;
+    cpi_->common.current_frame.frame_type = INTER_FRAME;
+    cpi_->common.quant_params.base_qindex = 128;
+    cpi_->enc_seg.map = seg_map_.data();
+    cpi_->oxcf.mode = REALTIME;
+    cpi_->oxcf.speed = 10;
+    cpi_->oxcf.q_cfg.aq_mode = CYCLIC_REFRESH_AQ;
+    cpi_->oxcf.rc_cfg.mode = AOM_CBR;
+    cpi_->oxcf.rc_cfg.best_allowed_q = 10;
+    cpi_->oxcf.rc_cfg.worst_allowed_q = 220;
+    cpi_->rc.best_quality = 10;
+    cpi_->rc.worst_quality = 220;
+    cpi_->ppi->p_rc.avg_frame_qindex[INTER_FRAME] = 128;
+    cpi_->svc.number_spatial_layers = 1;
+    cpi_->svc.prev_number_spatial_layers = 1;
+    cpi_->svc.number_temporal_layers = 1;
+    cpi_->svc.temporal_layer_id = 0;
+  }
+
+  std::unique_ptr<AV1_PRIMARY> ppi_;
+  std::unique_ptr<AV1_COMP> cpi_;
+  SequenceHeader seq_params_;
+  CYCLIC_REFRESH cr_;
+  std::vector<int8_t> cr_map_;
+  std::vector<uint8_t> seg_map_;
+};
+
+// Reproduces b/588096335: av1_cyclic_refresh_update_parameters() must disable
+// cyclic refresh on non-reference frames configured via
+// AV1E_SET_SVC_REF_FRAME_CONFIG at temporal_layer_id 0.
+TEST_F(CyclicRefreshTest, DisabledOnSvcRefFrameConfigNonRef) {
+  // Baseline stored reference inter frame: cyclic refresh should be enabled.
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  EXPECT_EQ(cr_.apply_cyclic_refresh, 1);
+
+  // Manual reference frame config marking the frame as non-reference.
+  cpi_->ppi->rtc_ref.set_ref_frame_config = 1;
+  cpi_->ppi->rtc_ref.non_reference_frame = 1;
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  EXPECT_EQ(cr_.apply_cyclic_refresh, 0);
+
+  // Manual reference frame config refreshing at least one buffer slot.
+  cpi_->ppi->rtc_ref.non_reference_frame = 0;
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  EXPECT_EQ(cr_.apply_cyclic_refresh, 1);
+}
+
+// Reproduces b/588096335: av1_cyclic_refresh_update_parameters() must disable
+// cyclic refresh when AOM_EFLAG_NO_UPD_* inhibits all reference slot updates.
+TEST_F(CyclicRefreshTest, DisabledOnNoUpdateExtFlags) {
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  EXPECT_EQ(cr_.apply_cyclic_refresh, 1);
+
+  cpi_->ext_flags.refresh_frame.update_pending = 1;
+  cpi_->ext_flags.refresh_frame.last_frame = false;
+  cpi_->ext_flags.refresh_frame.golden_frame = false;
+  cpi_->ext_flags.refresh_frame.bwd_ref_frame = false;
+  cpi_->ext_flags.refresh_frame.alt2_ref_frame = false;
+  cpi_->ext_flags.refresh_frame.alt_ref_frame = false;
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  EXPECT_EQ(cr_.apply_cyclic_refresh, 0);
+
+  // Refreshing LAST restores cyclic refresh.
+  cpi_->ext_flags.refresh_frame.last_frame = true;
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  EXPECT_EQ(cr_.apply_cyclic_refresh, 1);
+}
+
+TEST_F(CyclicRefreshTest, NonRefSetupPreservesCycleStateAndMap) {
+  // When cyclic refresh is skipped on a non-reference frame, setup disables
+  // segmentation without resetting cycle state or cr->map.
+  for (size_t i = 0; i < seg_map_.size(); ++i) {
+    seg_map_[i] = (i % 2 == 0) ? 1 : 2;
+    cr_map_[i] =
+        static_cast<int8_t>((i % 4 == 0) ? -1 : static_cast<int>(i % 2));
+  }
+  const std::vector<int8_t> expected_cr_map = cr_map_;
+  cpi_->common.seg.enabled = 1;
+  cr_.sb_index = 7;
+  cr_.last_sb_index = 5;
+  cr_.counter_encode_maxq_scene_change = 11;
+  cr_.actual_num_seg1_blocks = 123;
+  cr_.actual_num_seg2_blocks = 45;
+  cpi_->ext_flags.refresh_frame.update_pending = 1;
+  cpi_->ext_flags.refresh_frame.last_frame = false;
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  ASSERT_EQ(cr_.apply_cyclic_refresh, 0);
+
+  av1_cyclic_refresh_setup(cpi_.get());
+  EXPECT_EQ(cpi_->common.seg.enabled, 0);
+  EXPECT_EQ(cr_.sb_index, 7);
+  EXPECT_EQ(cr_.last_sb_index, 5);
+  EXPECT_EQ(cr_.counter_encode_maxq_scene_change, 11);
+  EXPECT_EQ(cr_.actual_num_seg1_blocks, 123);
+  EXPECT_EQ(cr_.actual_num_seg2_blocks, 45);
+  for (size_t i = 0; i < seg_map_.size(); ++i) {
+    EXPECT_EQ(seg_map_[i], 0);
+    EXPECT_EQ(cr_map_[i], expected_cr_map[i]);
+  }
+}
+
+TEST_F(CyclicRefreshTest, AccumulateRtcCountersSkipsWhenDisabled) {
+  cr_.actual_num_seg1_blocks = 123;
+  cr_.actual_num_seg2_blocks = 45;
+  cr_.apply_cyclic_refresh = 0;
+
+  std::unique_ptr<MACROBLOCK> mb(new MACROBLOCK());
+  mb->actual_num_seg1_blocks = 16;
+  mb->actual_num_seg2_blocks = 8;
+  av1_accumulate_rtc_counters(cpi_.get(), mb.get());
+  EXPECT_EQ(cr_.actual_num_seg1_blocks, 123);
+  EXPECT_EQ(cr_.actual_num_seg2_blocks, 45);
+
+  cr_.apply_cyclic_refresh = 1;
+  av1_accumulate_rtc_counters(cpi_.get(), mb.get());
+  EXPECT_EQ(cr_.actual_num_seg1_blocks, 139);
+  EXPECT_EQ(cr_.actual_num_seg2_blocks, 53);
+}
+
+TEST_F(CyclicRefreshTest, RateCorrectionIgnoresPreservedCountsWhenDisabled) {
+  // When cm->seg.enabled remains set (e.g. active_map or ROI) while cyclic
+  // refresh is disabled (apply_cyclic_refresh == 0), rate-correction factor
+  // updates must ignore preserved block counts and skip adjusting cyclic
+  // refresh parameters.
+  cpi_->common.quant_params.base_qindex = 120;
+  cpi_->common.mi_params.MBs = 100;
+  cpi_->rc.this_frame_target = 10000;
+  const int est_bits = av1_estimate_bits_at_q(cpi_.get(), 120, 1.0);
+  ASSERT_GT(est_bits, 0);
+  cpi_->rc.projected_frame_size = est_bits * 2;
+  cpi_->common.seg.enabled = 0;
+  cpi_->ppi->p_rc.rate_correction_factors[INTER_NORMAL] = 1.0;
+  av1_rc_update_rate_correction_factors(cpi_.get(), 0, 640, 480);
+  const double expected_rcf =
+      cpi_->ppi->p_rc.rate_correction_factors[INTER_NORMAL];
+  ASSERT_GT(expected_rcf, 1.0);
+
+  cpi_->common.seg.enabled = 1;
+  cr_.apply_cyclic_refresh = 0;
+  cr_.actual_num_seg1_blocks = 800;
+  cr_.actual_num_seg2_blocks = 200;
+  cr_.qindex_delta[1] = -40;
+  cr_.qindex_delta[2] = -60;
+  cr_.percent_refresh_adjustment = 0;
+  cr_.rate_ratio_qdelta_adjustment = 0.1;
+  cpi_->ppi->p_rc.rate_correction_factors[INTER_NORMAL] = 1.0;
+  av1_rc_update_rate_correction_factors(cpi_.get(), 0, 640, 480);
+  EXPECT_DOUBLE_EQ(cpi_->ppi->p_rc.rate_correction_factors[INTER_NORMAL],
+                   expected_rcf);
+  EXPECT_EQ(cr_.percent_refresh_adjustment, 0);
+  EXPECT_DOUBLE_EQ(cr_.rate_ratio_qdelta_adjustment, 0.1);
+}
+
+TEST_F(CyclicRefreshTest, ResizeResetClearsSegmentBlockCounts) {
+  // On a resolution change at temporal_layer_id == 0 (including on a droppable
+  // frame), cyclic_refresh_reset_resize() must also clear actual_num_seg{1,2}.
+  std::unique_ptr<RefCntBuffer> prev_frame(new RefCntBuffer());
+  prev_frame->width = 1280;
+  prev_frame->height = 720;
+  cpi_->common.prev_frame = prev_frame.get();
+  cr_.sb_index = 7;
+  cr_.last_sb_index = 5;
+  cr_.counter_encode_maxq_scene_change = 11;
+  cr_.actual_num_seg1_blocks = 800;
+  cr_.actual_num_seg2_blocks = 200;
+  cpi_->ppi->rtc_ref.set_ref_frame_config = 1;
+  cpi_->ppi->rtc_ref.non_reference_frame = 1;
+  av1_cyclic_refresh_update_parameters(cpi_.get());
+  ASSERT_EQ(cr_.apply_cyclic_refresh, 0);
+
+  av1_cyclic_refresh_setup(cpi_.get());
+  EXPECT_EQ(cr_.actual_num_seg1_blocks, 0);
+  EXPECT_EQ(cr_.actual_num_seg2_blocks, 0);
+  EXPECT_EQ(cr_.sb_index, 0);
+  EXPECT_EQ(cr_.last_sb_index, 0);
+  EXPECT_EQ(cr_.counter_encode_maxq_scene_change, 0);
+  cpi_->common.prev_frame = nullptr;
 }
 
 }  // namespace
