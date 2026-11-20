@@ -102,8 +102,8 @@ static void SetSvc(aom_codec_ctx_t *codec, int num_sl, const int *num,
 }
 
 static void EncodeOne(aom_codec_ctx_t *codec, aom_image_t *img,
-                      aom_codec_pts_t pts) {
-  ASSERT_EQ(aom_codec_encode(codec, img, pts, 1, 0), AOM_CODEC_OK);
+                      aom_codec_pts_t pts, aom_enc_frame_flags_t flags = 0) {
+  ASSERT_EQ(aom_codec_encode(codec, img, pts, 1, flags), AOM_CODEC_OK);
   aom_codec_iter_t iter = NULL;
   while (aom_codec_get_cx_data(codec, &iter) != NULL) {
   }
@@ -6954,6 +6954,246 @@ TEST(EncodeAPI, Highbd12BitSelfguidedOverflow) {
 }
 #endif  // !CONFIG_REALTIME_ONLY
 #endif  // CONFIG_AV1_HIGHBITDEPTH
+
+static void InitRealtimeCbrCyclicRefreshEncoder(unsigned int width,
+                                                unsigned int height,
+                                                aom_codec_enc_cfg_t *cfg,
+                                                aom_codec_ctx_t *enc) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  ASSERT_EQ(aom_codec_enc_config_default(iface, cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg->g_w = width;
+  cfg->g_h = height;
+  cfg->g_lag_in_frames = 0;
+  cfg->rc_end_usage = AOM_CBR;
+  cfg->rc_target_bitrate = 500;
+  cfg->rc_min_quantizer = 20;
+  cfg->rc_max_quantizer = 56;
+
+  ASSERT_EQ(aom_codec_enc_init(enc, iface, cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+}
+
+static void EncodeSuperframe(aom_codec_ctx_t *enc, aom_image_t *img,
+                             aom_codec_pts_t pts, int num_sl,
+                             aom_enc_frame_flags_t sl0_flags = 0) {
+  for (int sl = 0; sl < num_sl; ++sl) {
+    aom_svc_layer_id_t layer_id = {};
+    layer_id.spatial_layer_id = sl;
+    ASSERT_EQ(aom_codec_control(enc, AV1E_SET_SVC_LAYER_ID, &layer_id),
+              AOM_CODEC_OK);
+    ASSERT_NO_FATAL_FAILURE(EncodeOne(enc, img, pts, sl == 0 ? sl0_flags : 0));
+  }
+}
+
+// Reproduces b/588097961: heap buffer overflow on cyclic_refresh->map when
+// downscaling with CYCLIC_REFRESH_AQ enabled, disabling AQ, upscaling back
+// within the previously allocated dimensions, and re-enabling
+// CYCLIC_REFRESH_AQ.
+TEST(EncodeAPI, CyclicRefreshMapResizeWithAqModeToggle) {
+  constexpr unsigned int kLargeW = 640;
+  constexpr unsigned int kLargeH = 480;
+  constexpr unsigned int kSmallW = 320;
+  constexpr unsigned int kSmallH = 240;
+
+  aom_codec_enc_cfg_t cfg;
+  aom_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeCbrCyclicRefreshEncoder(kLargeW, kLargeH, &cfg, &enc));
+
+  aom_image_t *const large_img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kLargeW, kLargeH, 1);
+  aom_image_t *const small_img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kSmallW, kSmallH, 1);
+  ASSERT_NE(large_img, nullptr);
+  ASSERT_NE(small_img, nullptr);
+
+  int64_t pts = 0;
+  // Encode at initial large size with cyclic refresh enabled.
+  for (int i = 0; i < 3; ++i) {
+    FillImage(large_img, static_cast<uint8_t>(64 + i));
+    ASSERT_NO_FATAL_FAILURE(EncodeOne(&enc, large_img, pts++));
+  }
+
+  // Downscale while cyclic refresh is enabled.
+  cfg.g_w = kSmallW;
+  cfg.g_h = kSmallH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  for (int i = 0; i < 2; ++i) {
+    FillImage(small_img, static_cast<uint8_t>(80 + i));
+    ASSERT_NO_FATAL_FAILURE(EncodeOne(&enc, small_img, pts++));
+  }
+
+  // Disable AQ, upscale back to original size, then re-enable cyclic refresh.
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 0), AOM_CODEC_OK);
+  cfg.g_w = kLargeW;
+  cfg.g_h = kLargeH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+
+  // Encode enough frames at the larger resolution to run cyclic refresh across
+  // the entire frame.
+  for (int i = 0; i < 12; ++i) {
+    FillImage(large_img, static_cast<uint8_t>(96 + (i % 4)));
+    ASSERT_NO_FATAL_FAILURE(EncodeOne(&enc, large_img, pts++));
+  }
+
+  aom_img_free(small_img);
+  aom_img_free(large_img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+// Reproduces b/588097961 for spatial SVC: layer context cyclic refresh maps
+// (lc->map) must remain large enough when resizing with AV1E_SET_AQ_MODE
+// toggled off and back on, both when growing beyond initial dimensions and
+// when shrinking and growing back.
+TEST(EncodeAPI, SvcCyclicRefreshMapResizeWithAqModeToggle) {
+  constexpr unsigned int kSmallW = 320;
+  constexpr unsigned int kSmallH = 240;
+  constexpr unsigned int kLargeW = 640;
+  constexpr unsigned int kLargeH = 480;
+
+  aom_codec_enc_cfg_t cfg;
+  aom_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeCbrCyclicRefreshEncoder(kSmallW, kSmallH, &cfg, &enc));
+
+  const int num[] = { 1, 1 };
+  const int den[] = { 2, 1 };
+  const int bitrates[] = { 150, 350 };
+  ASSERT_NO_FATAL_FAILURE(SetSvc(&enc, 2, num, den, bitrates));
+
+  aom_image_t *const small_img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kSmallW, kSmallH, 1);
+  aom_image_t *const large_img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kLargeW, kLargeH, 1);
+  ASSERT_NE(small_img, nullptr);
+  ASSERT_NE(large_img, nullptr);
+
+  int64_t pts = 0;
+  // Start at 320x240 with cyclic refresh enabled.
+  for (int i = 0; i < 3; ++i) {
+    FillImage(small_img, static_cast<uint8_t>(64 + i));
+    ASSERT_NO_FATAL_FAILURE(EncodeSuperframe(&enc, small_img, pts++, 2));
+  }
+
+  // Disable AQ, grow beyond initial dimensions to 640x480, re-enable AQ.
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 0), AOM_CODEC_OK);
+  cfg.g_w = kLargeW;
+  cfg.g_h = kLargeH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+  for (int i = 0; i < 12; ++i) {
+    FillImage(large_img, static_cast<uint8_t>(80 + (i % 4)));
+    ASSERT_NO_FATAL_FAILURE(EncodeSuperframe(&enc, large_img, pts++, 2));
+  }
+
+  // Downscale while cyclic refresh is enabled, then disable AQ, upscale back
+  // to 640x480, and re-enable AQ.
+  cfg.g_w = kSmallW;
+  cfg.g_h = kSmallH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  for (int i = 0; i < 2; ++i) {
+    FillImage(small_img, static_cast<uint8_t>(96 + i));
+    ASSERT_NO_FATAL_FAILURE(EncodeSuperframe(&enc, small_img, pts++, 2));
+  }
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 0), AOM_CODEC_OK);
+  cfg.g_w = kLargeW;
+  cfg.g_h = kLargeH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+  for (int i = 0; i < 12; ++i) {
+    FillImage(large_img, static_cast<uint8_t>(112 + (i % 4)));
+    ASSERT_NO_FATAL_FAILURE(EncodeSuperframe(&enc, large_img, pts++, 2));
+  }
+
+  aom_img_free(large_img);
+  aom_img_free(small_img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+// Reproduces b/588097961: in spatial SVC, a keyframe after frame 0 swaps
+// cr->map and lc[0]->map three times (restore -> reset_temporal_layers restore
+// -> save). If lc[0]->map was sized smaller than data_alloc_width/height, that
+// exchange leaves cpi->cyclic_refresh->map undersized on a subsequent upscale
+// within data_alloc_width/height.
+TEST(EncodeAPI, SvcCyclicRefreshMapKeyframeSwapAfterDownscale) {
+  constexpr unsigned int kSmallW = 320;
+  constexpr unsigned int kSmallH = 240;
+  constexpr unsigned int kLargeW = 640;
+  constexpr unsigned int kLargeH = 480;
+
+  aom_codec_enc_cfg_t cfg;
+  aom_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeCbrCyclicRefreshEncoder(kSmallW, kSmallH, &cfg, &enc));
+
+  // Use 1:1 scaling for both spatial layers (quality layers) so lc[0] keeps
+  // 1/1 scaling after switching back to 1SL (ctrl_set_svc_params() only
+  // updates layer_context[] when spatial_layers > 1 || temporal_layers > 1).
+  const int num[] = { 1, 1 };
+  const int den[] = { 1, 1 };
+  const int bitrates[] = { 150, 350 };
+  ASSERT_NO_FATAL_FAILURE(SetSvc(&enc, 2, num, den, bitrates));
+
+  aom_image_t *const small_img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kSmallW, kSmallH, 1);
+  aom_image_t *const large_img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kLargeW, kLargeH, 1);
+  ASSERT_NE(small_img, nullptr);
+  ASSERT_NE(large_img, nullptr);
+
+  int64_t pts = 0;
+  // Encode initial superframes at 320x240 so frame_number > 0.
+  for (int i = 0; i < 2; ++i) {
+    FillImage(small_img, static_cast<uint8_t>(64 + i));
+    ASSERT_NO_FATAL_FAILURE(EncodeSuperframe(&enc, small_img, pts++, 2));
+  }
+
+  // Disable AQ, grow data_alloc to 640x480, then downscale back to 320x240
+  // while AQ is still disabled.
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 0), AOM_CODEC_OK);
+  cfg.g_w = kLargeW;
+  cfg.g_h = kLargeH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  cfg.g_w = kSmallW;
+  cfg.g_h = kSmallH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+
+  // Re-enable AQ at 320x240 and force a keyframe (frame_number > 0) so
+  // av1_svc_reset_temporal_layers() swaps cr->map and lc[0]->map.
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+  FillImage(small_img, 80);
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeSuperframe(&enc, small_img, pts++, 2, AOM_EFLAG_FORCE_KF));
+
+  // Disable AQ across the upscale back to 640x480 (within
+  // data_alloc_width/height), then re-enable AQ and switch back to 1SL so the
+  // test also reproduces an undersized cr->map overflow against main while
+  // exercising the keyframe swap path.
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 0), AOM_CODEC_OK);
+  cfg.g_w = kLargeW;
+  cfg.g_h = kLargeH;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+  const int num1[] = { 1 };
+  const int den1[] = { 1 };
+  const int bitrates1[] = { 500 };
+  ASSERT_NO_FATAL_FAILURE(SetSvc(&enc, 1, num1, den1, bitrates1));
+  for (int i = 0; i < 12; ++i) {
+    FillImageRandom(large_img);
+    ASSERT_NO_FATAL_FAILURE(EncodeOne(&enc, large_img, pts++));
+    const aom_image_t *const preview = aom_codec_get_preview_frame(&enc);
+    ASSERT_NE(preview, nullptr);
+    ASSERT_EQ(preview->d_w, kLargeW);
+    ASSERT_EQ(preview->d_h, kLargeH);
+  }
+
+  aom_img_free(large_img);
+  aom_img_free(small_img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
 
 #if CONFIG_AV1_DECODER
 // Encodes a static screen in realtime mode, then fades a small flat area a

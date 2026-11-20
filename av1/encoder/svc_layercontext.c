@@ -15,20 +15,52 @@
 #include "av1/encoder/encoder.h"
 #include "av1/encoder/encoder_alloc.h"
 
-static void swap_ptr(void *a, void *b) {
-  void **a_p = (void **)a;
-  void **b_p = (void **)b;
-  void *c = *a_p;
-  *a_p = *b_p;
-  *b_p = c;
+static void swap_cyclic_refresh_map(CYCLIC_REFRESH *cr, LAYER_CONTEXT *lc) {
+  int8_t *const temp_map = cr->map;
+  cr->map = lc->map;
+  lc->map = temp_map;
+  const size_t temp_size = cr->map_size;
+  cr->map_size = lc->map_size;
+  lc->map_size = temp_size;
+}
+
+static void reset_layer_cyclic_refresh_counters(LAYER_CONTEXT *lc) {
+  lc->sb_index = 0;
+  lc->actual_num_seg1_blocks = 0;
+  lc->actual_num_seg2_blocks = 0;
+  lc->counter_encode_maxq_scene_change = 0;
+}
+
+static void reset_layer_cyclic_refresh(AV1_COMP *cpi, LAYER_CONTEXT *lc,
+                                       size_t required_map_size) {
+  reset_layer_cyclic_refresh_counters(lc);
+  ensure_cyclic_refresh_map_size(&cpi->common, &lc->map, &lc->map_size,
+                                 required_map_size, true);
+}
+
+void av1_svc_reset_cyclic_refresh_on_resize(AV1_COMP *cpi) {
+  SVC *const svc = &cpi->svc;
+  if (svc->number_spatial_layers <= 1 || svc->layer_context == NULL) return;
+  const size_t required_map_size = get_cyclic_refresh_map_size(cpi);
+  for (int sl = 0; sl < svc->number_spatial_layers; ++sl) {
+    const int layer = LAYER_IDS_TO_IDX(sl, 0, svc->number_temporal_layers);
+    if (layer >= svc->num_allocated_layers) break;
+    LAYER_CONTEXT *const lc = &svc->layer_context[layer];
+    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
+      reset_layer_cyclic_refresh(cpi, lc, required_map_size);
+    } else {
+      reset_layer_cyclic_refresh_counters(lc);
+      if (lc->map != NULL) {
+        memset(lc->map, 0, lc->map_size * sizeof(*lc->map));
+      }
+    }
+  }
 }
 
 void av1_init_layer_context(AV1_COMP *const cpi) {
-  AV1_COMMON *const cm = &cpi->common;
   const AV1EncoderConfig *const oxcf = &cpi->oxcf;
   SVC *const svc = &cpi->svc;
-  int mi_rows = cpi->common.mi_params.mi_rows;
-  int mi_cols = cpi->common.mi_params.mi_cols;
+  const size_t required_map_size = get_cyclic_refresh_map_size(cpi);
   svc->base_framerate = 30.0;
   svc->current_superframe = 0;
   svc->source_half_valid = 0;
@@ -77,13 +109,7 @@ void av1_init_layer_context(AV1_COMP *const cpi) {
       // layer. Cyclic refresh is only applied on base temporal layer.
       if (svc->number_spatial_layers > 1 && tl == 0 &&
           cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
-        lc->sb_index = 0;
-        lc->actual_num_seg1_blocks = 0;
-        lc->actual_num_seg2_blocks = 0;
-        lc->counter_encode_maxq_scene_change = 0;
-        aom_free(lc->map);
-        CHECK_MEM_ERROR(cm, lc->map,
-                        aom_calloc(mi_rows * mi_cols, sizeof(*lc->map)));
+        reset_layer_cyclic_refresh(cpi, lc, required_map_size);
       }
     }
     svc->downsample_filter_type[sl] = BILINEAR;
@@ -116,13 +142,11 @@ void av1_update_layer_context_change_config(AV1_COMP *const cpi,
                                             const int64_t target_bandwidth) {
   const RATE_CONTROL *const rc = &cpi->rc;
   const PRIMARY_RATE_CONTROL *const p_rc = &cpi->ppi->p_rc;
-  AV1_COMMON *const cm = &cpi->common;
   SVC *const svc = &cpi->svc;
   int layer = 0;
   int64_t spatial_layer_target = 0;
   float bitrate_alloc = 1.0;
-  const int mi_rows = cm->mi_params.mi_rows;
-  const int mi_cols = cm->mi_params.mi_cols;
+  const size_t required_map_size = get_cyclic_refresh_map_size(cpi);
   for (int sl = 0; sl < svc->number_spatial_layers; ++sl) {
     for (int tl = 0; tl < svc->number_temporal_layers; ++tl) {
       layer = LAYER_IDS_TO_IDX(sl, tl, svc->number_temporal_layers);
@@ -160,20 +184,14 @@ void av1_update_layer_context_change_config(AV1_COMP *const cpi,
         lrc->worst_quality = rc->worst_quality;
         lrc->best_quality = rc->best_quality;
       }
-      // Reset the cyclic refresh parameters, if needed (map is NULL),
-      // or number of spatial layers has changed.
+      // Reset the cyclic refresh parameters, if needed (map is NULL or too
+      // small), or number of spatial layers has changed.
       // Cyclic refresh is only applied on base temporal layer.
       if (svc->number_spatial_layers > 1 && tl == 0 &&
           cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
-          (lc->map == NULL ||
+          (lc->map == NULL || lc->map_size < required_map_size ||
            svc->prev_number_spatial_layers != svc->number_spatial_layers)) {
-        lc->sb_index = 0;
-        lc->actual_num_seg1_blocks = 0;
-        lc->actual_num_seg2_blocks = 0;
-        lc->counter_encode_maxq_scene_change = 0;
-        aom_free(lc->map);
-        CHECK_MEM_ERROR(cm, lc->map,
-                        aom_calloc(mi_rows * mi_cols, sizeof(*lc->map)));
+        reset_layer_cyclic_refresh(cpi, lc, required_map_size);
       }
     }
   }
@@ -274,7 +292,10 @@ void av1_restore_layer_context(AV1_COMP *const cpi) {
   if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
       svc->number_spatial_layers > 1 && svc->temporal_layer_id == 0) {
     CYCLIC_REFRESH *const cr = cpi->cyclic_refresh;
-    swap_ptr(&cr->map, &lc->map);
+    assert(lc->map != NULL);
+    assert(lc->map_size >=
+           (size_t)cm->mi_params.mi_rows * cm->mi_params.mi_cols);
+    swap_cyclic_refresh_map(cr, lc);
     cr->sb_index = lc->sb_index;
     cr->actual_num_seg1_blocks = lc->actual_num_seg1_blocks;
     cr->actual_num_seg2_blocks = lc->actual_num_seg2_blocks;
@@ -340,9 +361,7 @@ void av1_save_layer_context(AV1_COMP *const cpi) {
   if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
       cpi->svc.number_spatial_layers > 1 && svc->temporal_layer_id == 0) {
     CYCLIC_REFRESH *const cr = cpi->cyclic_refresh;
-    signed char *temp = lc->map;
-    lc->map = cr->map;
-    cr->map = temp;
+    swap_cyclic_refresh_map(cr, lc);
     lc->sb_index = cr->sb_index;
     lc->actual_num_seg1_blocks = cr->actual_num_seg1_blocks;
     lc->actual_num_seg2_blocks = cr->actual_num_seg2_blocks;
@@ -408,6 +427,7 @@ void av1_free_svc_cyclic_refresh(AV1_COMP *const cpi) {
       aom_free(lc->map);
       lc->map = NULL;
     }
+    lc->map_size = 0;
   }
 }
 

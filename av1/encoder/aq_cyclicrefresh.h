@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_AQ_CYCLICREFRESH_H_
 #define AOM_AV1_ENCODER_AQ_CYCLICREFRESH_H_
 
+#include <stddef.h>
+
 #include "av1/common/blockd.h"
 #include "av1/encoder/block.h"
 #include "av1/encoder/tokenize.h"
@@ -85,6 +87,10 @@ struct CYCLIC_REFRESH {
    * Cyclic refresh map.
    */
   int8_t *map;
+  /*!
+   * Allocated element count of `map`.
+   */
+  size_t map_size;
   /*!
    * Threshold applied to the projected rate of the coding block,
    * when deciding whether block should be refreshed.

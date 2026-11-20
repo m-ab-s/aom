@@ -107,6 +107,41 @@ static inline void alloc_mb_mode_info_buffers(AV1_COMP *const cpi) {
     alloc_context_buffers_ext(cm, &cpi->mbmi_ext_info);
 }
 
+static inline size_t get_cyclic_refresh_map_size(const AV1_COMP *cpi) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const FrameDimensionCfg *const frm_dim_cfg = &cpi->oxcf.frm_dim_cfg;
+  const int max_width =
+      AOMMAX(AOMMAX(frm_dim_cfg->width, cpi->data_alloc_width),
+             frm_dim_cfg->forced_max_frame_width);
+  const int max_height =
+      AOMMAX(AOMMAX(frm_dim_cfg->height, cpi->data_alloc_height),
+             frm_dim_cfg->forced_max_frame_height);
+  const int max_mi_cols = AOMMAX(cm->mi_params.mi_cols, size_in_mi(max_width));
+  const int max_mi_rows = AOMMAX(cm->mi_params.mi_rows, size_in_mi(max_height));
+  return (size_t)max_mi_rows * max_mi_cols;
+}
+
+static inline bool ensure_cyclic_refresh_map_size(AV1_COMMON *cm, int8_t **map,
+                                                  size_t *map_size,
+                                                  size_t required_size,
+                                                  bool clear_if_valid) {
+  if (*map == NULL || *map_size < required_size) {
+    aom_free(*map);
+    *map = NULL;
+    *map_size = 0;
+    int8_t *new_map = NULL;
+    CHECK_MEM_ERROR(cm, new_map, aom_calloc(required_size, sizeof(*new_map)));
+    *map = new_map;
+    *map_size = required_size;
+    return true;
+  }
+  if (clear_if_valid) {
+    memset(*map, 0, *map_size * sizeof(**map));
+    return true;
+  }
+  return false;
+}
+
 static inline void realloc_segmentation_maps(AV1_COMP *cpi) {
   AV1_COMMON *const cm = &cpi->common;
   CommonModeInfoParams *const mi_params = &cm->mi_params;

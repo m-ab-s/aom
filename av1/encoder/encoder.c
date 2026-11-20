@@ -1094,35 +1094,22 @@ void av1_change_config(struct AV1_COMP *cpi, const AV1EncoderConfig *oxcf,
   }
   av1_update_frame_size(cpi);
 
-  if (cm->width != last_width || cm->height != last_height) {
-    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
-      int mi_rows = cpi->common.mi_params.mi_rows;
-      int mi_cols = cpi->common.mi_params.mi_cols;
-      if (cpi->oxcf.frm_dim_cfg.forced_max_frame_width) {
-        mi_cols = size_in_mi(cpi->oxcf.frm_dim_cfg.forced_max_frame_width);
-      }
-      if (cpi->oxcf.frm_dim_cfg.forced_max_frame_height) {
-        mi_rows = size_in_mi(cpi->oxcf.frm_dim_cfg.forced_max_frame_height);
-      }
-      aom_free(cpi->cyclic_refresh->map);
-      CHECK_MEM_ERROR(
-          cm, cpi->cyclic_refresh->map,
-          aom_calloc(mi_rows * mi_cols, sizeof(*cpi->cyclic_refresh->map)));
-      if (cpi->svc.number_spatial_layers > 1) {
-        for (int sl = 0; sl < cpi->svc.number_spatial_layers; ++sl) {
-          const int layer =
-              LAYER_IDS_TO_IDX(sl, 0, cpi->svc.number_temporal_layers);
-          LAYER_CONTEXT *const lc = &cpi->svc.layer_context[layer];
-          lc->sb_index = 0;
-          lc->actual_num_seg1_blocks = 0;
-          lc->actual_num_seg2_blocks = 0;
-          lc->counter_encode_maxq_scene_change = 0;
-          aom_free(lc->map);
-          CHECK_MEM_ERROR(cm, lc->map,
-                          aom_calloc(mi_rows * mi_cols, sizeof(*lc->map)));
-        }
-      }
+  const bool size_changed =
+      cm->width != last_width || cm->height != last_height;
+  if (cpi->cyclic_refresh != NULL) {
+    const size_t required_map_size = get_cyclic_refresh_map_size(cpi);
+    if (ensure_cyclic_refresh_map_size(cm, &cpi->cyclic_refresh->map,
+                                       &cpi->cyclic_refresh->map_size,
+                                       required_map_size, size_changed)) {
+      cpi->cyclic_refresh->sb_index = 0;
+      cpi->cyclic_refresh->last_sb_index = 0;
+      cpi->cyclic_refresh->actual_num_seg1_blocks = 0;
+      cpi->cyclic_refresh->actual_num_seg2_blocks = 0;
+      cpi->cyclic_refresh->counter_encode_maxq_scene_change = 0;
     }
+  }
+  if (size_changed && cpi->ppi->use_svc) {
+    av1_svc_reset_cyclic_refresh_on_resize(cpi);
   }
 
   // av1_reset_segment_features() turned segmentation off, so set the active

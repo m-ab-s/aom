@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_SVC_LAYERCONTEXT_H_
 #define AOM_AV1_ENCODER_SVC_LAYERCONTEXT_H_
 
+#include <stddef.h>
+
 #include "aom_scale/yv12config.h"
 #include "av1/encoder/aq_cyclicrefresh.h"
 #include "av1/encoder/encoder.h"
@@ -50,6 +52,10 @@ typedef struct {
    * Segmentation map
    */
   int8_t *map;
+  /*!
+   * Allocated element count of `map`.
+   */
+  size_t map_size;
   /*!
    * Number of blocks on segment 1
    */
@@ -276,6 +282,16 @@ void av1_save_layer_context(struct AV1_COMP *const cpi);
  * \param[in]       cpi  Top level encoder structure
  */
 void av1_free_svc_cyclic_refresh(struct AV1_COMP *const cpi);
+
+/*!\brief Reset cyclic refresh maps and counters for spatial SVC on resize.
+ *
+ * \ingroup SVC
+ * \callgraph
+ * \callergraph
+ *
+ * \param[in]       cpi  Top level encoder structure
+ */
+void av1_svc_reset_cyclic_refresh_on_resize(struct AV1_COMP *cpi);
 
 /*!\brief Reset on key frame: reset counters, references and buffer updates.
  *
