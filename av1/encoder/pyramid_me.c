@@ -622,10 +622,36 @@ static inline bool skip_ref_for_layer_depth(int layer_depth,
          !is_fwd_ref_frame(cur_disp_order_idx, ref_disp_order_idx);
 }
 
-// Searches every position of the search_area_width x search_area_height area
-// for the block_width x block_height block, on its SAD shifted left by
-// mv_cost->sad_shift plus the MV cost. Updates *best_cost and *best_mv, the
-// position in the area, on an improvement.
+/*!\brief Searches every position of a search area for a block, and keeps the
+ * position with the lowest cost.
+ *
+ * The cost of a position is its SAD shifted left by mv_cost->sad_shift, plus
+ * the MV cost when mv_cost->params.mv_cost_type is MV_COST_ENTROPY.
+ *
+ * The SIMD versions read up to 16 bytes past the last pixel of each reference
+ * row and up to 8 bytes past each source row, so the buffers need that
+ * padding.
+ *
+ * \param[in]     src                 Top-left pixel of the source block
+ * \param[in]     src_stride          Step between the source rows summed (two
+ *                                    strides when every other row is used)
+ * \param[in]     ref                 Reference pixel at the top-left position
+ *                                    of the search area
+ * \param[in]     ref_stride          Step between the reference rows summed,
+ *                                    as src_stride
+ * \param[in]     block_width         Block width in pixels
+ * \param[in]     block_height        Number of block rows summed, at most 64
+ * \param[in,out] best_cost           Lowest cost so far, updated only when a
+ *                                    position has a lower cost
+ * \param[in,out] best_mv             Position of best_cost in the search area,
+ *                                    updated with best_cost
+ * \param[in]     search_ref_stride   Reference stride, used to move to the
+ *                                    next row of positions
+ * \param[in]     search_area_width   Number of positions in a row, at least 1
+ * \param[in]     search_area_height  Number of rows of positions, at least 1
+ * \param[in]     mv_cost             MV cost settings; mv_cost->origin is the
+ *                                    MV of the top-left position
+ */
 void av1_pme_sad_loop_kernel_c(const uint8_t *src, int src_stride,
                                const uint8_t *ref, int ref_stride,
                                int block_width, int block_height,
@@ -667,17 +693,38 @@ void av1_pme_sad_loop_kernel_c(const uint8_t *src, int src_stride,
   }
 }
 
-// Computes the SADs of the four 8x8 blocks and of the 16x16 block at
-// search_index consecutive horizontal offsets of ref, updates their running
-// bests on SAD plus MV cost, and stores the 16x16 SADs in
-// sad16x16_arr[start_pos]. With skip_row set, only the even rows are summed
-// and the SADs are doubled.
+/*!\brief Computes the SADs of one 16x16 block and of its four 8x8 blocks at
+ * each of search_index horizontally adjacent positions, and keeps the best
+ * position of each block.
+ *
+ * The cost of a position is its SAD plus the MV cost when
+ * mv_cost->params.mv_cost_type is MV_COST_ENTROPY.
+ *
+ * \param[in,out] best_8x8      Best cost and MV of the four 8x8 blocks, in
+ *                              raster order, updated on a lower cost
+ * \param[in,out] best_16x16    Best cost and MV of the 16x16 block, updated
+ *                              on a lower cost
+ * \param[in]     src           Top-left pixel of the source 16x16 block
+ * \param[in]     src_stride    Source stride
+ * \param[in]     ref           Reference pixel at the first position
+ * \param[in]     ref_stride    Reference stride
+ * \param[in]     mv            MV of the first position; position i is at
+ *                              mv.col + i
+ * \param[in]     start_pos     Row of sad16x16_arr for this 16x16 block
+ * \param[out]    sad16x16_arr  SADs of the 16x16 blocks, without the MV cost:
+ *                              column i of row start_pos is set to the SAD at
+ *                              position i
+ * \param[in]     search_index  Number of positions, 1 to 8
+ * \param[in]     skip_row      If set, only every other row is summed and the
+ *                              SADs are doubled
+ * \param[in]     mv_cost       MV cost settings
+ */
 static void sad_calc_8x8_16x16_core_c(MvStats *best_8x8, MvStats *best_16x16,
-                                      uint8_t *src, int src_stride,
-                                      uint8_t *ref, int ref_stride, int_mv mv,
-                                      int start_pos, int sad16x16_arr[16][8],
-                                      int search_index, bool skip_row,
-                                      const PmeMvCost *mv_cost) {
+                                      const uint8_t *src, int src_stride,
+                                      const uint8_t *ref, int ref_stride,
+                                      int_mv mv, int start_pos,
+                                      int sad16x16_arr[16][8], int search_index,
+                                      bool skip_row, const PmeMvCost *mv_cost) {
   assert(mv_cost != NULL);
   const PmeRowCost pme_row = pme_row_cost(mv_cost, mv.as_fullmv.row);
   const int row_step = 1 << skip_row;  // 1 or 2
@@ -738,11 +785,29 @@ static void sad_calc_8x8_16x16_core_c(MvStats *best_8x8, MvStats *best_16x16,
   }
 }
 
-// Sums the 16x16 SADs of sad16x16_arr into the four 32x32 SADs and the 64x64
-// SAD at each of the search_index offsets, and updates their running bests.
+/*!\brief Sums the 16x16 SADs into the four 32x32 SADs and the 64x64 SAD at
+ * each of search_index horizontally adjacent positions, and keeps the best
+ * position of each block.
+ *
+ * The cost of a position is its SAD plus the MV cost when
+ * mv_cost->params.mv_cost_type is MV_COST_ENTROPY.
+ *
+ * \param[in,out] best_32x32    Best cost and MV of the four 32x32 blocks, in
+ *                              raster order, updated on a lower cost
+ * \param[in,out] best_64x64    Best cost and MV of the 64x64 block, updated
+ *                              on a lower cost
+ * \param[in]     mv            MV of the first position; position i is at
+ *                              mv.col + i
+ * \param[in]     sad16x16_arr  16x16 SADs written by
+ *                              av1_pme_sad_calc_8x8_16x16(): row k holds 16x16
+ *                              block k, with rows 4 * j to 4 * j + 3 forming
+ *                              32x32 block j; column i is position i
+ * \param[in]     search_index  Number of positions, 1 to 8
+ * \param[in]     mv_cost       MV cost settings
+ */
 void av1_pme_sad_calc_32x32_64x64_core_c(MvStats *best_32x32,
                                          MvStats *best_64x64, int_mv mv,
-                                         int sad16x16_arr[16][8],
+                                         const int sad16x16_arr[16][8],
                                          int search_index,
                                          const PmeMvCost *mv_cost) {
   assert(mv_cost != NULL);
@@ -803,12 +868,39 @@ void av1_pme_sad_calc_32x32_64x64_core_c(MvStats *best_32x32,
   }
 }
 
-// Runs sad_calc_8x8_16x16_core_c() on each 16x16 block of a 64x64 block.
-// The results are stored in the order of offsets[], in which the four 16x16
-// blocks of each 32x32 block are consecutive.
+/*!\brief Computes the SADs of the 8x8 and 16x16 blocks of a 64x64 block at
+ * search_index horizontally adjacent positions, and keeps the best position
+ * of each block.
+ *
+ * The cost of a position is its SAD plus the MV cost when
+ * mv_cost->params.mv_cost_type is MV_COST_ENTROPY. The blocks are stored in
+ * the order of offsets[], in which the four 16x16 blocks of each 32x32 block
+ * are consecutive.
+ *
+ * The SIMD versions read up to 8 bytes past the last pixel of each reference
+ * row, so the reference buffer needs that padding.
+ *
+ * \param[in,out] best_b8       Best cost and MV of the 64 8x8 blocks, four
+ *                              per 16x16 block in raster order, updated on a
+ *                              lower cost
+ * \param[in,out] best_b16      Best cost and MV of the 16 16x16 blocks,
+ *                              updated on a lower cost
+ * \param[in]     src           Top-left pixel of the source 64x64 block
+ * \param[in]     src_stride    Source stride
+ * \param[in]     ref           Reference pixel at the first position
+ * \param[in]     ref_stride    Reference stride
+ * \param[in]     mv            MV of the first position; position i is at
+ *                              mv.col + i
+ * \param[out]    sad16x16_arr  SADs of the 16x16 blocks, without the MV cost:
+ *                              row k holds 16x16 block k, column i position i
+ * \param[in]     search_index  Number of positions, 1 to 8
+ * \param[in]     skip_row      If set, only every other row is summed and the
+ *                              SADs are doubled
+ * \param[in]     mv_cost       MV cost settings
+ */
 void av1_pme_sad_calc_8x8_16x16_c(MvStats *best_b8, MvStats *best_b16,
-                                  uint8_t *src, int src_stride, uint8_t *ref,
-                                  int ref_stride, int_mv mv,
+                                  const uint8_t *src, int src_stride,
+                                  const uint8_t *ref, int ref_stride, int_mv mv,
                                   int sad16x16_arr[16][8], int search_index,
                                   int skip_row, const PmeMvCost *mv_cost) {
   static const char offsets[16] = { 0, 1, 4,  5,  2,  3,  6,  7,
@@ -834,10 +926,11 @@ void av1_pme_sad_calc_8x8_16x16_c(MvStats *best_b8, MvStats *best_b16,
 // Computes the 8x8 to 64x64 SADs of a 64x64 block at search_index offsets,
 // and updates their running bests.
 static void sad_calc_sub_block_level(PmeSbStats *const this_lvl_sb_stats,
-                                     uint8_t *src, int src_stride, uint8_t *ref,
-                                     int ref_stride, int_mv mv,
-                                     int sad16x16_arr[16][8], int search_index,
-                                     int skip_row, const PmeMvCost *mv_cost) {
+                                     const uint8_t *src, int src_stride,
+                                     const uint8_t *ref, int ref_stride,
+                                     int_mv mv, int sad16x16_arr[16][8],
+                                     int search_index, int skip_row,
+                                     const PmeMvCost *mv_cost) {
   // Both stages must use the same search_index: only
   // sad16x16_arr[][0 .. search_index-1] is filled by the 8x8/16x16 stage.
   av1_pme_sad_calc_8x8_16x16(this_lvl_sb_stats->post_pme_stats_b8,
@@ -846,7 +939,8 @@ static void sad_calc_sub_block_level(PmeSbStats *const this_lvl_sb_stats,
                              search_index, skip_row, mv_cost);
   av1_pme_sad_calc_32x32_64x64_core(this_lvl_sb_stats->post_pme_stats_b32,
                                     &this_lvl_sb_stats->post_pme_stats_b64, mv,
-                                    sad16x16_arr, search_index, mv_cost);
+                                    (const int (*)[8])sad16x16_arr,
+                                    search_index, mv_cost);
 }
 
 // Resets the 8x8 to 64x64 block SADs and MVs of a 64x64 block, and its

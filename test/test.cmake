@@ -266,6 +266,11 @@ if(NOT BUILD_SHARED_LIBS)
                 "${AOM_ROOT}/test/corner_match_test.cc")
   endif()
 
+  if(CONFIG_PYRAMID_ME)
+    list(APPEND AOM_UNIT_TEST_ENCODER_SOURCES
+                "${AOM_ROOT}/test/pyramid_me_sad_test.cc")
+  endif()
+
   if(CONFIG_ACCOUNTING)
     list(APPEND AOM_UNIT_TEST_COMMON_SOURCES
                 "${AOM_ROOT}/test/accounting_test.cc")

@@ -40,10 +40,11 @@ struct EncodeFrameParams;
 
 // Extra columns allocated and filled to the right of PYRAMID_ME_PADDING.
 // The post pyramid ME search area is clamped to the width aligned to 8, so a
-// 64x64 block can start at column aligned_width - 1 and read up to 6 columns
-// past width + PYRAMID_ME_PADDING - 1.
+// 64x64 block can start at column aligned_width - 1. The AVX2 SAD reads 8
+// columns past the block, so up to 14 columns past
+// width + PYRAMID_ME_PADDING - 1 are read.
 // The columns replicate the right-edge pixels.
-#define PYRAMID_ME_RIGHT_SLACK 8
+#define PYRAMID_ME_RIGHT_SLACK 16
 
 // Extra rows allocated and filled below PYRAMID_ME_PADDING.
 // The post pyramid ME search area is clamped to the height aligned to 8, so a

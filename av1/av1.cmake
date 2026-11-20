@@ -521,6 +521,8 @@ endif()
 if(CONFIG_PYRAMID_ME)
   list(APPEND AOM_AV1_ENCODER_SOURCES "${AOM_ROOT}/av1/encoder/pyramid_me.c"
               "${AOM_ROOT}/av1/encoder/pyramid_me.h")
+  list(APPEND AOM_AV1_ENCODER_INTRIN_AVX2
+              "${AOM_ROOT}/av1/encoder/x86/pyramid_me_avx2.c")
 endif()
 
 if(CONFIG_TUNE_VMAF)
