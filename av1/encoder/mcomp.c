@@ -12,7 +12,9 @@
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
@@ -23,6 +25,7 @@
 
 #include "av1/common/av1_common_int.h"
 #include "av1/common/common.h"
+#include "av1/common/entropymv.h"
 #include "av1/common/filter.h"
 #include "av1/common/mvref_common.h"
 #include "av1/common/reconinter.h"
@@ -1300,20 +1303,218 @@ static int fast_bigdia_search(const FULLPEL_MV start_mv,
                        do_init_search, cost_list, best_mv, best_mv_stats);
 }
 
-static inline void update_best_site(unsigned int sad, const FULLPEL_MV *best_mv,
-                                    const search_site *site, int idx,
-                                    const MV_COST_PARAMS *mv_cost_params,
-                                    unsigned int *bestsad, int *best_site) {
-  if (sad < *bestsad) {
-    const FULLPEL_MV this_mv = { best_mv->row + site[idx].mv.row,
-                                 best_mv->col + site[idx].mv.col };
-    const unsigned int thissad =
-        sad + mvsad_err_cost_(&this_mv, mv_cost_params);
-    if (thissad < *bestsad) {
-      *bestsad = thissad;
-      *best_site = idx;
+static inline unsigned int diamond_mvsad_cost(
+    int diff_row, int diff_col, const MV_COST_PARAMS *mv_cost_params,
+    bool is_entropy, int l1_lambda) {
+  if (is_entropy) {
+    assert(abs(diff_row) <= MV_MAX / 8 && abs(diff_col) <= MV_MAX / 8);
+    const MV diff = { (int16_t)GET_MV_SUBPEL(diff_row),
+                      (int16_t)GET_MV_SUBPEL(diff_col) };
+    const int rate =
+        mv_cost(&diff, mv_cost_params->mvjcost, mv_cost_params->mvcost);
+    return ROUND_POWER_OF_TWO((unsigned)rate * mv_cost_params->sad_per_bit,
+                              AV1_PROB_COST_SHIFT);
+  }
+  return (unsigned int)(l1_lambda * (abs(diff_row) + abs(diff_col)));
+}
+
+static inline int compute_mv_margin(const FULLPEL_MV *mv,
+                                    const FullMvLimits *mv_limits) {
+  const int row_margin =
+      AOMMIN(mv->row - mv_limits->row_min, mv_limits->row_max - mv->row);
+  const int col_margin =
+      AOMMIN(mv->col - mv_limits->col_min, mv_limits->col_max - mv->col);
+  return AOMMIN(row_margin, col_margin);
+}
+
+// Compound diamond search when second_pred is active.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-slp-vectorize")))
+#endif
+static int diamond_search_sad_compound(
+    FULLPEL_MV start_mv, unsigned int start_mv_sad,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
+    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const int ref_stride = ref->stride;
+  const MV_COST_PARAMS *mv_cost_params = &ms_params->mv_cost_params;
+  const search_site_config *cfg = ms_params->search_sites;
+
+  int is_off_center = 0;
+  int num_center_steps = 0;
+  FULLPEL_MV cur_best_mv = start_mv;
+  FULLPEL_MV tmp_second_best_mv =
+      second_best_mv ? *second_best_mv : cur_best_mv;
+  const uint8_t *best_address = get_buf_from_fullmv(ref, &start_mv);
+  unsigned int bestsad = start_mv_sad;
+
+  for (int step = tot_steps - 1; step >= 0; --step) {
+    const search_site *site = cfg->site[step];
+    const int num_searches = cfg->searches_per_step[step];
+    int best_site = 0;
+
+    for (int idx = 1; idx <= num_searches; idx++) {
+      const FULLPEL_MV this_mv = { cur_best_mv.row + site[idx].mv.row,
+                                   cur_best_mv.col + site[idx].mv.col };
+      if (av1_is_fullmv_in_range(&ms_params->mv_limits, this_mv)) {
+        const uint8_t *const check_here = site[idx].offset + best_address;
+        unsigned int thissad =
+            get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
+        if (thissad < bestsad) {
+          thissad += mvsad_err_cost_(&this_mv, mv_cost_params);
+          if (thissad < bestsad) {
+            bestsad = thissad;
+            best_site = idx;
+          }
+        }
+      }
+    }
+
+    if (best_site != 0) {
+      tmp_second_best_mv = cur_best_mv;
+      cur_best_mv.row += site[best_site].mv.row;
+      cur_best_mv.col += site[best_site].mv.col;
+      best_address += site[best_site].offset;
+      is_off_center = 1;
+    }
+    if (is_off_center == 0) num_center_steps++;
+    if (best_site == 0 && step > 2) {
+      int next_step_size = cfg->radius[step - 1];
+      while (next_step_size == cfg->radius[step] && step > 2) {
+        num_center_steps++;
+        --step;
+        next_step_size = cfg->radius[step - 1];
+      }
     }
   }
+
+  *best_mv = cur_best_mv;
+  *num00 = num_center_steps;
+  if (second_best_mv) {
+    *second_best_mv = tmp_second_best_mv;
+  }
+  return bestsad;
+}
+
+static AOM_FORCE_INLINE int diamond_search_sad_core(
+    FULLPEL_MV start_mv, unsigned int start_mv_sad,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
+    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv, bool is_entropy,
+    int l1_lambda) {
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const uint8_t *const src_buf = src->buf;
+  const int src_stride = src->stride;
+  const int ref_stride = ref->stride;
+  const MV_COST_PARAMS *const mv_cost_params = &ms_params->mv_cost_params;
+  const search_site_config *const cfg = ms_params->search_sites;
+  const FullMvLimits *const mv_limits = &ms_params->mv_limits;
+  const aom_sad_multi_d_fn_t sdx4df = ms_params->sdx4df;
+
+  int is_off_center = 0;
+  int num_center_steps = 0;
+  FULLPEL_MV cur_best_mv = start_mv;
+  FULLPEL_MV tmp_second_best_mv =
+      second_best_mv ? *second_best_mv : cur_best_mv;
+  const uint8_t *best_address = get_buf_from_fullmv(ref, &start_mv);
+  unsigned int bestsad = start_mv_sad;
+
+  int diff_row = cur_best_mv.row - mv_cost_params->full_ref_mv.row;
+  int diff_col = cur_best_mv.col - mv_cost_params->full_ref_mv.col;
+  int mv_margin = compute_mv_margin(&cur_best_mv, mv_limits);
+
+  for (int step = tot_steps - 1; step >= 0; --step) {
+    const search_site *const site = cfg->site[step];
+    const search_site *s = site + 1;
+    const int num_searches = cfg->searches_per_step[step];
+    assert(num_searches > 0 && (num_searches & 3) == 0);
+    const search_site *const s_end = s + num_searches;
+    const search_site *best_site = NULL;
+
+    // All reachable search configs (DIAMOND, CLAMPED_DIAMOND, NSTEP,
+    // NSTEP_8PT, FPF) place site[1..4] at +/-radius and keep all sites
+    // within +/-radius, matching the per-axis boundary test.
+    if (cfg->radius[step] <= mv_margin) {
+      for (; s < s_end; s += 4) {
+        const uint8_t *block_offset[4];
+        unsigned int sads[4];
+
+        block_offset[0] = s[0].offset + best_address;
+        block_offset[1] = s[1].offset + best_address;
+        block_offset[2] = s[2].offset + best_address;
+        block_offset[3] = s[3].offset + best_address;
+
+        sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
+
+        for (int k = 0; k < 4; ++k) {
+          if (sads[k] < bestsad) {
+            const int cand_diff_row = diff_row + s[k].mv.row;
+            const int cand_diff_col = diff_col + s[k].mv.col;
+            const unsigned int thissad =
+                sads[k] + diamond_mvsad_cost(cand_diff_row, cand_diff_col,
+                                             mv_cost_params, is_entropy,
+                                             l1_lambda);
+            if (thissad < bestsad) {
+              bestsad = thissad;
+              best_site = &s[k];
+            }
+          }
+        }
+      }
+    } else {
+      const aom_sad_fn_t sdf = ms_params->sdf;
+      for (; s < s_end; ++s) {
+        const FULLPEL_MV this_mv = { cur_best_mv.row + s->mv.row,
+                                     cur_best_mv.col + s->mv.col };
+        if (av1_is_fullmv_in_range(mv_limits, this_mv)) {
+          const uint8_t *const check_here = s->offset + best_address;
+          unsigned int thissad =
+              sdf(src_buf, src_stride, check_here, ref_stride);
+          if (thissad < bestsad) {
+            const int cand_diff_row = diff_row + s->mv.row;
+            const int cand_diff_col = diff_col + s->mv.col;
+            thissad +=
+                diamond_mvsad_cost(cand_diff_row, cand_diff_col, mv_cost_params,
+                                   is_entropy, l1_lambda);
+            if (thissad < bestsad) {
+              bestsad = thissad;
+              best_site = s;
+            }
+          }
+        }
+      }
+    }
+
+    if (best_site != NULL) {
+      tmp_second_best_mv = cur_best_mv;
+      cur_best_mv.row += best_site->mv.row;
+      cur_best_mv.col += best_site->mv.col;
+      diff_row += best_site->mv.row;
+      diff_col += best_site->mv.col;
+      best_address += best_site->offset;
+      mv_margin = compute_mv_margin(&cur_best_mv, mv_limits);
+      is_off_center = 1;
+    }
+
+    if (is_off_center == 0) num_center_steps++;
+
+    if (best_site == NULL && step > 2) {
+      int next_step_size = cfg->radius[step - 1];
+      while (next_step_size == cfg->radius[step] && step > 2) {
+        num_center_steps++;
+        --step;
+        next_step_size = cfg->radius[step - 1];
+      }
+    }
+  }
+
+  *best_mv = cur_best_mv;
+  *num00 = num_center_steps;
+  if (second_best_mv) {
+    *second_best_mv = tmp_second_best_mv;
+  }
+  return bestsad;
 }
 
 // Disable GCC's basic-block SLP vectorizer for this function. With SLP enabled
@@ -1329,156 +1530,58 @@ static inline void update_best_site(unsigned int sad, const FULLPEL_MV *best_mv,
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-slp-vectorize")))
 #endif
-static int diamond_search_sad(FULLPEL_MV start_mv, unsigned int start_mv_sad,
-                              const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
-                              const int search_step, int *num00,
-                              FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
-#define UPDATE_SEARCH_STEP                                      \
-  do {                                                          \
-    if (best_site != 0) {                                       \
-      tmp_second_best_mv = *best_mv;                            \
-      best_mv->row += site[best_site].mv.row;                   \
-      best_mv->col += site[best_site].mv.col;                   \
-      best_address += site[best_site].offset;                   \
-      is_off_center = 1;                                        \
-    }                                                           \
-                                                                \
-    if (is_off_center == 0) num_center_steps++;                 \
-                                                                \
-    if (best_site == 0 && step > 2) {                           \
-      int next_step_size = cfg->radius[step - 1];               \
-      while (next_step_size == cfg->radius[step] && step > 2) { \
-        num_center_steps++;                                     \
-        --step;                                                 \
-        next_step_size = cfg->radius[step - 1];                 \
-      }                                                         \
-    }                                                           \
-  } while (0)
+static int diamond_search_sad_entropy(
+    FULLPEL_MV start_mv, unsigned int start_mv_sad,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
+    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+  assert(ms_params->mv_cost_params.mvjcost != NULL &&
+         ms_params->mv_cost_params.mvcost[0] != NULL &&
+         ms_params->mv_cost_params.mvcost[1] != NULL);
+  return diamond_search_sad_core(start_mv, start_mv_sad, ms_params, tot_steps,
+                                 num00, best_mv, second_best_mv,
+                                 /*is_entropy=*/true, /*l1_lambda=*/0);
+}
 
-  const struct buf_2d *const src = ms_params->ms_buffers.src;
-  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
-
-  const uint8_t *src_buf = src->buf;
-  const int src_stride = src->stride;
-  const int ref_stride = ref->stride;
-
-  const MV_COST_PARAMS *mv_cost_params = &ms_params->mv_cost_params;
-
-  const search_site_config *cfg = ms_params->search_sites;
-
-  int is_off_center = 0;
-  // Number of times that we have stayed in the middle. This is used to skip
-  // search steps in the future if diamond_search_sad is called again.
-  int num_center_steps = 0;
-
-  // search_step determines the length of the initial step and hence the number
-  // of iterations.
-  const int tot_steps = cfg->num_search_steps - search_step;
-  FULLPEL_MV tmp_second_best_mv;
-  if (second_best_mv) {
-    tmp_second_best_mv = *second_best_mv;
-  }
-
-  *best_mv = start_mv;
-
-  // Check the starting position
-  const uint8_t *best_address = get_buf_from_fullmv(ref, &start_mv);
-  unsigned int bestsad = start_mv_sad;
-
-  // TODO(chiyotsai@google.com): Implement 4 points search for msdf&sdaf
+// L1/zero-cost or compound diamond search (used by temporal filter / TPL /
+// compound mode).
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-slp-vectorize")))
+#endif
+static int diamond_search_sad_other(
+    FULLPEL_MV start_mv, unsigned int start_mv_sad,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
+    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
   if (ms_params->ms_buffers.second_pred) {
-    for (int step = tot_steps - 1; step >= 0; --step) {
-      const search_site *site = cfg->site[step];
-      const int num_searches = cfg->searches_per_step[step];
-      int best_site = 0;
-
-      for (int idx = 1; idx <= num_searches; idx++) {
-        const FULLPEL_MV this_mv = { best_mv->row + site[idx].mv.row,
-                                     best_mv->col + site[idx].mv.col };
-
-        if (av1_is_fullmv_in_range(&ms_params->mv_limits, this_mv)) {
-          const uint8_t *const check_here = site[idx].offset + best_address;
-          unsigned int thissad =
-              get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
-
-          if (thissad < bestsad) {
-            thissad += mvsad_err_cost_(&this_mv, mv_cost_params);
-            if (thissad < bestsad) {
-              bestsad = thissad;
-              best_site = idx;
-            }
-          }
-        }
-      }
-      UPDATE_SEARCH_STEP;
-    }
-  } else {
-    for (int step = tot_steps - 1; step >= 0; --step) {
-      const search_site *site = cfg->site[step];
-      const int num_searches = cfg->searches_per_step[step];
-      int best_site = 0;
-
-      int all_in = 1;
-      // Trap illegal vectors
-      all_in &= best_mv->row + site[1].mv.row >= ms_params->mv_limits.row_min;
-      all_in &= best_mv->row + site[2].mv.row <= ms_params->mv_limits.row_max;
-      all_in &= best_mv->col + site[3].mv.col >= ms_params->mv_limits.col_min;
-      all_in &= best_mv->col + site[4].mv.col <= ms_params->mv_limits.col_max;
-
-      if (all_in) {
-        for (int idx = 1; idx <= num_searches; idx += 4) {
-          unsigned char const *block_offset[4];
-          unsigned int sads[4];
-
-          block_offset[0] = site[idx + 0].offset + best_address;
-          block_offset[1] = site[idx + 1].offset + best_address;
-          block_offset[2] = site[idx + 2].offset + best_address;
-          block_offset[3] = site[idx + 3].offset + best_address;
-
-          ms_params->sdx4df(src_buf, src_stride, block_offset, ref_stride,
-                            sads);
-
-          update_best_site(sads[0], best_mv, site, idx + 0, mv_cost_params,
-                           &bestsad, &best_site);
-          update_best_site(sads[1], best_mv, site, idx + 1, mv_cost_params,
-                           &bestsad, &best_site);
-          update_best_site(sads[2], best_mv, site, idx + 2, mv_cost_params,
-                           &bestsad, &best_site);
-          update_best_site(sads[3], best_mv, site, idx + 3, mv_cost_params,
-                           &bestsad, &best_site);
-        }
-      } else {
-        for (int idx = 1; idx <= num_searches; idx++) {
-          const FULLPEL_MV this_mv = { best_mv->row + site[idx].mv.row,
-                                       best_mv->col + site[idx].mv.col };
-
-          if (av1_is_fullmv_in_range(&ms_params->mv_limits, this_mv)) {
-            const uint8_t *const check_here = site[idx].offset + best_address;
-            unsigned int thissad =
-                get_mvpred_sad(ms_params, src, check_here, ref_stride);
-
-            if (thissad < bestsad) {
-              thissad += mvsad_err_cost_(&this_mv, mv_cost_params);
-              if (thissad < bestsad) {
-                bestsad = thissad;
-                best_site = idx;
-              }
-            }
-          }
-        }
-      }
-      UPDATE_SEARCH_STEP;
-    }
+    return diamond_search_sad_compound(start_mv, start_mv_sad, ms_params,
+                                       tot_steps, num00, best_mv,
+                                       second_best_mv);
   }
-
-  *num00 = num_center_steps;
-  if (second_best_mv) {
-    *second_best_mv = tmp_second_best_mv;
+  int l1_lambda = 0;
+  switch (ms_params->mv_cost_params.mv_cost_type) {
+    case MV_COST_L1_LOWRES: l1_lambda = SAD_LAMBDA_LOWRES; break;
+    case MV_COST_L1_MIDRES: l1_lambda = SAD_LAMBDA_MIDRES; break;
+    case MV_COST_L1_HDRES: l1_lambda = SAD_LAMBDA_HDRES; break;
+    case MV_COST_NONE: l1_lambda = 0; break;
+    default: assert(0 && "Invalid mv_cost_type"); break;
   }
+  return diamond_search_sad_core(start_mv, start_mv_sad, ms_params, tot_steps,
+                                 num00, best_mv, second_best_mv,
+                                 /*is_entropy=*/false, l1_lambda);
+}
 
-  return bestsad;
-
-#undef UPDATE_SEARCH_STEP
+static inline int diamond_search_sad(
+    FULLPEL_MV start_mv, unsigned int start_mv_sad,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int search_step, int *num00,
+    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+  const int tot_steps = ms_params->search_sites->num_search_steps - search_step;
+  if (!ms_params->ms_buffers.second_pred &&
+      ms_params->mv_cost_params.mv_cost_type == MV_COST_ENTROPY) {
+    return diamond_search_sad_entropy(start_mv, start_mv_sad, ms_params,
+                                      tot_steps, num00, best_mv,
+                                      second_best_mv);
+  }
+  return diamond_search_sad_other(start_mv, start_mv_sad, ms_params, tot_steps,
+                                  num00, best_mv, second_best_mv);
 }
 
 static inline unsigned int get_start_mvpred_sad_cost(
