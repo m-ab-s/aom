@@ -1758,18 +1758,19 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
 
     if (aom_config("CONFIG_REALTIME_ONLY") ne "yes") {
       foreach $bd (8, 10, 12) {
-        specialize "aom_highbd_${bd}_sub_pixel_variance64x16" , qw/neon/, "$sse2_asm";
-        specialize "aom_highbd_${bd}_sub_pixel_variance32x8" , qw/neon/, "$sse2_asm";
-        specialize "aom_highbd_${bd}_sub_pixel_variance16x64" , qw/neon/, "$sse2_asm";
-        specialize "aom_highbd_${bd}_sub_pixel_variance16x4" , qw/neon/, "$sse2_asm";
+        my $avx2 = ($bd == 10) ? "avx2" : "";
+        specialize "aom_highbd_${bd}_sub_pixel_variance64x16" , $avx2, qw/neon/, "$sse2_asm";
+        specialize "aom_highbd_${bd}_sub_pixel_variance32x8" , $avx2, qw/neon/, "$sse2_asm";
+        specialize "aom_highbd_${bd}_sub_pixel_variance16x64" , $avx2, qw/neon/, "$sse2_asm";
+        specialize "aom_highbd_${bd}_sub_pixel_variance16x4" , $avx2, qw/neon/, "$sse2_asm";
         specialize "aom_highbd_${bd}_sub_pixel_variance8x32" , qw/neon/, "$sse2_asm";
         specialize "aom_highbd_${bd}_sub_pixel_variance4x16" , qw/neon/;
       }
     }
 
-    specialize qw/aom_highbd_12_sub_pixel_avg_variance128x128      neon/;
-    specialize qw/aom_highbd_12_sub_pixel_avg_variance128x64       neon/;
-    specialize qw/aom_highbd_12_sub_pixel_avg_variance64x128       neon/;
+    specialize qw/aom_highbd_12_sub_pixel_avg_variance128x128 avx2 neon/;
+    specialize qw/aom_highbd_12_sub_pixel_avg_variance128x64  avx2 neon/;
+    specialize qw/aom_highbd_12_sub_pixel_avg_variance64x128  avx2 neon/;
     specialize qw/aom_highbd_12_sub_pixel_avg_variance64x64 neon/, "$sse2_asm";
     specialize qw/aom_highbd_12_sub_pixel_avg_variance64x32 neon/, "$sse2_asm";
     specialize qw/aom_highbd_12_sub_pixel_avg_variance32x64 neon/, "$sse2_asm";
@@ -1784,26 +1785,26 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
     specialize qw/aom_highbd_12_sub_pixel_avg_variance4x8          neon/;
     specialize qw/aom_highbd_12_sub_pixel_avg_variance4x4   sse4_1 neon/;
 
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance128x128      neon/;
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance128x64       neon/;
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance64x128       neon/;
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance64x64 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance64x32 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance32x64 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance32x32 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance32x16 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance16x32 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance16x16 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_10_sub_pixel_avg_variance16x8 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance128x128 avx2 neon/;
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance128x64  avx2 neon/;
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance64x128  avx2 neon/;
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance64x64 avx2 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance64x32 avx2 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance32x64 avx2 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance32x32 avx2 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance32x16 avx2 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance16x32 avx2 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance16x16 avx2 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_10_sub_pixel_avg_variance16x8  avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_10_sub_pixel_avg_variance8x16 neon/, "$sse2_asm";
     specialize qw/aom_highbd_10_sub_pixel_avg_variance8x8 neon/, "$sse2_asm";
     specialize qw/aom_highbd_10_sub_pixel_avg_variance8x4 neon/, "$sse2_asm";
     specialize qw/aom_highbd_10_sub_pixel_avg_variance4x8          neon/;
     specialize qw/aom_highbd_10_sub_pixel_avg_variance4x4   sse4_1 neon/;
 
-    specialize qw/aom_highbd_8_sub_pixel_avg_variance128x128      neon/;
-    specialize qw/aom_highbd_8_sub_pixel_avg_variance128x64       neon/;
-    specialize qw/aom_highbd_8_sub_pixel_avg_variance64x128       neon/;
+    specialize qw/aom_highbd_8_sub_pixel_avg_variance128x128  avx2 neon/;
+    specialize qw/aom_highbd_8_sub_pixel_avg_variance128x64   avx2 neon/;
+    specialize qw/aom_highbd_8_sub_pixel_avg_variance64x128   avx2 neon/;
     specialize qw/aom_highbd_8_sub_pixel_avg_variance64x64 neon/, "$sse2_asm";
     specialize qw/aom_highbd_8_sub_pixel_avg_variance64x32 neon/, "$sse2_asm";
     specialize qw/aom_highbd_8_sub_pixel_avg_variance32x64 neon/, "$sse2_asm";
@@ -1820,10 +1821,11 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
 
     if (aom_config("CONFIG_REALTIME_ONLY") ne "yes") {
       foreach $bd (8, 10, 12) {
-        specialize "aom_highbd_${bd}_sub_pixel_avg_variance64x16" , qw/neon/, "$sse2_asm";
-        specialize "aom_highbd_${bd}_sub_pixel_avg_variance32x8" , qw/neon/, "$sse2_asm";
-        specialize "aom_highbd_${bd}_sub_pixel_avg_variance16x64" , qw/neon/, "$sse2_asm";
-        specialize "aom_highbd_${bd}_sub_pixel_avg_variance16x4" , qw/neon/, "$sse2_asm";
+        my $avx2 = ($bd == 10) ? "avx2" : "";
+        specialize "aom_highbd_${bd}_sub_pixel_avg_variance64x16" , $avx2, qw/neon/, "$sse2_asm";
+        specialize "aom_highbd_${bd}_sub_pixel_avg_variance32x8" , $avx2, qw/neon/, "$sse2_asm";
+        specialize "aom_highbd_${bd}_sub_pixel_avg_variance16x64" , $avx2, qw/neon/, "$sse2_asm";
+        specialize "aom_highbd_${bd}_sub_pixel_avg_variance16x4" , $avx2, qw/neon/, "$sse2_asm";
         specialize "aom_highbd_${bd}_sub_pixel_avg_variance8x32" , qw/neon/, "$sse2_asm";
         specialize "aom_highbd_${bd}_sub_pixel_avg_variance4x16" , qw/neon/;
       }
