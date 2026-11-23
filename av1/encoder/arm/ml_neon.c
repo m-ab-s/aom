@@ -511,52 +511,14 @@ static void nn_propagate_8to4(const int num_inputs, const float *const inputs,
   vst1q_f32(output_nodes, outputs);
 }
 
-static AOM_FORCE_INLINE void nn_predict_layer_neon(
+// Keep non-multiple-of-4 input kernels out of av1_nn_predict_neon so the
+// aligned 0-hidden-layer fast path needs no stack frame or callee-saved regs.
+static AOM_NOINLINE void nn_predict_layer_unaligned_neon(
     const float *const input_nodes, const float *const layer_weights,
     const float *const layer_bias, int num_inputs, int num_outputs,
-    bool output_layer, float *const output_nodes) {
-  assert(num_inputs > 0 && num_outputs > 0);
-  if (num_inputs % 4 == 0 && num_outputs % 8 == 0) {
-    int out = 0;
-    do {
-      nn_propagate_4to8(num_inputs, input_nodes,
-                        &layer_weights[out * num_inputs], &layer_bias[out],
-                        &output_nodes[out], output_layer);
-      out += 8;
-    } while (out != num_outputs);
-  } else if (num_inputs % 8 == 0 && num_outputs % 4 == 0) {
-    int out = 0;
-    do {
-      nn_propagate_8to4(num_inputs, input_nodes,
-                        &layer_weights[out * num_inputs], &layer_bias[out],
-                        &output_nodes[out], output_layer);
-      out += 4;
-    } while (out != num_outputs);
-  } else if (num_inputs % 4 == 0 && num_outputs % 4 == 0) {
-    int out = 0;
-    do {
-      nn_propagate_4to4(num_inputs, input_nodes,
-                        &layer_weights[out * num_inputs], &layer_bias[out],
-                        &output_nodes[out], output_layer);
-      out += 4;
-    } while (out != num_outputs);
-  } else if (num_inputs % 8 == 0) {
-    int out = 0;
-    do {
-      nn_propagate_8to1(num_inputs, input_nodes,
-                        &layer_weights[out * num_inputs], &layer_bias[out],
-                        &output_nodes[out], output_layer);
-      out++;
-    } while (out != num_outputs);
-  } else if (num_inputs % 4 == 0) {
-    int out = 0;
-    do {
-      nn_propagate_4to1(num_inputs, input_nodes,
-                        &layer_weights[out * num_inputs], &layer_bias[out],
-                        &output_nodes[out], output_layer);
-      out++;
-    } while (out != num_outputs);
-  } else if (num_inputs > 8) {
+    bool output_layer, int reduce_prec, float *const output_nodes) {
+  assert(num_inputs > 0 && (num_inputs & 3) != 0 && num_outputs > 0);
+  if (num_inputs > 8) {
     int out = 0;
     for (; out + 8 <= num_outputs; out += 8) {
       nn_propagate_xto8(num_inputs, input_nodes,
@@ -602,12 +564,67 @@ static AOM_FORCE_INLINE void nn_predict_layer_neon(
       ++node;
     } while (node != num_outputs);
   }
+  if (reduce_prec) av1_nn_output_prec_reduce(output_nodes, num_outputs);
+}
+
+static AOM_FORCE_INLINE void nn_predict_layer_neon(
+    const float *const input_nodes, const float *const layer_weights,
+    const float *const layer_bias, int num_inputs, int num_outputs,
+    bool output_layer, int reduce_prec, float *const output_nodes) {
+  assert(num_inputs > 0 && num_outputs > 0);
+  if (num_inputs % 4 == 0 && num_outputs % 8 == 0) {
+    int out = 0;
+    do {
+      nn_propagate_4to8(num_inputs, input_nodes,
+                        &layer_weights[out * num_inputs], &layer_bias[out],
+                        &output_nodes[out], output_layer);
+      out += 8;
+    } while (out != num_outputs);
+  } else if (num_inputs % 8 == 0 && num_outputs % 4 == 0) {
+    int out = 0;
+    do {
+      nn_propagate_8to4(num_inputs, input_nodes,
+                        &layer_weights[out * num_inputs], &layer_bias[out],
+                        &output_nodes[out], output_layer);
+      out += 4;
+    } while (out != num_outputs);
+  } else if (num_inputs % 4 == 0 && num_outputs % 4 == 0) {
+    int out = 0;
+    do {
+      nn_propagate_4to4(num_inputs, input_nodes,
+                        &layer_weights[out * num_inputs], &layer_bias[out],
+                        &output_nodes[out], output_layer);
+      out += 4;
+    } while (out != num_outputs);
+  } else if (num_inputs % 8 == 0) {
+    int out = 0;
+    do {
+      nn_propagate_8to1(num_inputs, input_nodes,
+                        &layer_weights[out * num_inputs], &layer_bias[out],
+                        &output_nodes[out], output_layer);
+      out++;
+    } while (out != num_outputs);
+  } else if (num_inputs % 4 == 0) {
+    int out = 0;
+    do {
+      nn_propagate_4to1(num_inputs, input_nodes,
+                        &layer_weights[out * num_inputs], &layer_bias[out],
+                        &output_nodes[out], output_layer);
+      out++;
+    } while (out != num_outputs);
+  } else {
+    nn_predict_layer_unaligned_neon(input_nodes, layer_weights, layer_bias,
+                                    num_inputs, num_outputs, output_layer,
+                                    reduce_prec, output_nodes);
+    return;
+  }
+  if (reduce_prec) av1_nn_output_prec_reduce(output_nodes, num_outputs);
 }
 
 // Avoid inlining the multi-layer hidden-buffer stack frame into the
 // 0-hidden-layer fast path of av1_nn_predict_neon.
 static AOM_NOINLINE void nn_predict_hidden_neon(
-    const float *input_nodes, const NN_CONFIG *const nn_config,
+    const float *input_nodes, const NN_CONFIG *const nn_config, int reduce_prec,
     float *const output) {
   float buf[2][NN_MAX_NODES_PER_LAYER];
   int buf_index = 0;
@@ -622,11 +639,12 @@ static AOM_NOINLINE void nn_predict_hidden_neon(
                                          : nn_config->num_hidden_nodes[layer];
 
     nn_predict_layer_neon(input_nodes, layer_weights, layer_bias, num_inputs,
-                          num_outputs, output_layer, output_nodes);
+                          num_outputs, output_layer, 0, output_nodes);
     input_nodes = output_nodes;
     num_inputs = num_outputs;
     buf_index = 1 - buf_index;
   }
+  if (reduce_prec) av1_nn_output_prec_reduce(output, nn_config->num_outputs);
 }
 
 #if AOM_ARCH_AARCH64
@@ -769,7 +787,7 @@ static inline void nn_part_branch_l1_8(const float *const ww,
 // register usage into av1_nn_predict_neon.
 static AOM_NOINLINE void nn_predict_partition_branch_neon(
     const float *const input_nodes, const NN_CONFIG *const nn_config,
-    float *const output) {
+    int reduce_prec, float *const output) {
   const float32x4_t zero = vdupq_n_f32(0.0f);
   const int num_inputs = nn_config->num_inputs;
   const float *const w0 = nn_config->weights[0];
@@ -800,6 +818,7 @@ static AOM_NOINLINE void nn_predict_partition_branch_neon(
   } while (out != 24);
 
   *output = nn_config->bias[2][0] + vaddvq_f32(sum_v);
+  if (reduce_prec) av1_nn_output_prec_reduce(output, 1);
 }
 #endif  // AOM_ARCH_AARCH64
 
@@ -812,18 +831,18 @@ void av1_nn_predict_neon(const float *input_nodes,
   if (nn_config->num_hidden_layers == 0) {
     nn_predict_layer_neon(input_nodes, nn_config->weights[0],
                           nn_config->bias[0], nn_config->num_inputs,
-                          nn_config->num_outputs, true, output);
+                          nn_config->num_outputs, true, reduce_prec, output);
 #if AOM_ARCH_AARCH64
   } else if (nn_config->num_hidden_layers == 2 &&
              nn_config->num_hidden_nodes[0] == 16 &&
              nn_config->num_hidden_nodes[1] == 24 &&
              nn_config->num_outputs == 1 && nn_config->num_inputs >= 4) {
-    nn_predict_partition_branch_neon(input_nodes, nn_config, output);
+    nn_predict_partition_branch_neon(input_nodes, nn_config, reduce_prec,
+                                     output);
 #endif
   } else {
-    nn_predict_hidden_neon(input_nodes, nn_config, output);
+    nn_predict_hidden_neon(input_nodes, nn_config, reduce_prec, output);
   }
-  if (reduce_prec) av1_nn_output_prec_reduce(output, nn_config->num_outputs);
 }
 
 static inline float32x4_t approx_exp_neon(float32x4_t y) {
