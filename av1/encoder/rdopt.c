@@ -4660,7 +4660,8 @@ static inline void init_single_inter_mode_search_state(
 
 static inline void init_inter_mode_search_state(
     InterModeSearchState *search_state, const AV1_COMP *cpi,
-    const MACROBLOCK *x, BLOCK_SIZE bsize, int64_t best_rd_so_far) {
+    const MACROBLOCK *x, BLOCK_SIZE bsize, int64_t best_rd_so_far,
+    bool comp_modes_allowed) {
   init_intra_mode_search_state(&search_state->intra_search_state);
   av1_invalid_rd_stats(&search_state->best_y_rdcost);
 
@@ -4717,7 +4718,7 @@ static inline void init_inter_mode_search_state(
     search_state->best_pred_rd[i] = INT64_MAX;
   }
 
-  if (cpi->common.current_frame.reference_mode != SINGLE_REFERENCE) {
+  if (comp_modes_allowed) {
     for (int i = SINGLE_REF_MODE_END; i < THR_INTER_MODE_END; ++i)
       search_state->mode_threshold[i] =
           ((int64_t)rd_threshes[i] * x->thresh_freq_fact[bsize][i]) >>
@@ -4732,50 +4733,16 @@ static inline void init_inter_mode_search_state(
       }
     }
 
-    init_single_inter_mode_search_state(search_state);
-  }
-}
-
-static bool mask_says_skip(const mode_skip_mask_t *mode_skip_mask,
-                           const MV_REFERENCE_FRAME *ref_frame,
-                           const PREDICTION_MODE this_mode) {
-  if (mode_skip_mask->pred_modes[ref_frame[0]] & (1 << this_mode)) {
-    return true;
-  }
-
-  return mode_skip_mask->ref_combo[ref_frame[0]][ref_frame[1] + 1];
-}
-
-static AOM_FORCE_INLINE int inter_mode_compatible_skip(
-    const AV1_COMP *cpi, const MACROBLOCK *x, BLOCK_SIZE bsize,
-    PREDICTION_MODE curr_mode, const MV_REFERENCE_FRAME *ref_frames) {
-  const int comp_pred = ref_frames[1] > INTRA_FRAME;
-  if (comp_pred) {
-    if (!is_comp_ref_allowed(bsize)) return 1;
-    if (!(cpi->ref_frame_flags & av1_ref_frame_flag_list[ref_frames[1]])) {
-      return 1;
+    if (!cpi->sf.interp_sf.skip_interp_filter_search &&
+        cpi->sf.inter_sf.prune_comp_search_by_single_result > 0) {
+      init_single_inter_mode_search_state(search_state);
+    } else if (cpi->sf.inter_sf.prune_comp_using_best_single_mode_ref > 0) {
+      for (int ref_frame = 0; ref_frame < REF_FRAMES; ++ref_frame) {
+        search_state->best_single_rd[ref_frame] = INT64_MAX;
+        search_state->best_single_mode[ref_frame] = PRED_MODE_INVALID;
+      }
     }
-
-    const AV1_COMMON *const cm = &cpi->common;
-    if (frame_is_intra_only(cm)) return 1;
-
-    const CurrentFrame *const current_frame = &cm->current_frame;
-    if (current_frame->reference_mode == SINGLE_REFERENCE) return 1;
-
-    const struct segmentation *const seg = &cm->seg;
-    const unsigned char segment_id = x->e_mbd.mi[0]->segment_id;
-    // Do not allow compound prediction if the segment level reference frame
-    // feature is in use as in this case there can only be one reference.
-    if (segfeature_active(seg, segment_id, SEG_LVL_REF_FRAME)) return 1;
   }
-
-  if (ref_frames[0] > INTRA_FRAME && ref_frames[1] == INTRA_FRAME) {
-    // Mode must be compatible
-    if (!is_interintra_allowed_bsize(bsize)) return 1;
-    if (!is_interintra_allowed_mode(curr_mode)) return 1;
-  }
-
-  return 0;
 }
 
 static int fetch_picked_ref_frames_mask(const MACROBLOCK *const x,
@@ -4803,162 +4770,6 @@ static inline int match_ref_frame_pair(const MB_MODE_INFO *mbmi,
                                        const MV_REFERENCE_FRAME *ref_frames) {
   return ((ref_frames[0] == mbmi->ref_frame[0]) &&
           (ref_frames[1] == mbmi->ref_frame[1]));
-}
-
-// Case 1: return 0, means don't skip this mode
-// Case 2: return 1, means skip this mode completely
-// Case 3: return 2, means skip compound only, but still try single motion modes
-static AOM_FORCE_INLINE int inter_mode_search_order_independent_skip(
-    const AV1_COMP *cpi, const MACROBLOCK *x, mode_skip_mask_t *mode_skip_mask,
-    InterModeSearchState *search_state, int skip_ref_frame_mask,
-    PREDICTION_MODE mode, const MV_REFERENCE_FRAME *ref_frame) {
-  if (mask_says_skip(mode_skip_mask, ref_frame, mode)) {
-    return 1;
-  }
-
-  const int ref_type = av1_ref_frame_type(ref_frame);
-  if (!cpi->sf.rt_sf.use_real_time_ref_set)
-    if (prune_ref_frame(cpi, x, ref_type)) return 1;
-
-  // This is only used in motion vector unit test.
-  if (cpi->oxcf.unit_test_cfg.motion_vector_unit_test &&
-      ref_frame[0] == INTRA_FRAME)
-    return 1;
-
-  const AV1_COMMON *const cm = &cpi->common;
-  if (skip_repeated_mv(cm, x, mode, ref_frame, search_state)) {
-    return 1;
-  }
-
-  // Reuse the prediction mode in cache
-  if (x->use_mb_mode_cache) {
-    const MB_MODE_INFO *cached_mi = x->mb_mode_cache;
-    const PREDICTION_MODE cached_mode = cached_mi->mode;
-    const MV_REFERENCE_FRAME *cached_frame = cached_mi->ref_frame;
-    const int cached_mode_is_single = cached_frame[1] <= INTRA_FRAME;
-
-    // If the cached mode is intra, then we just need to match the mode.
-    if (is_mode_intra(cached_mode) && mode != cached_mode) {
-      return 1;
-    }
-
-    // If the cached mode is single inter mode, then we match the mode and
-    // reference frame.
-    if (cached_mode_is_single) {
-      if (mode != cached_mode || ref_frame[0] != cached_frame[0]) {
-        return 1;
-      }
-    } else {
-      // If the cached mode is compound, then we need to consider several cases.
-      const int mode_is_single = ref_frame[1] <= INTRA_FRAME;
-      if (mode_is_single) {
-        // If the mode is single, we know the modes can't match. But we might
-        // still want to search it if compound mode depends on the current mode.
-        int skip_motion_mode_only = 0;
-        if (cached_mode == NEW_NEARMV || cached_mode == NEW_NEARESTMV) {
-          skip_motion_mode_only = (ref_frame[0] == cached_frame[0]);
-        } else if (cached_mode == NEAR_NEWMV || cached_mode == NEAREST_NEWMV) {
-          skip_motion_mode_only = (ref_frame[0] == cached_frame[1]);
-        } else if (cached_mode == NEW_NEWMV) {
-          skip_motion_mode_only = (ref_frame[0] == cached_frame[0] ||
-                                   ref_frame[0] == cached_frame[1]);
-        }
-
-        return 1 + skip_motion_mode_only;
-      } else {
-        // If both modes are compound, then everything must match.
-        if (mode != cached_mode || ref_frame[0] != cached_frame[0] ||
-            ref_frame[1] != cached_frame[1]) {
-          return 1;
-        }
-      }
-    }
-  }
-
-  const MB_MODE_INFO *const mbmi = x->e_mbd.mi[0];
-  // If no valid mode has been found so far in PARTITION_NONE when finding a
-  // valid partition is required, do not skip mode.
-  if (search_state->best_rd == INT64_MAX && mbmi->partition == PARTITION_NONE &&
-      x->must_find_valid_partition)
-    return 0;
-
-  const SPEED_FEATURES *const sf = &cpi->sf;
-  // Prune NEARMV and NEAR_NEARMV based on q index and neighbor's reference
-  // frames
-  if (sf->inter_sf.prune_nearmv_using_neighbors &&
-      (mode == NEAR_NEARMV || mode == NEARMV)) {
-    const MACROBLOCKD *const xd = &x->e_mbd;
-    if (search_state->best_rd != INT64_MAX && xd->left_available &&
-        xd->up_available) {
-      const int thresholds[PRUNE_NEARMV_MAX][3] = { { 1, 0, 0 },
-                                                    { 1, 1, 0 },
-                                                    { 2, 1, 0 } };
-      const int qindex_sub_range = x->qindex * 3 / QINDEX_RANGE;
-
-      assert(sf->inter_sf.prune_nearmv_using_neighbors <= PRUNE_NEARMV_MAX &&
-             qindex_sub_range < 3);
-      const int num_ref_frame_pair_match_thresh =
-          thresholds[sf->inter_sf.prune_nearmv_using_neighbors - 1]
-                    [qindex_sub_range];
-
-      assert(num_ref_frame_pair_match_thresh <= 2 &&
-             num_ref_frame_pair_match_thresh >= 0);
-      int num_ref_frame_pair_match = 0;
-
-      num_ref_frame_pair_match = match_ref_frame_pair(xd->left_mbmi, ref_frame);
-      num_ref_frame_pair_match +=
-          match_ref_frame_pair(xd->above_mbmi, ref_frame);
-
-      // Pruning based on ref frame pair match with neighbors.
-      if (num_ref_frame_pair_match < num_ref_frame_pair_match_thresh) return 1;
-    }
-  }
-
-  int skip_motion_mode = 0;
-  if (mbmi->partition != PARTITION_NONE) {
-    assert(ref_type > NONE_FRAME);
-    int skip_ref = skip_ref_frame_mask & (1 << ref_type);
-    if (ref_type <= ALTREF_FRAME && skip_ref) {
-      // Since the compound ref modes depends on the motion estimation result of
-      // two single ref modes (best mv of single ref modes as the start point),
-      // if current single ref mode is marked skip, we need to check if it will
-      // be used in compound ref modes.
-      if (is_ref_frame_used_by_compound_ref(ref_type, skip_ref_frame_mask)) {
-        // Found a not skipped compound ref mode which contains current
-        // single ref. So this single ref can't be skipped completely
-        // Just skip its motion mode search, still try its simple
-        // transition mode.
-        skip_motion_mode = 1;
-        skip_ref = 0;
-      }
-    }
-    // If we are reusing the prediction from cache, and the current frame is
-    // required by the cache, then we cannot prune it.
-    if (is_ref_frame_used_in_cache(ref_type, x->mb_mode_cache)) {
-      skip_ref = 0;
-      // If the cache only needs the current reference type for compound
-      // prediction, then we can skip motion mode search.
-      skip_motion_mode = (ref_type <= ALTREF_FRAME &&
-                          x->mb_mode_cache->ref_frame[1] > INTRA_FRAME);
-    }
-    if (skip_ref) return 1;
-  }
-
-  if (ref_frame[0] == INTRA_FRAME) {
-    if (mode != DC_PRED) {
-      // Disable intra modes other than DC_PRED for blocks with low variance
-      // Threshold for intra skipping based on source variance
-      // TODO(debargha): Specialize the threshold for super block sizes
-      const unsigned int skip_intra_var_thresh = 64;
-      if ((sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_LOWVAR) &&
-          x->source_variance < skip_intra_var_thresh)
-        return 1;
-    }
-  }
-
-  if (skip_motion_mode) return 2;
-
-  return 0;
 }
 
 static inline void init_mbmi(MB_MODE_INFO *mbmi, PREDICTION_MODE curr_mode,
@@ -5228,33 +5039,159 @@ static inline void match_ref_frame(const MB_MODE_INFO *const mbmi,
   }
 }
 
-// Prune compound mode using ref frames of neighbor blocks.
-static inline int compound_skip_using_neighbor_refs(
-    MACROBLOCKD *const xd, const PREDICTION_MODE this_mode,
-    const MV_REFERENCE_FRAME *ref_frames, int prune_ext_comp_using_neighbors) {
-  // Exclude non-extended compound modes from pruning
-  if (this_mode == NEAREST_NEARESTMV || this_mode == NEAR_NEARMV ||
-      this_mode == NEW_NEWMV || this_mode == GLOBAL_GLOBALMV)
-    return 0;
+// Precompute per-ref_type skip status and neighbor-pruning flags once before
+// the inter-mode loop in av1_rd_pick_inter_mode().
+/*!\cond */
+enum {
+  // Bits [1:0] (REF_FILTER_STATUS_MASK): mutually exclusive skip status.
+  REF_FILTER_ALLOW = 0,          // Evaluate modes normally.
+  REF_FILTER_SKIP = 1,           // Skip all modes for this ref_type.
+  REF_FILTER_SKIP_MM = 2,        // Only try SIMPLE_TRANSLATION motion mode.
+  REF_FILTER_FORCE_SKIP_MM = 3,  // Force skip motion mode; bypass mode cache
+                                 // and NEARMV neighbor-pruning checks.
+  REF_FILTER_STATUS_MASK = 0x03,
+  // Bit flags [3:2]: neighbor-pruning flags.
+  REF_FILTER_NEARMV_SKIP = 0x04,    // Prune NEARMV/NEAR_NEARMV if best_rd set.
+  REF_FILTER_EXT_COMP_SKIP = 0x08,  // Prune extended compound modes.
+};
+/*!\endcond */
 
-  if (prune_ext_comp_using_neighbors >= 3) return 1;
+static inline uint8_t compute_part_ref_status(const MACROBLOCK *x, int ref_type,
+                                              int skip_ref_frame_mask) {
+  int skip_ref = skip_ref_frame_mask & (1 << ref_type);
+  bool skip_mm = false;
+  if (ref_type <= ALTREF_FRAME && skip_ref &&
+      is_ref_frame_used_by_compound_ref(ref_type, skip_ref_frame_mask)) {
+    skip_mm = true;
+    skip_ref = 0;
+  }
+  if (is_ref_frame_used_in_cache((MV_REFERENCE_FRAME)ref_type,
+                                 x->mb_mode_cache)) {
+    skip_ref = 0;
+    skip_mm = (ref_type <= ALTREF_FRAME &&
+               x->mb_mode_cache->ref_frame[1] > INTRA_FRAME);
+  }
+  if (skip_ref) return REF_FILTER_SKIP;
+  return skip_mm ? REF_FILTER_SKIP_MM : REF_FILTER_ALLOW;
+}
 
-  int is_ref_match[2] = { 0 };  // 0 - match for forward refs
-                                // 1 - match for backward refs
-  // Check if ref frames of this block matches with left neighbor.
-  if (xd->left_available)
-    match_ref_frame(xd->left_mbmi, ref_frames, is_ref_match);
+// Precompute per-ref_type skip status and neighbor-pruning flags once before
+// the inter-mode loop in av1_rd_pick_inter_mode().
+static inline void init_inter_mode_loop_filters(
+    const AV1_COMP *cpi, const MACROBLOCK *x,
+    const mode_skip_mask_t *mode_skip_mask, int skip_ref_frame_mask,
+    bool comp_modes_allowed, uint8_t ref_type_filter[REF_FRAMES + COMP_REFS]) {
+  const SPEED_FEATURES *const sf = &cpi->sf;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const MB_MODE_INFO *const mbmi = xd->mi[0];
+  const bool non_none_part = mbmi->partition != PARTITION_NONE;
+  const bool use_cache = x->use_mb_mode_cache;
+  const MB_MODE_INFO *const cached_mi = use_cache ? x->mb_mode_cache : NULL;
+  const PREDICTION_MODE cached_mode =
+      cached_mi ? cached_mi->mode : MB_MODE_COUNT;
+  const MV_REFERENCE_FRAME *const cached_frame =
+      cached_mi ? cached_mi->ref_frame : NULL;
+  const bool cached_intra = cached_mi && is_mode_intra(cached_mode);
+  const bool cached_single = cached_mi && (cached_frame[1] <= INTRA_FRAME);
 
-  // Check if ref frames of this block matches with above neighbor.
-  if (xd->up_available)
-    match_ref_frame(xd->above_mbmi, ref_frames, is_ref_match);
+  int nearmv_thresh = 0;
+  if (sf->inter_sf.prune_nearmv_using_neighbors && xd->left_available &&
+      xd->up_available) {
+    static const int thresholds[PRUNE_NEARMV_MAX][3] = { { 1, 0, 0 },
+                                                         { 1, 1, 0 },
+                                                         { 2, 1, 0 } };
+    const int qindex_sub_range = x->qindex * 3 / QINDEX_RANGE;
+    assert(sf->inter_sf.prune_nearmv_using_neighbors <= PRUNE_NEARMV_MAX &&
+           qindex_sub_range >= 0 && qindex_sub_range < 3);
+    nearmv_thresh = thresholds[sf->inter_sf.prune_nearmv_using_neighbors - 1]
+                              [qindex_sub_range];
+    assert(nearmv_thresh <= 2 && nearmv_thresh >= 0);
+  }
 
-  // Combine ref frame match with neighbors in forward and backward refs.
-  const int track_ref_match = is_ref_match[0] + is_ref_match[1];
+  ref_type_filter[INTRA_FRAME] = REF_FILTER_SKIP;
+  for (int ref_type = LAST_FRAME; ref_type < REF_FRAMES; ++ref_type) {
+    if (cached_intra || mode_skip_mask->ref_combo[ref_type][0] ||
+        (!sf->rt_sf.use_real_time_ref_set &&
+         prune_ref_frame(cpi, x, (MV_REFERENCE_FRAME)ref_type))) {
+      ref_type_filter[ref_type] = REF_FILTER_SKIP;
+      continue;
+    }
+    if (use_cache) {
+      if (cached_single) {
+        if (ref_type != cached_frame[0]) {
+          ref_type_filter[ref_type] = REF_FILTER_SKIP;
+          continue;
+        }
+      } else {
+        int skip_mm_only = 0;
+        if (cached_mode == NEW_NEARMV || cached_mode == NEW_NEARESTMV) {
+          skip_mm_only = (ref_type == cached_frame[0]);
+        } else if (cached_mode == NEAR_NEWMV || cached_mode == NEAREST_NEWMV) {
+          skip_mm_only = (ref_type == cached_frame[1]);
+        } else if (cached_mode == NEW_NEWMV) {
+          skip_mm_only =
+              (ref_type == cached_frame[0] || ref_type == cached_frame[1]);
+        }
+        ref_type_filter[ref_type] =
+            skip_mm_only ? REF_FILTER_FORCE_SKIP_MM : REF_FILTER_SKIP;
+        continue;
+      }
+    }
+    uint8_t flags = non_none_part ? compute_part_ref_status(x, ref_type,
+                                                            skip_ref_frame_mask)
+                                  : REF_FILTER_ALLOW;
+    if (nearmv_thresh > 0 && flags != REF_FILTER_SKIP) {
+      const MV_REFERENCE_FRAME rf[2] = { (MV_REFERENCE_FRAME)ref_type,
+                                         NONE_FRAME };
+      const int matches = match_ref_frame_pair(xd->left_mbmi, rf) +
+                          match_ref_frame_pair(xd->above_mbmi, rf);
+      if (matches < nearmv_thresh) flags |= REF_FILTER_NEARMV_SKIP;
+    }
+    ref_type_filter[ref_type] = flags;
+  }
 
-  // Pruning based on ref frame match with neighbors.
-  if (track_ref_match >= prune_ext_comp_using_neighbors) return 0;
-  return 1;
+  // Entries [REF_FRAMES..] stay uninitialized; loop_mode_end skips reading.
+  if (!comp_modes_allowed) return;
+
+  // av1_mode_defs only contains the COMP_REFS explicitly signaled compound
+  // pairs; the remaining skip-mode-only pairs are never checked here.
+  const int ext_comp_thresh = sf->inter_sf.prune_ext_comp_using_neighbors;
+  for (int ref_type = REF_FRAMES; ref_type < REF_FRAMES + COMP_REFS;
+       ++ref_type) {
+    const MV_REFERENCE_FRAME *const rf = ref_frame_map[ref_type - REF_FRAMES];
+    if (cached_intra ||
+        !(cpi->ref_frame_flags & av1_ref_frame_flag_list[rf[1]]) ||
+        mode_skip_mask->ref_combo[rf[0]][rf[1] + 1] ||
+        (!sf->rt_sf.use_real_time_ref_set &&
+         prune_ref_frame(cpi, x, (MV_REFERENCE_FRAME)ref_type)) ||
+        (use_cache && (cached_single || rf[0] != cached_frame[0] ||
+                       rf[1] != cached_frame[1]))) {
+      ref_type_filter[ref_type] = REF_FILTER_SKIP;
+      continue;
+    }
+    uint8_t flags = non_none_part ? compute_part_ref_status(x, ref_type,
+                                                            skip_ref_frame_mask)
+                                  : REF_FILTER_ALLOW;
+    if (flags != REF_FILTER_SKIP) {
+      if (nearmv_thresh > 0) {
+        const int matches = match_ref_frame_pair(xd->left_mbmi, rf) +
+                            match_ref_frame_pair(xd->above_mbmi, rf);
+        if (matches < nearmv_thresh) flags |= REF_FILTER_NEARMV_SKIP;
+      }
+      if (ext_comp_thresh >= 3) {
+        flags |= REF_FILTER_EXT_COMP_SKIP;
+      } else if (ext_comp_thresh > 0) {
+        int is_ref_match[2] = { 0, 0 };
+        if (xd->left_available)
+          match_ref_frame(xd->left_mbmi, rf, is_ref_match);
+        if (xd->up_available) match_ref_frame(xd->above_mbmi, rf, is_ref_match);
+        if (is_ref_match[0] + is_ref_match[1] < ext_comp_thresh) {
+          flags |= REF_FILTER_EXT_COMP_SKIP;
+        }
+      }
+    }
+    ref_type_filter[ref_type] = flags;
+  }
 }
 
 // Update best single mode for the given reference frame based on simple rd.
@@ -5459,55 +5396,62 @@ static inline void evaluate_motion_mode_for_winner_candidates(
 // Arguments for speed feature pruning of inter mode search
 typedef struct {
   int *skip_motion_mode;
-  mode_skip_mask_t *mode_skip_mask;
+  const mode_skip_mask_t *mode_skip_mask;
   InterModeSearchState *search_state;
-  int skip_ref_frame_mask;
+  const uint8_t *ref_type_filter;
   int reach_first_comp_mode;
   int mode_thresh_mul_fact;
-  int num_single_modes_processed;
-  int prune_cpd_using_sr_stats_ready;
+  bool golden_prune_eligible;
+  bool top_ref_ready;
 } InterModeSFArgs;
 /*!\endcond */
 
-static AOM_FORCE_INLINE int skip_inter_mode(AV1_COMP *cpi, MACROBLOCK *x,
-                                            const BLOCK_SIZE bsize,
-                                            int64_t *ref_frame_rd, int midx,
-                                            InterModeSFArgs *args,
-                                            int is_low_temp_var) {
+static AOM_FORCE_INLINE int skip_inter_mode(
+    AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int64_t *ref_frame_rd,
+    THR_MODES mode_enum, const MODE_DEFINITION *mode_def, InterModeSFArgs *args,
+    int is_low_temp_var) {
   const SPEED_FEATURES *const sf = &cpi->sf;
-  MACROBLOCKD *const xd = &x->e_mbd;
-  // Get the actual prediction mode we are trying in this iteration
-  const THR_MODES mode_enum = av1_default_mode_order[midx];
-  const MODE_DEFINITION *mode_def = &av1_mode_defs[mode_enum];
   const PREDICTION_MODE this_mode = mode_def->mode;
   const MV_REFERENCE_FRAME *ref_frames = mode_def->ref_frame;
   const MV_REFERENCE_FRAME ref_frame = ref_frames[0];
   const MV_REFERENCE_FRAME second_ref_frame = ref_frames[1];
   const int comp_pred = second_ref_frame > INTRA_FRAME;
 
-  if (ref_frame == INTRA_FRAME) return 1;
-
-  const FRAME_UPDATE_TYPE update_type =
-      get_frame_update_type(&cpi->ppi->gf_group, cpi->gf_frame_index);
-  if (sf->inter_sf.skip_arf_compound && update_type == ARF_UPDATE &&
-      comp_pred) {
-    return 1;
-  }
-
   // This is for real time encoding.
   if (is_low_temp_var && !comp_pred && ref_frame != LAST_FRAME &&
       this_mode != NEARESTMV)
     return 1;
 
-  // Check if this mode should be skipped because it is incompatible with the
-  // current frame
-  if (inter_mode_compatible_skip(cpi, x, bsize, this_mode, ref_frames))
+  const int8_t ref_type = av1_ref_frame_type(ref_frames);
+  assert(ref_type >= LAST_FRAME && ref_type < REF_FRAMES + COMP_REFS);
+  const uint8_t filter = args->ref_type_filter[ref_type];
+  const uint8_t status = filter & REF_FILTER_STATUS_MASK;
+  if (status == REF_FILTER_SKIP) return 1;
+
+  if (args->mode_skip_mask->pred_modes[ref_frame] & (1 << this_mode)) {
     return 1;
-  const int ret = inter_mode_search_order_independent_skip(
-      cpi, x, args->mode_skip_mask, args->search_state,
-      args->skip_ref_frame_mask, this_mode, mode_def->ref_frame);
-  if (ret == 1) return 1;
-  *(args->skip_motion_mode) = (ret == 2);
+  }
+
+  // Safe after REF_FILTER_SKIP because SKIP rejects all modes of ref_type.
+  if (!comp_pred && (this_mode == NEARMV || this_mode == GLOBALMV) &&
+      skip_repeated_mv(&cpi->common, x, this_mode, ref_frames,
+                       args->search_state)) {
+    return 1;
+  }
+
+  if (status == REF_FILTER_FORCE_SKIP_MM) {
+    *(args->skip_motion_mode) = 1;
+  } else {
+    if (x->use_mb_mode_cache && this_mode != x->mb_mode_cache->mode) {
+      return 1;
+    }
+    if (args->search_state->best_rd != INT64_MAX &&
+        (this_mode == NEAR_NEARMV || this_mode == NEARMV) &&
+        (filter & REF_FILTER_NEARMV_SKIP) != 0) {
+      return 1;
+    }
+    *(args->skip_motion_mode) = (status == REF_FILTER_SKIP_MM);
+  }
 
   // We've reached the first compound prediction mode, get stats from the
   // single reference predictors to help with pruning.
@@ -5526,10 +5470,10 @@ static AOM_FORCE_INLINE int skip_inter_mode(AV1_COMP *cpi, MACROBLOCK *x,
   }
 
   // Prune aggressively when best mode is skippable.
-  int mul_fact = args->search_state->best_mode_skippable
-                     ? args->mode_thresh_mul_fact
-                     : (1 << MODE_THRESH_QBITS);
-  int64_t mode_threshold =
+  const int mul_fact = args->search_state->best_mode_skippable
+                           ? args->mode_thresh_mul_fact
+                           : (1 << MODE_THRESH_QBITS);
+  const int64_t mode_threshold =
       (args->search_state->mode_threshold[mode_enum] * mul_fact) >>
       MODE_THRESH_QBITS;
 
@@ -5545,17 +5489,13 @@ static AOM_FORCE_INLINE int skip_inter_mode(AV1_COMP *cpi, MACROBLOCK *x,
   }
 
   if (sf->inter_sf.prune_compound_using_single_ref && comp_pred) {
-    // After we done with single reference modes, find the 2nd best RD
-    // for a reference frame. Only search compound modes that have a reference
-    // frame at least as good as the 2nd best.
-    if (!args->prune_cpd_using_sr_stats_ready &&
-        args->num_single_modes_processed == NUM_SINGLE_REF_MODES) {
+    if (!args->top_ref_ready) {
       find_top_ref(ref_frame_rd);
-      args->prune_cpd_using_sr_stats_ready = 1;
+      args->top_ref_ready = true;
     }
-    if (args->prune_cpd_using_sr_stats_ready &&
-        !in_single_ref_cutoff(ref_frame_rd, ref_frame, second_ref_frame))
+    if (!in_single_ref_cutoff(ref_frame_rd, ref_frame, second_ref_frame)) {
       return 1;
+    }
   }
 
   // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes
@@ -5564,14 +5504,13 @@ static AOM_FORCE_INLINE int skip_inter_mode(AV1_COMP *cpi, MACROBLOCK *x,
     return 1;
   }
 
-  if (sf->inter_sf.prune_ext_comp_using_neighbors && comp_pred) {
-    if (compound_skip_using_neighbor_refs(
-            xd, this_mode, ref_frames,
-            sf->inter_sf.prune_ext_comp_using_neighbors))
-      return 1;
+  if (comp_pred && (filter & REF_FILTER_EXT_COMP_SKIP) &&
+      this_mode != NEAREST_NEARESTMV && this_mode != NEAR_NEARMV &&
+      this_mode != NEW_NEWMV && this_mode != GLOBAL_GLOBALMV) {
+    return 1;
   }
 
-  if (sf->inter_sf.prune_comp_using_best_single_mode_ref && comp_pred) {
+  if (sf->inter_sf.prune_comp_using_best_single_mode_ref > 0 && comp_pred) {
     if (skip_compound_using_best_single_mode_ref(
             this_mode, ref_frames, args->search_state->best_single_mode,
             sf->inter_sf.prune_comp_using_best_single_mode_ref))
@@ -5579,10 +5518,8 @@ static AOM_FORCE_INLINE int skip_inter_mode(AV1_COMP *cpi, MACROBLOCK *x,
   }
 
   if (sf->inter_sf.prune_nearest_near_mv_using_refmv_weight && !comp_pred) {
-    const int8_t ref_frame_type = av1_ref_frame_type(ref_frames);
     if (skip_nearest_near_mv_using_refmv_weight(
-            x, this_mode, ref_frame_type,
-            args->search_state->best_mbmode.mode)) {
+            x, this_mode, ref_type, args->search_state->best_mbmode.mode)) {
       // Ensure the mode is pruned only when the current block has obtained a
       // valid inter mode.
       assert(is_inter_mode(args->search_state->best_mbmode.mode));
@@ -5590,14 +5527,10 @@ static AOM_FORCE_INLINE int skip_inter_mode(AV1_COMP *cpi, MACROBLOCK *x,
     }
   }
 
-  if (sf->rt_sf.prune_inter_modes_with_golden_ref &&
-      ref_frame == GOLDEN_FRAME && !comp_pred) {
-    const int subgop_size = AOMMIN(cpi->ppi->gf_group.size, FIXED_GF_INTERVAL);
-    if (cpi->rc.frames_since_golden > (subgop_size >> 2) &&
-        args->search_state->best_mbmode.ref_frame[0] != GOLDEN_FRAME) {
-      if ((bsize > BLOCK_16X16 && this_mode == NEWMV) || this_mode == NEARMV)
-        return 1;
-    }
+  if (args->golden_prune_eligible && ref_frame == GOLDEN_FRAME && !comp_pred &&
+      args->search_state->best_mbmode.ref_frame[0] != GOLDEN_FRAME) {
+    if ((bsize > BLOCK_16X16 && this_mode == NEWMV) || this_mode == NEARMV)
+      return 1;
   }
 
   return 0;
@@ -6285,8 +6218,18 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   const int *comp_inter_cost =
       mode_costs->comp_inter_cost[av1_get_reference_mode_context(xd)];
 
+  const CurrentFrame *const current_frame = &cm->current_frame;
+  const FRAME_UPDATE_TYPE update_type =
+      get_frame_update_type(&cpi->ppi->gf_group, cpi->gf_frame_index);
+  const bool comp_modes_allowed =
+      current_frame->reference_mode != SINGLE_REFERENCE &&
+      !(sf->inter_sf.skip_arf_compound && update_type == ARF_UPDATE) &&
+      is_comp_ref_allowed(bsize) && !frame_is_intra_only(cm) &&
+      !segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_REF_FRAME);
+
   InterModeSearchState search_state;
-  init_inter_mode_search_state(&search_state, cpi, x, bsize, best_rd_so_far);
+  init_inter_mode_search_state(&search_state, cpi, x, bsize, best_rd_so_far,
+                               comp_modes_allowed);
   INTERINTRA_MODE interintra_modes[REF_FRAMES] = {
     INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES,
     INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES
@@ -6450,15 +6393,30 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
     mode_thresh_mul_fact = mode_threshold_mul_factor[x->qindex];
   }
 
+  uint8_t ref_type_filter[REF_FRAMES + COMP_REFS];
+#if CONFIG_COLLECT_COMPONENT_TIMING
+  start_timing(cpi, skip_inter_mode_time);
+#endif
+  init_inter_mode_loop_filters(cpi, x, &mode_skip_mask, skip_ref_frame_mask,
+                               comp_modes_allowed, ref_type_filter);
+#if CONFIG_COLLECT_COMPONENT_TIMING
+  end_timing(cpi, skip_inter_mode_time);
+#endif
+
+  const int subgop_size = AOMMIN(cpi->ppi->gf_group.size, FIXED_GF_INTERVAL);
+  const bool golden_prune_eligible =
+      sf->rt_sf.prune_inter_modes_with_golden_ref &&
+      cpi->rc.frames_since_golden > (subgop_size >> 2);
+
   // Initialize arguments for mode loop speed features
   InterModeSFArgs sf_args = { &args.skip_motion_mode,
                               &mode_skip_mask,
                               &search_state,
-                              skip_ref_frame_mask,
+                              ref_type_filter,
                               0,
                               mode_thresh_mul_fact,
-                              0,
-                              0 };
+                              golden_prune_eligible,
+                              false };
   int64_t best_inter_yrd = INT64_MAX;
 
   // This is the main loop of this function. It loops over all possible inter
@@ -6473,15 +6431,17 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   // time, maybe we can modify av1_default_mode_order table.
   THR_MODES mode_start = THR_INTER_MODE_START;
   THR_MODES mode_end = THR_INTER_MODE_END;
-  const CurrentFrame *const current_frame = &cm->current_frame;
   if (current_frame->reference_mode == SINGLE_REFERENCE) {
     mode_start = SINGLE_REF_MODE_START;
     mode_end = SINGLE_REF_MODE_END;
   }
+  const THR_MODES loop_mode_end =
+      comp_modes_allowed ? mode_end : SINGLE_REF_MODE_END;
   init_comp_avg_est_rd(x, sf->inter_sf.skip_cmp_using_top_cmp_avg_est_rd_lvl);
   init_smooth_interintra_est_rd(
       x, sf->inter_sf.skip_interintra_using_top_smooth_rd_lvl);
-  for (THR_MODES midx = mode_start; midx < mode_end; ++midx) {
+  bool last_mode_skipped = true;
+  for (THR_MODES midx = mode_start; midx < loop_mode_end; ++midx) {
     // Get the actual prediction mode we are trying in this iteration
     const THR_MODES mode_enum = av1_default_mode_order[midx];
     const MODE_DEFINITION *mode_def = &av1_mode_defs[mode_enum];
@@ -6494,20 +6454,23 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
         ref_frame > INTRA_FRAME && second_ref_frame == NONE_FRAME;
     const int comp_pred = second_ref_frame > INTRA_FRAME;
 
-    txfm_info->skip_txfm = 0;
-    mbmi->skip_txfm = 0;
-    sf_args.num_single_modes_processed += is_single_pred;
 #if CONFIG_COLLECT_COMPONENT_TIMING
     start_timing(cpi, skip_inter_mode_time);
 #endif
     // Apply speed features to decide if this inter mode can be skipped
-    const int is_skip_inter_mode = skip_inter_mode(
-        cpi, x, bsize, ref_frame_rd, midx, &sf_args, is_low_temp_var);
+    const int is_skip_inter_mode =
+        skip_inter_mode(cpi, x, bsize, ref_frame_rd, mode_enum, mode_def,
+                        &sf_args, is_low_temp_var);
 #if CONFIG_COLLECT_COMPONENT_TIMING
     end_timing(cpi, skip_inter_mode_time);
 #endif
-    if (is_skip_inter_mode) continue;
-
+    if (is_skip_inter_mode) {
+      last_mode_skipped = true;
+      continue;
+    }
+    last_mode_skipped = false;
+    txfm_info->skip_txfm = 0;
+    mbmi->skip_txfm = 0;
     init_mbmi(mbmi, this_mode, ref_frames, cm);
     set_ref_ptrs(cm, xd, ref_frame, second_ref_frame);
 
@@ -6559,8 +6522,8 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
 #if CONFIG_COLLECT_COMPONENT_TIMING
     end_timing(cpi, handle_inter_mode_time);
 #endif
-    if (current_frame->reference_mode != SINGLE_REFERENCE) {
-      if (!args.skip_ifs &&
+    if (comp_modes_allowed) {
+      if (!args.skip_ifs && !sf->interp_sf.skip_interp_filter_search &&
           sf->inter_sf.prune_comp_search_by_single_result > 0 &&
           is_inter_singleref_mode(this_mode)) {
         collect_single_states(x, &search_state, mbmi);
@@ -6610,6 +6573,10 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
     /* keep record of best compound/single-only prediction */
     record_best_compound(cm->current_frame.reference_mode, &rd_stats, comp_pred,
                          x->rdmult, &search_state, compmode_cost);
+  }
+  if (last_mode_skipped || loop_mode_end < mode_end) {
+    txfm_info->skip_txfm = 0;
+    mbmi->skip_txfm = 0;
   }
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
