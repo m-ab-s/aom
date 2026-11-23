@@ -44,8 +44,7 @@ static __m256i yy256_load_extend_16_32(const void *p) {
 // x02 = [g+h f+g e+f e][c+d b+c a+b a]
 // x03 = [e+f e 0 0][a+b a 0 0]
 // x04 = [e->h e->g e->f e][a->d a->c a->b a]
-// s   = a->d
-// s01 = [a->d a->d a->d a->d]
+// s01 = [e->h e->h e->h e->h][a->d a->d a->d a->d]
 // s02 = [a->d a->d a->d a->d][0 0 0 0]
 // ret = [a->h a->g a->f a->e][a->d a->c a->b a]
 static __m256i scan_32(__m256i x) {
@@ -53,9 +52,8 @@ static __m256i scan_32(__m256i x) {
   const __m256i x02 = _mm256_add_epi32(x, x01);
   const __m256i x03 = _mm256_slli_si256(x02, 8);
   const __m256i x04 = _mm256_add_epi32(x02, x03);
-  const int32_t s = _mm256_extract_epi32(x04, 3);
-  const __m128i s01 = _mm_set1_epi32(s);
-  const __m256i s02 = _mm256_insertf128_si256(_mm256_setzero_si256(), s01, 1);
+  const __m256i s01 = _mm256_shuffle_epi32(x04, 0xff);
+  const __m256i s02 = _mm256_permute2x128_si256(s01, s01, 0x08);
   return _mm256_add_epi32(x04, s02);
 }
 
@@ -87,6 +85,7 @@ static void integral_images(const uint8_t *src, int src_stride, int width,
                             int height, int32_t *A, int32_t *B,
                             int buf_stride) {
   const __m256i zero = _mm256_setzero_si256();
+  const __m256i idx7 = _mm256_set1_epi32(7);
   // Write out the zero top row
   memset_zero_avx(A, &zero, (width + 8));
   memset_zero_avx(B, &zero, (width + 8));
@@ -110,19 +109,17 @@ static void integral_images(const uint8_t *src, int src_stride, int width,
       const __m256i sc1 = scan_32(x1);
       const __m256i sc2 = scan_32(x2);
 
-      const __m256i row1 =
-          _mm256_add_epi32(_mm256_add_epi32(sc1, above1), ldiff1);
-      const __m256i row2 =
-          _mm256_add_epi32(_mm256_add_epi32(sc2, above2), ldiff2);
+      const __m256i diff1 = _mm256_add_epi32(sc1, ldiff1);
+      const __m256i diff2 = _mm256_add_epi32(sc2, ldiff2);
+      const __m256i row1 = _mm256_add_epi32(diff1, above1);
+      const __m256i row2 = _mm256_add_epi32(diff2, above2);
 
       yy_store_256(B + ABj + (i + 1) * buf_stride, row1);
       yy_store_256(A + ABj + (i + 1) * buf_stride, row2);
 
-      // Calculate the new H - D.
-      ldiff1 = _mm256_set1_epi32(
-          _mm256_extract_epi32(_mm256_sub_epi32(row1, above1), 7));
-      ldiff2 = _mm256_set1_epi32(
-          _mm256_extract_epi32(_mm256_sub_epi32(row2, above2), 7));
+      // Calculate the new H - D (= sc + ldiff).
+      ldiff1 = _mm256_permutevar8x32_epi32(diff1, idx7);
+      ldiff2 = _mm256_permutevar8x32_epi32(diff2, idx7);
     }
   }
 }
@@ -134,6 +131,7 @@ static void integral_images_highbd(const uint16_t *src, int src_stride,
                                    int width, int height, int32_t *A,
                                    int32_t *B, int buf_stride) {
   const __m256i zero = _mm256_setzero_si256();
+  const __m256i idx7 = _mm256_set1_epi32(7);
   // Write out the zero top row
   memset_zero_avx(A, &zero, (width + 8));
   memset_zero_avx(B, &zero, (width + 8));
@@ -158,19 +156,17 @@ static void integral_images_highbd(const uint16_t *src, int src_stride,
       const __m256i sc1 = scan_32(x1);
       const __m256i sc2 = scan_32(x2);
 
-      const __m256i row1 =
-          _mm256_add_epi32(_mm256_add_epi32(sc1, above1), ldiff1);
-      const __m256i row2 =
-          _mm256_add_epi32(_mm256_add_epi32(sc2, above2), ldiff2);
+      const __m256i diff1 = _mm256_add_epi32(sc1, ldiff1);
+      const __m256i diff2 = _mm256_add_epi32(sc2, ldiff2);
+      const __m256i row1 = _mm256_add_epi32(diff1, above1);
+      const __m256i row2 = _mm256_add_epi32(diff2, above2);
 
       yy_store_256(B + ABj + (i + 1) * buf_stride, row1);
       yy_store_256(A + ABj + (i + 1) * buf_stride, row2);
 
-      // Calculate the new H - D.
-      ldiff1 = _mm256_set1_epi32(
-          _mm256_extract_epi32(_mm256_sub_epi32(row1, above1), 7));
-      ldiff2 = _mm256_set1_epi32(
-          _mm256_extract_epi32(_mm256_sub_epi32(row2, above2), 7));
+      // Calculate the new H - D (= sc + ldiff).
+      ldiff1 = _mm256_permutevar8x32_epi32(diff1, idx7);
+      ldiff2 = _mm256_permutevar8x32_epi32(diff2, idx7);
     }
   }
 }
@@ -645,8 +641,10 @@ int av1_apply_selfguided_restoration_avx2(const uint8_t *dat8, int width,
   int xq[2];
   av1_decode_xq(xqd, xq, params);
 
-  __m256i xq0 = _mm256_set1_epi32(xq[0]);
-  __m256i xq1 = _mm256_set1_epi32(xq[1]);
+  const __m256i xq0 = _mm256_set1_epi32(xq[0]);
+  const __m256i xq1 = _mm256_set1_epi32(xq[1]);
+  const __m256i rounding = round_for_shift(SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
+  const __m256i max = _mm256_set1_epi16((int16_t)((1 << bit_depth) - 1));
 
   for (int i = 0; i < height; ++i) {
     // Calculate output in batches of 16 pixels
@@ -690,8 +688,6 @@ int av1_apply_selfguided_restoration_avx2(const uint8_t *dat8, int width,
         v_1 = _mm256_add_epi32(v_1, _mm256_mullo_epi32(xq1, f2_1));
       }
 
-      const __m256i rounding =
-          round_for_shift(SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
       const __m256i w_0 = _mm256_srai_epi32(
           _mm256_add_epi32(v_0, rounding), SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
       const __m256i w_1 = _mm256_srai_epi32(
@@ -703,7 +699,6 @@ int av1_apply_selfguided_restoration_avx2(const uint8_t *dat8, int width,
         // so we use a permute function to correct this
         const __m256i tmp = _mm256_packus_epi32(w_0, w_1);
         const __m256i tmp2 = _mm256_permute4x64_epi64(tmp, 0xd8);
-        const __m256i max = _mm256_set1_epi16((1 << bit_depth) - 1);
         const __m256i res = _mm256_min_epi16(tmp2, max);
         yy_storeu_256(CONVERT_TO_SHORTPTR(dst8 + m), res);
       } else {
