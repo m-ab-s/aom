@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 #include <arm_neon.h>
+#include <assert.h>
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
@@ -34,11 +35,6 @@ static inline uint8x8_t vldh_dup_u8(const uint8_t *ptr) {
 // Store half of a vector.
 static inline void vsth_u16(uint16_t *ptr, uint16x4_t val) {
   vst1_lane_u32((uint32_t *)ptr, vreinterpret_u32_u16(val), 0);
-}
-
-// Store half of a vector.
-static inline void vsth_u8(uint8_t *ptr, uint8x8_t val) {
-  vst1_lane_u32((uint32_t *)ptr, vreinterpret_u32_u8(val), 0);
 }
 
 static void cfl_luma_subsampling_420_lbd_neon(const uint8_t *input,
@@ -351,6 +347,94 @@ static inline void subtract_average_neon(const uint16_t *src, int16_t *dst,
 
 CFL_SUB_AVG_FN(neon)
 
+// For 8-bit LBD, |ac_q3| <= 255 * 8 = 2040 (up to 2047 in unit tests) and
+// |alpha_q3| <= 16, so |prod| <= 32752 and prod + (prod >> 15) stays in
+// [-32753, 32752], fitting in int16_t without overflow and matching
+// get_scaled_luma_q0() bit-for-bit.
+static inline int16x8_t predict_lbd_scale_q0(int16x8_t ac_q3, int16_t alpha_q3,
+                                             int16x8_t dc) {
+  const int16x8_t prod = vmulq_n_s16(ac_q3, alpha_q3);
+  const int16x8_t biased = vsraq_n_s16(prod, prod, 15);
+  return vrsraq_n_s16(dc, biased, 6);
+}
+
+static inline uint8x8_t predict_lbd_w4x2(const int16_t *pred_buf_q3,
+                                         int16_t alpha_q3, int16x8_t dc) {
+  const int16x8_t ac_q3 =
+      vcombine_s16(vld1_s16(pred_buf_q3), vld1_s16(pred_buf_q3 + CFL_BUF_LINE));
+  return vqmovun_s16(predict_lbd_scale_q0(ac_q3, alpha_q3, dc));
+}
+
+static inline uint8x8_t predict_lbd_w8(const int16_t *pred_buf_q3,
+                                       int16_t alpha_q3, int16x8_t dc) {
+  const int16x8_t ac_q3 = vld1q_s16(pred_buf_q3);
+  return vqmovun_s16(predict_lbd_scale_q0(ac_q3, alpha_q3, dc));
+}
+
+static inline uint8x16_t predict_lbd_w16(const int16_t *pred_buf_q3,
+                                         int16_t alpha_q3, int16x8_t dc) {
+  const int16x8x2_t ac_q3 = vld1q_s16_x2(pred_buf_q3);
+  const int16x8_t p0 = predict_lbd_scale_q0(ac_q3.val[0], alpha_q3, dc);
+  const int16x8_t p1 = predict_lbd_scale_q0(ac_q3.val[1], alpha_q3, dc);
+#if AOM_ARCH_AARCH64
+  return vqmovun_high_s16(vqmovun_s16(p0), p1);
+#else
+  return vcombine_u8(vqmovun_s16(p0), vqmovun_s16(p1));
+#endif
+}
+
+static inline void predict_lbd_w32(const int16_t *pred_buf_q3, int16_t alpha_q3,
+                                   int16x8_t dc, uint8_t *dst) {
+  const int16x8x4_t ac_q3 = vld1q_s16_x4(pred_buf_q3);
+  const int16x8_t s0 = predict_lbd_scale_q0(ac_q3.val[0], alpha_q3, dc);
+  const int16x8_t s1 = predict_lbd_scale_q0(ac_q3.val[1], alpha_q3, dc);
+  const int16x8_t s2 = predict_lbd_scale_q0(ac_q3.val[2], alpha_q3, dc);
+  const int16x8_t s3 = predict_lbd_scale_q0(ac_q3.val[3], alpha_q3, dc);
+#if AOM_ARCH_AARCH64
+  const uint8x16_t p0 = vqmovun_high_s16(vqmovun_s16(s0), s1);
+  const uint8x16_t p1 = vqmovun_high_s16(vqmovun_s16(s2), s3);
+#else
+  const uint8x16_t p0 = vcombine_u8(vqmovun_s16(s0), vqmovun_s16(s1));
+  const uint8x16_t p1 = vcombine_u8(vqmovun_s16(s2), vqmovun_s16(s3));
+#endif
+  vst1q_u8(dst, p0);
+  vst1q_u8(dst + 16, p1);
+}
+
+static inline void cfl_predict_lbd_neon(const int16_t *pred_buf_q3,
+                                        uint8_t *dst, int dst_stride,
+                                        int alpha_q3, int width, int height) {
+  assert(width == 4 || width == 8 || width == 16 || width == 32);
+  assert(height >= 4 && height <= 32 && (height & 3) == 0);
+  assert(alpha_q3 >= -16 && alpha_q3 <= 16);
+  const int16x8_t dc = vdupq_n_s16(*dst);
+  const int16_t alpha_s16 = (int16_t)alpha_q3;
+  if (width == 4) {
+    do {
+      const uint8x8_t pred = predict_lbd_w4x2(pred_buf_q3, alpha_s16, dc);
+      store_u8x4_strided_x2(dst, dst_stride, pred);
+      pred_buf_q3 += 2 * CFL_BUF_LINE;
+      dst += 2 * dst_stride;
+      height -= 2;
+    } while (height != 0);
+  } else {
+    do {
+      if (width == 8) {
+        vst1_u8(dst, predict_lbd_w8(pred_buf_q3, alpha_s16, dc));
+      } else if (width == 16) {
+        vst1q_u8(dst, predict_lbd_w16(pred_buf_q3, alpha_s16, dc));
+      } else {
+        predict_lbd_w32(pred_buf_q3, alpha_s16, dc, dst);
+      }
+      pred_buf_q3 += CFL_BUF_LINE;
+      dst += dst_stride;
+    } while (--height != 0);
+  }
+}
+
+CFL_PREDICT_FN(neon, lbd)
+
+#if CONFIG_AV1_HIGHBITDEPTH
 // Saturating negate 16-bit integers in a when the corresponding signed 16-bit
 // integer in b is negative.
 // Notes:
@@ -437,50 +521,6 @@ static inline int16x8x4_t predict_w32(const int16_t *pred_buf_q3,
   return result;
 }
 
-static inline void cfl_predict_lbd_neon(const int16_t *pred_buf_q3,
-                                        uint8_t *dst, int dst_stride,
-                                        int alpha_q3, int width, int height) {
-  const int16_t abs_alpha_q12 = abs(alpha_q3) << 9;
-  const int16_t *const end = pred_buf_q3 + height * CFL_BUF_LINE;
-  if (width == 4) {
-    const int16x4_t alpha_sign = vdup_n_s16(alpha_q3);
-    const int16x4_t dc = vdup_n_s16(*dst);
-    do {
-      const int16x4_t pred =
-          predict_w4(pred_buf_q3, alpha_sign, abs_alpha_q12, dc);
-      vsth_u8(dst, vqmovun_s16(vcombine_s16(pred, pred)));
-      dst += dst_stride;
-    } while ((pred_buf_q3 += CFL_BUF_LINE) < end);
-  } else {
-    const int16x8_t alpha_sign = vdupq_n_s16(alpha_q3);
-    const int16x8_t dc = vdupq_n_s16(*dst);
-    do {
-      if (width == 8) {
-        vst1_u8(dst, vqmovun_s16(predict_w8(pred_buf_q3, alpha_sign,
-                                            abs_alpha_q12, dc)));
-      } else if (width == 16) {
-        const int16x8x2_t pred =
-            predict_w16(pred_buf_q3, alpha_sign, abs_alpha_q12, dc);
-        const uint8x8x2_t predun = { { vqmovun_s16(pred.val[0]),
-                                       vqmovun_s16(pred.val[1]) } };
-        vst1_u8_x2(dst, predun);
-      } else {
-        const int16x8x4_t pred =
-            predict_w32(pred_buf_q3, alpha_sign, abs_alpha_q12, dc);
-        const uint8x8x4_t predun = {
-          { vqmovun_s16(pred.val[0]), vqmovun_s16(pred.val[1]),
-            vqmovun_s16(pred.val[2]), vqmovun_s16(pred.val[3]) }
-        };
-        vst1_u8_x4(dst, predun);
-      }
-      dst += dst_stride;
-    } while ((pred_buf_q3 += CFL_BUF_LINE) < end);
-  }
-}
-
-CFL_PREDICT_FN(neon, lbd)
-
-#if CONFIG_AV1_HIGHBITDEPTH
 static inline uint16x4_t clamp_s16(int16x4_t a, int16x4_t max) {
   return vreinterpret_u16_s16(vmax_s16(vmin_s16(a, max), vdup_n_s16(0)));
 }

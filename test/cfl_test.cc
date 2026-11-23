@@ -473,6 +473,73 @@ TEST(CFLPredictCTest, PredictReadsOnlyFirstDcPixelTest) {
   }
 }
 
+TEST_P(CFLPredictTest, PredictSignedAndStrideTest) {
+  constexpr int kMaxStride = 64;
+  constexpr int kGuard = 16;
+  constexpr uint8_t kCanary = 0xa5;
+  DECLARE_ALIGNED(32, uint8_t, dst_buf[kMaxStride * CFL_BUF_LINE + 2 * kGuard]);
+  DECLARE_ALIGNED(32, uint8_t, ref_buf[kMaxStride * CFL_BUF_LINE + 2 * kGuard]);
+  const int strides[] = { width, kMaxStride };
+
+  // Test extreme signed ac_q3 in [-2040, 2040], alpha_q3 in [-16, 16], and
+  // both negative and positive saturation across non-CFL_BUF_LINE strides.
+  const int16_t extreme_ac[] = { -2040, -2039, -1025, -33,  -32,  -1,  0,
+                                 1,     31,    32,    1025, 2039, 2040 };
+  const int extreme_alphas[] = { -16, -15, -7, -1, 0, 1, 7, 15, 16 };
+  const uint8_t extreme_dcs[] = { 0, 1, 128, 254, 255 };
+
+  for (int stride : strides) {
+    const int buf_bytes = stride * height;
+    for (int alpha : extreme_alphas) {
+      for (uint8_t dc_val : extreme_dcs) {
+        memset(dst_buf, kCanary, sizeof(dst_buf));
+        memset(ref_buf, kCanary, sizeof(ref_buf));
+        uint8_t *const dst = dst_buf + kGuard;
+        uint8_t *const ref = ref_buf + kGuard;
+        for (int j = 0; j < height; ++j) {
+          for (int i = 0; i < width; ++i) {
+            const int16_t ac =
+                extreme_ac[(j * width + i) %
+                           static_cast<int>(sizeof(extreme_ac) /
+                                            sizeof(extreme_ac[0]))];
+            sub_luma_pels[j * CFL_BUF_LINE + i] = ac;
+            sub_luma_pels_ref[j * CFL_BUF_LINE + i] = ac;
+            dst[j * stride + i] = dc_val;
+            ref[j * stride + i] = dc_val;
+          }
+        }
+        predict(sub_luma_pels, dst, stride, alpha);
+        predict_ref(sub_luma_pels_ref, ref, stride, alpha);
+        ASSERT_EQ(memcmp(dst_buf, ref_buf, buf_bytes + 2 * kGuard), 0)
+            << width << "x" << height << " stride=" << stride
+            << " alpha=" << alpha << " dc=" << static_cast<int>(dc_val);
+      }
+    }
+
+    for (int it = 0; it < NUM_ITERATIONS; ++it) {
+      const int alpha = this->rnd(33) - 16;
+      const uint8_t dc_val = this->rnd.Rand8();
+      memset(dst_buf, kCanary, sizeof(dst_buf));
+      memset(ref_buf, kCanary, sizeof(ref_buf));
+      uint8_t *const dst = dst_buf + kGuard;
+      uint8_t *const ref = ref_buf + kGuard;
+      for (int j = 0; j < height; ++j) {
+        for (int i = 0; i < width; ++i) {
+          const int16_t ac = static_cast<int16_t>(this->rnd(4081) - 2040);
+          sub_luma_pels[j * CFL_BUF_LINE + i] = ac;
+          sub_luma_pels_ref[j * CFL_BUF_LINE + i] = ac;
+          dst[j * stride + i] = dc_val;
+          ref[j * stride + i] = dc_val;
+        }
+      }
+      predict(sub_luma_pels, dst, stride, alpha);
+      predict_ref(sub_luma_pels_ref, ref, stride, alpha);
+      ASSERT_EQ(memcmp(dst_buf, ref_buf, buf_bytes + 2 * kGuard), 0)
+          << width << "x" << height << " stride=" << stride << " it=" << it;
+    }
+  }
+}
+
 TEST_P(CFLPredictTest, DISABLED_PredictSpeedTest) {
   aom_usec_timer ref_timer;
   aom_usec_timer timer;
