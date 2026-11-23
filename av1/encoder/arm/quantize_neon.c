@@ -17,6 +17,7 @@
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/arm/mem_neon.h"
 #include "aom_dsp/arm/sum_neon.h"
 #include "aom_mem/aom_mem.h"
@@ -1472,16 +1473,95 @@ static AOM_FORCE_INLINE int16x8_t quantize_fp_qm_8_neon(
   return v_eobmax;
 }
 
-void av1_quantize_fp_qm_neon(const tran_low_t *coeff_ptr, intptr_t n_coeffs,
-                             const int16_t *round_ptr, const int16_t *quant_ptr,
-                             tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr,
-                             const int16_t *dequant_ptr, uint16_t *eob_ptr,
-                             const int16_t *scan, const int16_t *iscan,
-                             const qm_val_t *qm_ptr, const qm_val_t *iqm_ptr,
-                             int log_scale) {
-  (void)scan;
-  assert(qm_ptr != NULL && iqm_ptr != NULL);
-  assert(n_coeffs >= 16 && (n_coeffs & 7) == 0);
+static AOM_FORCE_INLINE int16x8_t quantize_fp_qm_0_8_neon(
+    const tran_low_t *coeff_ptr, const int16_t *iscan_ptr,
+    const qm_val_t *qm_ptr, const qm_val_t *iqm_ptr, tran_low_t *qcoeff_ptr,
+    tran_low_t *dqcoeff_ptr, int32x4_t v_thr0, int32x4_t v_thr1,
+    int16x8_t v_round, int32x4_t v_quant0, int32x4_t v_quant1,
+    int16x4_t v_dequant0, int16x8_t v_eobmax, int is_dc) {
+  const int32x4_t v_c0 = vld1q_s32(coeff_ptr);
+  const int32x4_t v_c1 = vld1q_s32(coeff_ptr + 4);
+  const int16x4_t v_abs0 = vqmovn_s32(vqabsq_s32(v_c0));
+  const int16x4_t v_abs1 = vqmovn_s32(vqabsq_s32(v_c1));
+  const int16x8_t v_wt = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(qm_ptr)));
+  const int32x4_t v_prod0 = vmull_s16(v_abs0, vget_low_s16(v_wt));
+  const int32x4_t v_prod1 = vmull_s16(v_abs1, vget_high_s16(v_wt));
+  const uint32x4_t v_mask0 = vcgeq_s32(v_prod0, v_thr0);
+  const uint32x4_t v_mask1 = vcgeq_s32(v_prod1, v_thr1);
+
+  if (mask_any_nonzero_u32(v_mask0, v_mask1)) {
+    const int32x4_t v_zero = vdupq_n_s32(0);
+    const int16x8_t v_abs = vcombine_s16(v_abs0, v_abs1);
+#if AOM_ARCH_AARCH64
+    const uint16x8_t v_mask16 = vuzp1q_u16(vreinterpretq_u16_u32(v_mask0),
+                                           vreinterpretq_u16_u32(v_mask1));
+#else
+    const uint16x8_t v_mask16 =
+        vcombine_u16(vmovn_u32(v_mask0), vmovn_u32(v_mask1));
+#endif
+    const int32x4_t v_sign0 = vshrq_n_s32(v_c0, 31);
+    const int32x4_t v_sign1 = vshrq_n_s32(v_c1, 31);
+    const int16x8_t v_tmp =
+        vandq_s16(vqaddq_s16(v_abs, v_round), vreinterpretq_s16_u16(v_mask16));
+    const int32x4_t v_tmp_wt0 =
+        vmull_s16(vget_low_s16(v_tmp), vget_low_s16(v_wt));
+#if AOM_ARCH_AARCH64
+    const int32x4_t v_tmp_wt1 = vmull_high_s16(v_tmp, v_wt);
+#else
+    const int32x4_t v_tmp_wt1 =
+        vmull_s16(vget_high_s16(v_tmp), vget_high_s16(v_wt));
+#endif
+    const int32x4_t v_abs_q0 =
+        vshrq_n_s32(vqdmulhq_s32(v_tmp_wt0, v_quant0), AOM_QM_BITS);
+    const int32x4_t v_abs_q1 =
+        vshrq_n_s32(vqdmulhq_s32(v_tmp_wt1, v_quant1), AOM_QM_BITS);
+
+    const int16x8_t v_iwt = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(iqm_ptr)));
+    const int32x4_t v_dq0 =
+        vrshrq_n_s32(is_dc ? vmull_s16(v_dequant0, vget_low_s16(v_iwt))
+                           : vmull_lane_s16(vget_low_s16(v_iwt), v_dequant0, 1),
+                     AOM_QM_BITS);
+#if AOM_ARCH_AARCH64
+    const int32x4_t v_dq1 =
+        vrshrq_n_s32(vmull_high_lane_s16(v_iwt, v_dequant0, 1), AOM_QM_BITS);
+#else
+    const int32x4_t v_dq1 = vrshrq_n_s32(
+        vmull_lane_s16(vget_high_s16(v_iwt), v_dequant0, 1), AOM_QM_BITS);
+#endif
+    const int32x4_t v_q0 = vsubq_s32(veorq_s32(v_abs_q0, v_sign0), v_sign0);
+    const int32x4_t v_q1 = vsubq_s32(veorq_s32(v_abs_q1, v_sign1), v_sign1);
+    const int32x4_t v_dq_out0 = vmulq_s32(v_q0, v_dq0);
+    const int32x4_t v_dq_out1 = vmulq_s32(v_q1, v_dq1);
+    vst1q_s32(qcoeff_ptr, v_q0);
+    vst1q_s32(qcoeff_ptr + 4, v_q1);
+    vst1q_s32(dqcoeff_ptr, v_dq_out0);
+    vst1q_s32(dqcoeff_ptr + 4, v_dq_out1);
+
+    const uint32x4_t v_z0 = vcleq_s32(v_abs_q0, v_zero);
+    const uint32x4_t v_z1 = vcleq_s32(v_abs_q1, v_zero);
+#if AOM_ARCH_AARCH64
+    const uint16x8_t v_zmask =
+        vuzp1q_u16(vreinterpretq_u16_u32(v_z0), vreinterpretq_u16_u32(v_z1));
+#else
+    const uint16x8_t v_zmask = vcombine_u16(vmovn_u32(v_z0), vmovn_u32(v_z1));
+#endif
+    const int16x8_t v_nz_iscan =
+        vorrq_s16(vld1q_s16(iscan_ptr), vreinterpretq_s16_u16(v_zmask));
+    return is_dc ? v_nz_iscan : vmaxq_s16(v_eobmax, v_nz_iscan);
+  }
+  store_zero_8_tran_low(qcoeff_ptr);
+  store_zero_8_tran_low(dqcoeff_ptr);
+  return is_dc ? vdupq_n_s16(-1) : v_eobmax;
+}
+
+// Keep the log_scale > 0 32-bit path out of line to avoid inflating the
+// log_scale == 0 path.
+static AOM_NOINLINE void quantize_fp_qm_scaled_neon(
+    const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int16_t *round_ptr,
+    const int16_t *quant_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr,
+    const int16_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *iscan,
+    const qm_val_t *qm_ptr, const qm_val_t *iqm_ptr, int log_scale) {
+  assert(log_scale == 1 || log_scale == 2);
   const int thr_shift = AOM_QM_BITS - (1 + log_scale);
   const int32x4_t v_thr_ac = vdupq_n_s32((int32_t)dequant_ptr[1] << thr_shift);
   const int32x4_t v_thr0 =
@@ -1490,10 +1570,9 @@ void av1_quantize_fp_qm_neon(const tran_low_t *coeff_ptr, intptr_t n_coeffs,
       vdupq_n_s32(ROUND_POWER_OF_TWO(round_ptr[1], log_scale));
   const int32x4_t v_round0 = vsetq_lane_s32(
       ROUND_POWER_OF_TWO(round_ptr[0], log_scale), v_round_ac, 0);
-  const int32x4_t v_quant_ac =
-      vdupq_n_s32((int32_t)((uint32_t)quant_ptr[1] << 15));
+  const int32x4_t v_quant_ac = vdupq_n_s32((int32_t)quant_ptr[1] * (1 << 15));
   const int32x4_t v_quant0 =
-      vsetq_lane_s32((int32_t)((uint32_t)quant_ptr[0] << 15), v_quant_ac, 0);
+      vsetq_lane_s32((int32_t)quant_ptr[0] * (1 << 15), v_quant_ac, 0);
   const int32x4_t v_dequant_ac = vdupq_n_s32(dequant_ptr[1]);
   const int32x4_t v_dequant0 = vsetq_lane_s32(dequant_ptr[0], v_dequant_ac, 0);
   const int32x4_t v_log_scale = vdupq_n_s32(log_scale);
@@ -1512,6 +1591,51 @@ void av1_quantize_fp_qm_neon(const tran_low_t *coeff_ptr, intptr_t n_coeffs,
         dqcoeff_ptr + i, v_thr_ac, v_thr_ac, v_round_ac, v_round_ac, v_quant_ac,
         v_quant_ac, v_dequant_ac, v_dequant_ac, v_log_scale, v_neg_log_scale,
         v_eobmax);
+    i += 8;
+  } while (i != n_coeffs);
+  *eob_ptr = get_max_eob(v_eobmax);
+}
+
+void av1_quantize_fp_qm_neon(const tran_low_t *coeff_ptr, intptr_t n_coeffs,
+                             const int16_t *round_ptr, const int16_t *quant_ptr,
+                             tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr,
+                             const int16_t *dequant_ptr, uint16_t *eob_ptr,
+                             const int16_t *scan, const int16_t *iscan,
+                             const qm_val_t *qm_ptr, const qm_val_t *iqm_ptr,
+                             int log_scale) {
+  (void)scan;
+  assert(qm_ptr != NULL && iqm_ptr != NULL);
+  assert(n_coeffs >= 16 && (n_coeffs & 7) == 0);
+  assert(log_scale >= 0 && log_scale <= 2);
+  if (log_scale != 0) {
+    quantize_fp_qm_scaled_neon(coeff_ptr, n_coeffs, round_ptr, quant_ptr,
+                               qcoeff_ptr, dqcoeff_ptr, dequant_ptr, eob_ptr,
+                               iscan, qm_ptr, iqm_ptr, log_scale);
+    return;
+  }
+  const int32x4_t v_thr_ac =
+      vdupq_n_s32((int32_t)dequant_ptr[1] << (AOM_QM_BITS - 1));
+  const int32x4_t v_thr0 =
+      vsetq_lane_s32((int32_t)dequant_ptr[0] << (AOM_QM_BITS - 1), v_thr_ac, 0);
+  const int16x8_t v_round_ac = vdupq_n_s16(round_ptr[1]);
+  const int16x8_t v_round0 = vsetq_lane_s16(round_ptr[0], v_round_ac, 0);
+  const int32x4_t v_quant_ac = vdupq_n_s32((int32_t)quant_ptr[1] * (1 << 15));
+  const int32x4_t v_quant0 =
+      vsetq_lane_s32((int32_t)quant_ptr[0] * (1 << 15), v_quant_ac, 0);
+  const int16x4_t v_dequant0 =
+      vset_lane_s16(dequant_ptr[0], vdup_n_s16(dequant_ptr[1]), 0);
+
+  int16x8_t v_eobmax = quantize_fp_qm_0_8_neon(
+      coeff_ptr, iscan, qm_ptr, iqm_ptr, qcoeff_ptr, dqcoeff_ptr, v_thr0,
+      v_thr_ac, v_round0, v_quant0, v_quant_ac, v_dequant0, vdupq_n_s16(-1),
+      /*is_dc=*/1);
+
+  intptr_t i = 8;
+  do {
+    v_eobmax = quantize_fp_qm_0_8_neon(
+        coeff_ptr + i, iscan + i, qm_ptr + i, iqm_ptr + i, qcoeff_ptr + i,
+        dqcoeff_ptr + i, v_thr_ac, v_thr_ac, v_round_ac, v_quant_ac, v_quant_ac,
+        v_dequant0, v_eobmax, /*is_dc=*/0);
     i += 8;
   } while (i != n_coeffs);
   *eob_ptr = get_max_eob(v_eobmax);
