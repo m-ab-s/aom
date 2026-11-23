@@ -11,10 +11,12 @@
 
 #include <arm_neon.h>
 #include <assert.h>
+#include <stddef.h>
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/arm/mem_neon.h"
 #include "aom_dsp/arm/sum_neon.h"
 #include "av1/common/cdef_block.h"
@@ -502,6 +504,7 @@ static inline void secondary_filter(uint16x8_t s, const uint16x8_t tap[8],
   *sum = vmlaq_n_s16(*sum, far_sum, sec_taps[1]);
 }
 
+#if !(AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN)
 void cdef_filter_8_0_neon(void *dest, int dstride, const uint16_t *in,
                           int pri_strength, int sec_strength, int dir,
                           int pri_damping, int sec_damping, int coeff_shift,
@@ -930,6 +933,977 @@ void cdef_filter_8_2_neon(void *dest, int dstride, const uint16_t *in,
     } while (h != 0);
   }
 }
+
+#else  // AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN
+
+static_assert(CDEF_VERY_LARGE == 0x4000, "");
+
+// 16-pixel 8-bit constrain:
+// sign(p - s) * min(|p - s|, max(0, threshold - (|p - s| >> damping))).
+// p_lo holds the low bytes of 16 uint16_t taps ([0..255], or 0x00 for
+// CDEF_VERY_LARGE == 0x4000) and p_hi holds their high bytes (0x00 for valid
+// 8-bit pixels, 0x40 for CDEF_VERY_LARGE). For threshold <= 63 and
+// damping <= 7, ORing p_hi makes shifted >= 64 > threshold on border lanes so
+// vqsubq_u8 saturates to 0, while valid lanes yield result in [-63, 63].
+static inline int8x16_t constrain8(uint8x16_t p_lo, uint8x16_t p_hi,
+                                   uint8x16_t s_lo, uint8x16_t threshold,
+                                   int8x16_t neg_damping) {
+  const uint8x16_t diff = vabdq_u8(p_lo, s_lo);
+  const uint8x16_t shifted = vorrq_u8(vshlq_u8(diff, neg_damping), p_hi);
+  const uint8x16_t s = vqsubq_u8(threshold, shifted);
+  const int8x16_t clip = vreinterpretq_s8_u8(vminq_u8(diff, s));
+  const int8x16_t mask = vreinterpretq_s8_u8(vcltq_u8(p_lo, s_lo));
+  return vsubq_s8(veorq_s8(clip, mask), mask);
+}
+
+static inline int8x16_t constrain8_interior(uint8x16_t p, uint8x16_t s,
+                                            uint8x16_t threshold,
+                                            int8x16_t neg_damping) {
+  const uint8x16_t diff = vabdq_u8(p, s);
+  const uint8x16_t clamped = vqsubq_u8(threshold, vshlq_u8(diff, neg_damping));
+  const int8x16_t clip = vreinterpretq_s8_u8(vminq_u8(diff, clamped));
+  const int8x16_t mask = vreinterpretq_s8_u8(vcltq_u8(p, s));
+  return vsubq_s8(veorq_s8(clip, mask), mask);
+}
+
+// Build a 32-entry lookup table for constrain8_interior when
+// (strength << adj_damping) <= 32. Out-of-range indices (>= 32) return 0 via
+// vqtbl2q_u8, matching constrain(diff) == 0 for all diff >= 32.
+static inline uint8x16x2_t build_constrain_lut32(int strength, int adj_damp) {
+  static const uint8_t kRamp32[32] = { 0,  1,  2,  3,  4,  5,  6,  7,
+                                       8,  9,  10, 11, 12, 13, 14, 15,
+                                       16, 17, 18, 19, 20, 21, 22, 23,
+                                       24, 25, 26, 27, 28, 29, 30, 31 };
+  const uint8x16_t thr = vdupq_n_u8((uint8_t)strength);
+  const int8x16_t nd = vdupq_n_s8((int8_t)(-adj_damp));
+  const uint8x16_t r0 = vld1q_u8(kRamp32);
+  const uint8x16_t r1 = vld1q_u8(kRamp32 + 16);
+  const uint8x16x2_t lut = { {
+      vminq_u8(r0, vqsubq_u8(thr, vshlq_u8(r0, nd))),
+      vminq_u8(r1, vqsubq_u8(thr, vshlq_u8(r1, nd))),
+  } };
+  return lut;
+}
+
+static inline int8x16_t constrain8_tbl32(uint8x16_t p, uint8x16_t s,
+                                         uint8x16x2_t lut) {
+  const uint8x16_t diff = vabdq_u8(p, s);
+  const int8x16_t clip = vreinterpretq_s8_u8(vqtbl2q_u8(lut, diff));
+  const int8x16_t mask = vreinterpretq_s8_u8(vcltq_u8(p, s));
+  return vsubq_s8(veorq_s8(clip, mask), mask);
+}
+
+static inline int8x16_t load_constrain_pair_minmax_8x2(
+    const uint16_t *p_pos, const uint16_t *p_neg, uint8x16_t s_lo,
+    uint8x16_t threshold, int8x16_t neg_damping, uint16x8_t *min0,
+    uint16x8_t *min1, uint8x16_t *max_u8) {
+  const uint16x8_t a0 = vld1q_u16(p_pos);
+  const uint16x8_t a1 = vld1q_u16(p_pos + CDEF_BSTRIDE);
+  const uint16x8_t b0 = vld1q_u16(p_neg);
+  const uint16x8_t b1 = vld1q_u16(p_neg + CDEF_BSTRIDE);
+  *min0 = vminq_u16(*min0, vminq_u16(a0, b0));
+  *min1 = vminq_u16(*min1, vminq_u16(a1, b1));
+  const uint8x16_t a_lo =
+      vuzp1q_u8(vreinterpretq_u8_u16(a0), vreinterpretq_u8_u16(a1));
+  const uint8x16_t a_hi =
+      vuzp2q_u8(vreinterpretq_u8_u16(a0), vreinterpretq_u8_u16(a1));
+  const uint8x16_t b_lo =
+      vuzp1q_u8(vreinterpretq_u8_u16(b0), vreinterpretq_u8_u16(b1));
+  const uint8x16_t b_hi =
+      vuzp2q_u8(vreinterpretq_u8_u16(b0), vreinterpretq_u8_u16(b1));
+  *max_u8 = vmaxq_u8(*max_u8, vmaxq_u8(a_lo, b_lo));
+  return vaddq_s8(constrain8(a_lo, a_hi, s_lo, threshold, neg_damping),
+                  constrain8(b_lo, b_hi, s_lo, threshold, neg_damping));
+}
+
+static inline int8x16_t load_constrain_pair_minmax_4x4(
+    const uint16_t *p_pos, const uint16_t *p_neg, uint8x16_t s_lo,
+    uint8x16_t threshold, int8x16_t neg_damping, uint16x8_t *min0,
+    uint16x8_t *min1, uint8x16_t *max_u8) {
+  uint16x8_t a0, a1, b0, b1;
+  load_unaligned_u16_4x4(p_pos, CDEF_BSTRIDE, &a0, &a1);
+  load_unaligned_u16_4x4(p_neg, CDEF_BSTRIDE, &b0, &b1);
+  *min0 = vminq_u16(*min0, vminq_u16(a0, b0));
+  *min1 = vminq_u16(*min1, vminq_u16(a1, b1));
+  const uint8x16_t a_lo =
+      vuzp1q_u8(vreinterpretq_u8_u16(a0), vreinterpretq_u8_u16(a1));
+  const uint8x16_t a_hi =
+      vuzp2q_u8(vreinterpretq_u8_u16(a0), vreinterpretq_u8_u16(a1));
+  const uint8x16_t b_lo =
+      vuzp1q_u8(vreinterpretq_u8_u16(b0), vreinterpretq_u8_u16(b1));
+  const uint8x16_t b_hi =
+      vuzp2q_u8(vreinterpretq_u8_u16(b0), vreinterpretq_u8_u16(b1));
+  *max_u8 = vmaxq_u8(*max_u8, vmaxq_u8(a_lo, b_lo));
+  return vaddq_s8(constrain8(a_lo, a_hi, s_lo, threshold, neg_damping),
+                  constrain8(b_lo, b_hi, s_lo, threshold, neg_damping));
+}
+
+static inline int8x16_t load_constrain_pair_8x2(const uint16_t *p_pos,
+                                                const uint16_t *p_neg,
+                                                uint8x16_t s_lo,
+                                                uint8x16_t threshold,
+                                                int8x16_t neg_damping) {
+  const uint8x16_t a0 = vreinterpretq_u8_u16(vld1q_u16(p_pos));
+  const uint8x16_t a1 = vreinterpretq_u8_u16(vld1q_u16(p_pos + CDEF_BSTRIDE));
+  const uint8x16_t b0 = vreinterpretq_u8_u16(vld1q_u16(p_neg));
+  const uint8x16_t b1 = vreinterpretq_u8_u16(vld1q_u16(p_neg + CDEF_BSTRIDE));
+  const uint8x16_t a_lo = vuzp1q_u8(a0, a1);
+  const uint8x16_t a_hi = vuzp2q_u8(a0, a1);
+  const uint8x16_t b_lo = vuzp1q_u8(b0, b1);
+  const uint8x16_t b_hi = vuzp2q_u8(b0, b1);
+  return vaddq_s8(constrain8(a_lo, a_hi, s_lo, threshold, neg_damping),
+                  constrain8(b_lo, b_hi, s_lo, threshold, neg_damping));
+}
+
+static inline int8x16_t load_constrain_pair_4x4(const uint16_t *p_pos,
+                                                const uint16_t *p_neg,
+                                                uint8x16_t s_lo,
+                                                uint8x16_t threshold,
+                                                int8x16_t neg_damping) {
+  uint16x8_t a0, a1, b0, b1;
+  load_unaligned_u16_4x4(p_pos, CDEF_BSTRIDE, &a0, &a1);
+  load_unaligned_u16_4x4(p_neg, CDEF_BSTRIDE, &b0, &b1);
+  const uint8x16_t a_lo =
+      vuzp1q_u8(vreinterpretq_u8_u16(a0), vreinterpretq_u8_u16(a1));
+  const uint8x16_t a_hi =
+      vuzp2q_u8(vreinterpretq_u8_u16(a0), vreinterpretq_u8_u16(a1));
+  const uint8x16_t b_lo =
+      vuzp1q_u8(vreinterpretq_u8_u16(b0), vreinterpretq_u8_u16(b1));
+  const uint8x16_t b_hi =
+      vuzp2q_u8(vreinterpretq_u8_u16(b0), vreinterpretq_u8_u16(b1));
+  return vaddq_s8(constrain8(a_lo, a_hi, s_lo, threshold, neg_damping),
+                  constrain8(b_lo, b_hi, s_lo, threshold, neg_damping));
+}
+
+// Direction offsets for packed 8-bit buffers with stride 16 (block_width == 8)
+// and stride 8 (block_width == 4), padded by +/-2 entries like cdef_directions.
+static const int8_t kCdefDirs16Padded[12][2] = {
+  { 1 * 16 + 0, 2 * 16 + 0 },    // dir 6
+  { 1 * 16 + 0, 2 * 16 - 1 },    // dir 7
+  { -1 * 16 + 1, -2 * 16 + 2 },  // dir 0
+  { 0 * 16 + 1, -1 * 16 + 2 },   // dir 1
+  { 0 * 16 + 1, 0 * 16 + 2 },    // dir 2
+  { 0 * 16 + 1, 1 * 16 + 2 },    // dir 3
+  { 1 * 16 + 1, 2 * 16 + 2 },    // dir 4
+  { 1 * 16 + 0, 2 * 16 + 1 },    // dir 5
+  { 1 * 16 + 0, 2 * 16 + 0 },    // dir 6
+  { 1 * 16 + 0, 2 * 16 - 1 },    // dir 7
+  { -1 * 16 + 1, -2 * 16 + 2 },  // dir 0
+  { 0 * 16 + 1, -1 * 16 + 2 },   // dir 1
+};
+
+static const int8_t kCdefDirs8Padded[12][2] = {
+  { 1 * 8 + 0, 2 * 8 + 0 },    // dir 6
+  { 1 * 8 + 0, 2 * 8 - 1 },    // dir 7
+  { -1 * 8 + 1, -2 * 8 + 2 },  // dir 0
+  { 0 * 8 + 1, -1 * 8 + 2 },   // dir 1
+  { 0 * 8 + 1, 0 * 8 + 2 },    // dir 2
+  { 0 * 8 + 1, 1 * 8 + 2 },    // dir 3
+  { 1 * 8 + 1, 2 * 8 + 2 },    // dir 4
+  { 1 * 8 + 0, 2 * 8 + 1 },    // dir 5
+  { 1 * 8 + 0, 2 * 8 + 0 },    // dir 6
+  { 1 * 8 + 0, 2 * 8 - 1 },    // dir 7
+  { -1 * 8 + 1, -2 * 8 + 2 },  // dir 0
+  { 0 * 8 + 1, -1 * 8 + 2 },   // dir 1
+};
+
+static inline uint8x16_t load_u8_8x2_s16(const uint8_t *p) {
+  return vcombine_u8(vld1_u8(p), vld1_u8(p + 16));
+}
+
+static inline uint8x16_t load_u8_4x4_s8(const uint8_t *p) {
+  const uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(p));
+  const uint32x4_t v1 = vreinterpretq_u32_u8(vld1q_u8(p + 16));
+  return vreinterpretq_u8_u32(vuzp1q_u32(v0, v1));
+}
+
+static inline int8x16_t load_constrain_pair_minmax_u8_8x2(
+    const uint8_t *p_pos, const uint8_t *p_neg, uint8x16_t s,
+    uint8x16_t threshold, int8x16_t neg_damping, uint8x16_t *min_u8,
+    uint8x16_t *max_u8) {
+  const uint8x16_t a = load_u8_8x2_s16(p_pos);
+  const uint8x16_t b = load_u8_8x2_s16(p_neg);
+  *min_u8 = vminq_u8(*min_u8, vminq_u8(a, b));
+  *max_u8 = vmaxq_u8(*max_u8, vmaxq_u8(a, b));
+  return vaddq_s8(constrain8_interior(a, s, threshold, neg_damping),
+                  constrain8_interior(b, s, threshold, neg_damping));
+}
+
+static inline int8x16_t load_constrain_pair_minmax_u8_4x4(
+    const uint8_t *p_pos, const uint8_t *p_neg, uint8x16_t s,
+    uint8x16_t threshold, int8x16_t neg_damping, uint8x16_t *min_u8,
+    uint8x16_t *max_u8) {
+  const uint8x16_t a = load_u8_4x4_s8(p_pos);
+  const uint8x16_t b = load_u8_4x4_s8(p_neg);
+  *min_u8 = vminq_u8(*min_u8, vminq_u8(a, b));
+  *max_u8 = vmaxq_u8(*max_u8, vmaxq_u8(a, b));
+  return vaddq_s8(constrain8_interior(a, s, threshold, neg_damping),
+                  constrain8_interior(b, s, threshold, neg_damping));
+}
+
+static inline int8x16_t load_constrain_pair_minmax_tbl32_8x2(
+    const uint8_t *p_pos, const uint8_t *p_neg, uint8x16_t s, uint8x16x2_t lut,
+    uint8x16_t *min_u8, uint8x16_t *max_u8) {
+  const uint8x16_t a = load_u8_8x2_s16(p_pos);
+  const uint8x16_t b = load_u8_8x2_s16(p_neg);
+  *min_u8 = vminq_u8(*min_u8, vminq_u8(a, b));
+  *max_u8 = vmaxq_u8(*max_u8, vmaxq_u8(a, b));
+  return vaddq_s8(constrain8_tbl32(a, s, lut), constrain8_tbl32(b, s, lut));
+}
+
+static inline int8x16_t load_constrain_pair_minmax_tbl32_4x4(
+    const uint8_t *p_pos, const uint8_t *p_neg, uint8x16_t s, uint8x16x2_t lut,
+    uint8x16_t *min_u8, uint8x16_t *max_u8) {
+  const uint8x16_t a = load_u8_4x4_s8(p_pos);
+  const uint8x16_t b = load_u8_4x4_s8(p_neg);
+  *min_u8 = vminq_u8(*min_u8, vminq_u8(a, b));
+  *max_u8 = vmaxq_u8(*max_u8, vmaxq_u8(a, b));
+  return vaddq_s8(constrain8_tbl32(a, s, lut), constrain8_tbl32(b, s, lut));
+}
+
+static inline int8x16_t load_constrain_pair_tbl32_8x2(const uint8_t *p_pos,
+                                                      const uint8_t *p_neg,
+                                                      uint8x16_t s,
+                                                      uint8x16x2_t lut) {
+  const uint8x16_t a = load_u8_8x2_s16(p_pos);
+  const uint8x16_t b = load_u8_8x2_s16(p_neg);
+  return vaddq_s8(constrain8_tbl32(a, s, lut), constrain8_tbl32(b, s, lut));
+}
+
+static inline int8x16_t load_constrain_pair_tbl32_4x4(const uint8_t *p_pos,
+                                                      const uint8_t *p_neg,
+                                                      uint8x16_t s,
+                                                      uint8x16x2_t lut) {
+  const uint8x16_t a = load_u8_4x4_s8(p_pos);
+  const uint8x16_t b = load_u8_4x4_s8(p_neg);
+  return vaddq_s8(constrain8_tbl32(a, s, lut), constrain8_tbl32(b, s, lut));
+}
+
+// Unpack (block_height + 4) rows of width 12 (cols -2..+9) into lo_buf with
+// stride 16. Returns 0 if no CDEF_VERY_LARGE pixel is present in the 12-col
+// tap window, or non-zero otherwise.
+static inline uint8_t unpack_cdef_w8_interior(const uint16_t *in,
+                                              int block_height,
+                                              uint8_t *lo_buf) {
+  static const uint8_t kMask12[16] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                       0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                       0x00, 0x00, 0x00, 0x00 };
+  const uint16_t *src_row = in - 2 * CDEF_BSTRIDE - 2;
+  uint8x16_t or_hi0 = vdupq_n_u8(0);
+  uint8x16_t or_hi1 = vdupq_n_u8(0);
+  int r = block_height + 4;
+  do {
+    const uint8x16x2_t d0 =
+        vld2q_u8((const uint8_t *)(src_row + 0 * CDEF_BSTRIDE));
+    const uint8x16x2_t d1 =
+        vld2q_u8((const uint8_t *)(src_row + 1 * CDEF_BSTRIDE));
+    const uint8x16x2_t d2 =
+        vld2q_u8((const uint8_t *)(src_row + 2 * CDEF_BSTRIDE));
+    const uint8x16x2_t d3 =
+        vld2q_u8((const uint8_t *)(src_row + 3 * CDEF_BSTRIDE));
+    vst1q_u8(lo_buf + 0 * 16, d0.val[0]);
+    vst1q_u8(lo_buf + 1 * 16, d1.val[0]);
+    vst1q_u8(lo_buf + 2 * 16, d2.val[0]);
+    vst1q_u8(lo_buf + 3 * 16, d3.val[0]);
+    or_hi0 = vorrq_u8(or_hi0, vorrq_u8(d0.val[1], d1.val[1]));
+    or_hi1 = vorrq_u8(or_hi1, vorrq_u8(d2.val[1], d3.val[1]));
+    src_row += 4 * CDEF_BSTRIDE;
+    lo_buf += 4 * 16;
+    r -= 4;
+  } while (r != 0);
+  const uint8x16_t or_hi =
+      vandq_u8(vorrq_u8(or_hi0, or_hi1), vld1q_u8(kMask12));
+  return vmaxvq_u8(or_hi);
+}
+
+// Unpack (block_height + 4) rows of width 8 (cols -2..+5) into lo_buf with
+// stride 8 and zero the trailing 8-byte guard row used by load_u8_4x4_s8().
+static inline uint8_t unpack_cdef_w4_interior(const uint16_t *in,
+                                              int block_height,
+                                              uint8_t *lo_buf) {
+  const uint16_t *src_row = in - 2 * CDEF_BSTRIDE - 2;
+  uint8x16_t or_hi = vdupq_n_u8(0);
+  int r = block_height + 4;
+  do {
+    const uint8x8x2_t d0 =
+        vld2_u8((const uint8_t *)(src_row + 0 * CDEF_BSTRIDE));
+    const uint8x8x2_t d1 =
+        vld2_u8((const uint8_t *)(src_row + 1 * CDEF_BSTRIDE));
+    const uint8x8x2_t d2 =
+        vld2_u8((const uint8_t *)(src_row + 2 * CDEF_BSTRIDE));
+    const uint8x8x2_t d3 =
+        vld2_u8((const uint8_t *)(src_row + 3 * CDEF_BSTRIDE));
+    vst1q_u8(lo_buf + 0, vcombine_u8(d0.val[0], d1.val[0]));
+    vst1q_u8(lo_buf + 16, vcombine_u8(d2.val[0], d3.val[0]));
+    or_hi = vorrq_u8(or_hi, vcombine_u8(vorr_u8(d0.val[1], d1.val[1]),
+                                        vorr_u8(d2.val[1], d3.val[1])));
+    src_row += 4 * CDEF_BSTRIDE;
+    lo_buf += 4 * 8;
+    r -= 4;
+  } while (r != 0);
+  vst1_u8(lo_buf, vdup_n_u8(0));
+  return vmaxvq_u8(or_hi);
+}
+
+// Signed int8_t delta bounds (asserted at entry): pri_strength <= 63 gives
+// pri_near, pri_far in [-126, 126]; sec_strength <= 10 gives
+// sec_sum = 2 * sec_near + sec_far in [-120, 120] and adj in [-121, 120].
+// Outlined to keep border-block register pressure out of the interior path.
+static AOM_NOINLINE void cdef_filter_8_0_border_neon(
+    void *dest, int dstride, const uint16_t *in, int pri_strength,
+    int sec_strength, int dir, int pri_damping, int sec_damping,
+    int coeff_shift, int block_width, int block_height) {
+  (void)coeff_shift;
+  const int adj_pri_damping =
+      pri_strength ? AOMMAX(0, pri_damping - get_msb(pri_strength))
+                   : pri_damping;
+  const int adj_sec_damping =
+      sec_strength ? AOMMAX(0, sec_damping - get_msb(sec_strength))
+                   : sec_damping;
+  const int po1 = cdef_directions[dir][0];
+  const int po2 = cdef_directions[dir][1];
+  const int odd = pri_strength & 1;
+
+  const int8x16_t v_pri_tap0 = vdupq_n_s8((int8_t)(4 - odd));
+  const int8x16_t v_pri_tap1 = vdupq_n_s8((int8_t)(2 + odd));
+  const uint8x16_t v_pri_threshold = vdupq_n_u8((uint8_t)pri_strength);
+  const int8x16_t v_pri_neg_damping = vdupq_n_s8((int8_t)(-adj_pri_damping));
+  const uint8x16_t v_sec_threshold = vdupq_n_u8((uint8_t)sec_strength);
+  const int8x16_t v_sec_neg_damping = vdupq_n_s8((int8_t)(-adj_sec_damping));
+
+  if (block_width == 8) {
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      const uint16x8_t s0 = vld1q_u16(in);
+      const uint16x8_t s1 = vld1q_u16(in + CDEF_BSTRIDE);
+      const uint8x16_t s_lo =
+          vuzp1q_u8(vreinterpretq_u8_u16(s0), vreinterpretq_u8_u16(s1));
+      uint16x8_t min0 = s0;
+      uint16x8_t min1 = s1;
+      uint8x16_t max_u8 = s_lo;
+
+      const int8x16_t pri_near = load_constrain_pair_minmax_8x2(
+          in + po1, in - po1, s_lo, v_pri_threshold, v_pri_neg_damping, &min0,
+          &min1, &max_u8);
+      const int8x16_t pri_far = load_constrain_pair_minmax_8x2(
+          in + po2, in - po2, s_lo, v_pri_threshold, v_pri_neg_damping, &min0,
+          &min1, &max_u8);
+
+      int16x8_t sum_lo =
+          vmull_s8(vget_low_s8(pri_near), vget_low_s8(v_pri_tap0));
+      sum_lo = vmlal_s8(sum_lo, vget_low_s8(pri_far), vget_low_s8(v_pri_tap1));
+      int16x8_t sum_hi = vmull_high_s8(pri_near, v_pri_tap0);
+      sum_hi = vmlal_high_s8(sum_hi, pri_far, v_pri_tap1);
+
+      int8x16_t sec_sum = vdupq_n_s8(0);
+      // Keep the 2-iteration loop un-unrolled to avoid vector spills.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+      for (int k = 0; k < 2; ++k) {
+        const int s1o = cdef_directions[dir + 2][k];
+        const int s2o = cdef_directions[dir - 2][k];
+        const int8x16_t sec0 = load_constrain_pair_minmax_8x2(
+            in + s1o, in - s1o, s_lo, v_sec_threshold, v_sec_neg_damping, &min0,
+            &min1, &max_u8);
+        const int8x16_t sec1 = load_constrain_pair_minmax_8x2(
+            in + s2o, in - s2o, s_lo, v_sec_threshold, v_sec_neg_damping, &min0,
+            &min1, &max_u8);
+        sec_sum = vaddq_s8(vaddq_s8(sec_sum, sec_sum), vaddq_s8(sec0, sec1));
+      }
+
+      sum_lo = vaddw_s8(sum_lo, vget_low_s8(sec_sum));
+      sum_hi = vaddw_high_s8(sum_hi, sec_sum);
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      sum_lo = vaddq_s16(sum_lo, vreinterpretq_s16_u16(vcltzq_s16(sum_lo)));
+      sum_hi = vaddq_s16(sum_hi, vreinterpretq_s16_u16(vcltzq_s16(sum_hi)));
+      const int16x8_t res0_s16 = vrsraq_n_s16(
+          vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(s_lo))), sum_lo, 4);
+      const int16x8_t res1_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(vmovl_high_u8(s_lo)), sum_hi, 4);
+
+      const uint8x16_t min_u8 =
+          vuzp1q_u8(vreinterpretq_u8_u16(min0), vreinterpretq_u8_u16(min1));
+      uint8x16_t res_u8 =
+          vcombine_u8(vqmovun_s16(res0_s16), vqmovun_s16(res1_s16));
+      res_u8 = vminq_u8(vmaxq_u8(res_u8, min_u8), max_u8);
+
+      vst1_u8(dst8, vget_low_u8(res_u8));
+      vst1_u8(dst8 + dstride, vget_high_u8(res_u8));
+
+      in += 2 * CDEF_BSTRIDE;
+      dst8 += 2 * (ptrdiff_t)dstride;
+      h -= 2;
+    } while (h != 0);
+  } else {
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      uint16x8_t s0, s1;
+      load_unaligned_u16_4x4(in, CDEF_BSTRIDE, &s0, &s1);
+      const uint8x16_t s_lo =
+          vuzp1q_u8(vreinterpretq_u8_u16(s0), vreinterpretq_u8_u16(s1));
+      uint16x8_t min0 = s0;
+      uint16x8_t min1 = s1;
+      uint8x16_t max_u8 = s_lo;
+
+      const int8x16_t pri_near = load_constrain_pair_minmax_4x4(
+          in + po1, in - po1, s_lo, v_pri_threshold, v_pri_neg_damping, &min0,
+          &min1, &max_u8);
+      const int8x16_t pri_far = load_constrain_pair_minmax_4x4(
+          in + po2, in - po2, s_lo, v_pri_threshold, v_pri_neg_damping, &min0,
+          &min1, &max_u8);
+
+      int16x8_t sum_lo =
+          vmull_s8(vget_low_s8(pri_near), vget_low_s8(v_pri_tap0));
+      sum_lo = vmlal_s8(sum_lo, vget_low_s8(pri_far), vget_low_s8(v_pri_tap1));
+      int16x8_t sum_hi = vmull_high_s8(pri_near, v_pri_tap0);
+      sum_hi = vmlal_high_s8(sum_hi, pri_far, v_pri_tap1);
+
+      int8x16_t sec_sum = vdupq_n_s8(0);
+      // Keep the 2-iteration loop un-unrolled to avoid vector spills.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+      for (int k = 0; k < 2; ++k) {
+        const int s1o = cdef_directions[dir + 2][k];
+        const int s2o = cdef_directions[dir - 2][k];
+        const int8x16_t sec0 = load_constrain_pair_minmax_4x4(
+            in + s1o, in - s1o, s_lo, v_sec_threshold, v_sec_neg_damping, &min0,
+            &min1, &max_u8);
+        const int8x16_t sec1 = load_constrain_pair_minmax_4x4(
+            in + s2o, in - s2o, s_lo, v_sec_threshold, v_sec_neg_damping, &min0,
+            &min1, &max_u8);
+        sec_sum = vaddq_s8(vaddq_s8(sec_sum, sec_sum), vaddq_s8(sec0, sec1));
+      }
+
+      sum_lo = vaddw_s8(sum_lo, vget_low_s8(sec_sum));
+      sum_hi = vaddw_high_s8(sum_hi, sec_sum);
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      sum_lo = vaddq_s16(sum_lo, vreinterpretq_s16_u16(vcltzq_s16(sum_lo)));
+      sum_hi = vaddq_s16(sum_hi, vreinterpretq_s16_u16(vcltzq_s16(sum_hi)));
+      const int16x8_t res0_s16 = vrsraq_n_s16(
+          vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(s_lo))), sum_lo, 4);
+      const int16x8_t res1_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(vmovl_high_u8(s_lo)), sum_hi, 4);
+
+      const uint8x16_t min_u8 =
+          vuzp1q_u8(vreinterpretq_u8_u16(min0), vreinterpretq_u8_u16(min1));
+      uint8x16_t res_u8 =
+          vcombine_u8(vqmovun_s16(res0_s16), vqmovun_s16(res1_s16));
+      res_u8 = vminq_u8(vmaxq_u8(res_u8, min_u8), max_u8);
+
+      store_u8x4_strided_x4(dst8, dstride, res_u8);
+
+      in += 4 * CDEF_BSTRIDE;
+      dst8 += 4 * (ptrdiff_t)dstride;
+      h -= 4;
+    } while (h != 0);
+  }
+}
+
+// Secondary-only weights (4*2 + 4*1 = 12 < 16) give sec_sum in
+// [12*(min-s), 12*(max-s)] (and [-120, 120]), so s + ((adj + 8) >> 4) stays
+// strictly within [min, max] subset [0, 255] without explicit clamping.
+static AOM_NOINLINE void cdef_filter_8_2_border_neon(
+    void *dest, int dstride, const uint16_t *in, int pri_strength,
+    int sec_strength, int dir, int pri_damping, int sec_damping,
+    int coeff_shift, int block_width, int block_height) {
+  (void)pri_strength;
+  (void)pri_damping;
+  (void)coeff_shift;
+  const int adj_sec_damping =
+      sec_strength ? AOMMAX(0, sec_damping - get_msb(sec_strength))
+                   : sec_damping;
+  const int s1o1 = cdef_directions[dir + 2][0];
+  const int s1o2 = cdef_directions[dir + 2][1];
+  const int s2o1 = cdef_directions[dir - 2][0];
+  const int s2o2 = cdef_directions[dir - 2][1];
+
+  const uint8x16_t v_sec_threshold = vdupq_n_u8((uint8_t)sec_strength);
+  const int8x16_t v_sec_neg_damping = vdupq_n_s8((int8_t)(-adj_sec_damping));
+
+  if (block_width == 8) {
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      const uint8x16_t s0 = vreinterpretq_u8_u16(vld1q_u16(in));
+      const uint8x16_t s1 = vreinterpretq_u8_u16(vld1q_u16(in + CDEF_BSTRIDE));
+      const uint8x16_t s_lo = vuzp1q_u8(s0, s1);
+
+      const int8x16_t sec_n0 = load_constrain_pair_8x2(
+          in + s1o1, in - s1o1, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_n1 = load_constrain_pair_8x2(
+          in + s2o1, in - s2o1, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_near = vaddq_s8(sec_n0, sec_n1);
+
+      const int8x16_t sec_f0 = load_constrain_pair_8x2(
+          in + s1o2, in - s1o2, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_f1 = load_constrain_pair_8x2(
+          in + s2o2, in - s2o2, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_sum =
+          vaddq_s8(vaddq_s8(sec_near, sec_near), vaddq_s8(sec_f0, sec_f1));
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      const int8x16_t adj =
+          vaddq_s8(sec_sum, vreinterpretq_s8_u8(vcltzq_s8(sec_sum)));
+      const uint8x16_t res_u8 =
+          vaddq_u8(s_lo, vreinterpretq_u8_s8(vrshrq_n_s8(adj, 4)));
+
+      vst1_u8(dst8, vget_low_u8(res_u8));
+      vst1_u8(dst8 + dstride, vget_high_u8(res_u8));
+
+      in += 2 * CDEF_BSTRIDE;
+      dst8 += 2 * (ptrdiff_t)dstride;
+      h -= 2;
+    } while (h != 0);
+  } else {
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      uint16x8_t s0, s1;
+      load_unaligned_u16_4x4(in, CDEF_BSTRIDE, &s0, &s1);
+      const uint8x16_t s_lo =
+          vuzp1q_u8(vreinterpretq_u8_u16(s0), vreinterpretq_u8_u16(s1));
+
+      const int8x16_t sec_n0 = load_constrain_pair_4x4(
+          in + s1o1, in - s1o1, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_n1 = load_constrain_pair_4x4(
+          in + s2o1, in - s2o1, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_near = vaddq_s8(sec_n0, sec_n1);
+
+      const int8x16_t sec_f0 = load_constrain_pair_4x4(
+          in + s1o2, in - s1o2, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_f1 = load_constrain_pair_4x4(
+          in + s2o2, in - s2o2, s_lo, v_sec_threshold, v_sec_neg_damping);
+      const int8x16_t sec_sum =
+          vaddq_s8(vaddq_s8(sec_near, sec_near), vaddq_s8(sec_f0, sec_f1));
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      const int8x16_t adj =
+          vaddq_s8(sec_sum, vreinterpretq_s8_u8(vcltzq_s8(sec_sum)));
+      const uint8x16_t res_u8 =
+          vaddq_u8(s_lo, vreinterpretq_u8_s8(vrshrq_n_s8(adj, 4)));
+
+      store_u8x4_strided_x4(dst8, dstride, res_u8);
+
+      in += 4 * CDEF_BSTRIDE;
+      dst8 += 4 * (ptrdiff_t)dstride;
+      h -= 4;
+    } while (h != 0);
+  }
+}
+
+void cdef_filter_8_0_neon(void *dest, int dstride, const uint16_t *in,
+                          int pri_strength, int sec_strength, int dir,
+                          int pri_damping, int sec_damping, int coeff_shift,
+                          int block_width, int block_height) {
+  assert(coeff_shift == 0);
+  assert(dir >= 0 && dir < 8);
+  assert(block_width == 4 || block_width == 8);
+  assert(block_height == 4 || block_height == 8);
+  assert(pri_strength >= 0 && pri_strength <= 63);
+  assert(sec_strength >= 0 && sec_strength <= 10);
+  assert(cdef_sec_taps[0] == 2 && cdef_sec_taps[1] == 1);
+  const int adj_pri_damping =
+      pri_strength ? AOMMAX(0, pri_damping - get_msb(pri_strength))
+                   : pri_damping;
+  const int adj_sec_damping =
+      sec_strength ? AOMMAX(0, sec_damping - get_msb(sec_strength))
+                   : sec_damping;
+  assert(adj_pri_damping >= 0 && adj_pri_damping <= 7);
+  assert(adj_sec_damping >= 0 && adj_sec_damping <= 7);
+  if ((sec_strength << adj_sec_damping) > 32) {
+    cdef_filter_8_0_border_neon(dest, dstride, in, pri_strength, sec_strength,
+                                dir, pri_damping, sec_damping, coeff_shift,
+                                block_width, block_height);
+    return;
+  }
+
+  const int odd = pri_strength & 1;
+  assert(cdef_pri_taps[odd][0] == 4 - odd && cdef_pri_taps[odd][1] == 2 + odd);
+  const int8x16_t v_pri_tap0 = vdupq_n_s8((int8_t)(4 - odd));
+  const int8x16_t v_pri_tap1 = vdupq_n_s8((int8_t)(2 + odd));
+  const uint8x16_t v_pri_threshold = vdupq_n_u8((uint8_t)pri_strength);
+  const int8x16_t v_pri_neg_damping = vdupq_n_s8((int8_t)(-adj_pri_damping));
+  const uint8x16x2_t sec_lut =
+      build_constrain_lut32(sec_strength, adj_sec_damping);
+
+  if (block_width == 8) {
+    DECLARE_ALIGNED(16, uint8_t, lo_buf[12 * 16]);
+    if (unpack_cdef_w8_interior(in, block_height, lo_buf) != 0) {
+      cdef_filter_8_0_border_neon(dest, dstride, in, pri_strength, sec_strength,
+                                  dir, pri_damping, sec_damping, coeff_shift,
+                                  block_width, block_height);
+      return;
+    }
+
+    const int8_t (*const dirs)[2] = kCdefDirs16Padded + 2;
+    const int po1 = dirs[dir][0];
+    const int po2 = dirs[dir][1];
+    const uint8_t *p = lo_buf + 2 * 16 + 2;
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      const uint8x16_t s = load_u8_8x2_s16(p);
+      uint8x16_t min_u8 = s;
+      uint8x16_t max_u8 = s;
+
+      const int8x16_t pri_near = load_constrain_pair_minmax_u8_8x2(
+          p + po1, p - po1, s, v_pri_threshold, v_pri_neg_damping, &min_u8,
+          &max_u8);
+      const int8x16_t pri_far = load_constrain_pair_minmax_u8_8x2(
+          p + po2, p - po2, s, v_pri_threshold, v_pri_neg_damping, &min_u8,
+          &max_u8);
+
+      int16x8_t sum_lo =
+          vmull_s8(vget_low_s8(pri_near), vget_low_s8(v_pri_tap0));
+      sum_lo = vmlal_s8(sum_lo, vget_low_s8(pri_far), vget_low_s8(v_pri_tap1));
+      int16x8_t sum_hi = vmull_high_s8(pri_near, v_pri_tap0);
+      sum_hi = vmlal_high_s8(sum_hi, pri_far, v_pri_tap1);
+
+      int8x16_t sec_sum = vdupq_n_s8(0);
+      // Keep the 2-iteration loop un-unrolled to avoid vector spills.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+      for (int k = 0; k < 2; ++k) {
+        const int s1o = dirs[dir + 2][k];
+        const int s2o = dirs[dir - 2][k];
+        const int8x16_t sec0 = load_constrain_pair_minmax_tbl32_8x2(
+            p + s1o, p - s1o, s, sec_lut, &min_u8, &max_u8);
+        const int8x16_t sec1 = load_constrain_pair_minmax_tbl32_8x2(
+            p + s2o, p - s2o, s, sec_lut, &min_u8, &max_u8);
+        sec_sum = vaddq_s8(vaddq_s8(sec_sum, sec_sum), vaddq_s8(sec0, sec1));
+      }
+
+      sum_lo = vaddw_s8(sum_lo, vget_low_s8(sec_sum));
+      sum_hi = vaddw_high_s8(sum_hi, sec_sum);
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      sum_lo = vaddq_s16(sum_lo, vreinterpretq_s16_u16(vcltzq_s16(sum_lo)));
+      sum_hi = vaddq_s16(sum_hi, vreinterpretq_s16_u16(vcltzq_s16(sum_hi)));
+      const int16x8_t res0_s16 = vrsraq_n_s16(
+          vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(s))), sum_lo, 4);
+      const int16x8_t res1_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(vmovl_high_u8(s)), sum_hi, 4);
+
+      uint8x16_t res_u8 =
+          vcombine_u8(vqmovun_s16(res0_s16), vqmovun_s16(res1_s16));
+      res_u8 = vminq_u8(vmaxq_u8(res_u8, min_u8), max_u8);
+
+      vst1_u8(dst8, vget_low_u8(res_u8));
+      vst1_u8(dst8 + dstride, vget_high_u8(res_u8));
+
+      p += 2 * 16;
+      dst8 += 2 * (ptrdiff_t)dstride;
+      h -= 2;
+    } while (h != 0);
+  } else {
+    DECLARE_ALIGNED(16, uint8_t, lo_buf[13 * 8]);
+    if (unpack_cdef_w4_interior(in, block_height, lo_buf) != 0) {
+      cdef_filter_8_0_border_neon(dest, dstride, in, pri_strength, sec_strength,
+                                  dir, pri_damping, sec_damping, coeff_shift,
+                                  block_width, block_height);
+      return;
+    }
+
+    const int8_t (*const dirs)[2] = kCdefDirs8Padded + 2;
+    const int po1 = dirs[dir][0];
+    const int po2 = dirs[dir][1];
+    const uint8_t *p = lo_buf + 2 * 8 + 2;
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      const uint8x16_t s = load_u8_4x4_s8(p);
+      uint8x16_t min_u8 = s;
+      uint8x16_t max_u8 = s;
+
+      const int8x16_t pri_near = load_constrain_pair_minmax_u8_4x4(
+          p + po1, p - po1, s, v_pri_threshold, v_pri_neg_damping, &min_u8,
+          &max_u8);
+      const int8x16_t pri_far = load_constrain_pair_minmax_u8_4x4(
+          p + po2, p - po2, s, v_pri_threshold, v_pri_neg_damping, &min_u8,
+          &max_u8);
+
+      int16x8_t sum_lo =
+          vmull_s8(vget_low_s8(pri_near), vget_low_s8(v_pri_tap0));
+      sum_lo = vmlal_s8(sum_lo, vget_low_s8(pri_far), vget_low_s8(v_pri_tap1));
+      int16x8_t sum_hi = vmull_high_s8(pri_near, v_pri_tap0);
+      sum_hi = vmlal_high_s8(sum_hi, pri_far, v_pri_tap1);
+
+      int8x16_t sec_sum = vdupq_n_s8(0);
+      // Keep the 2-iteration loop un-unrolled to avoid vector spills.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+      for (int k = 0; k < 2; ++k) {
+        const int s1o = dirs[dir + 2][k];
+        const int s2o = dirs[dir - 2][k];
+        const int8x16_t sec0 = load_constrain_pair_minmax_tbl32_4x4(
+            p + s1o, p - s1o, s, sec_lut, &min_u8, &max_u8);
+        const int8x16_t sec1 = load_constrain_pair_minmax_tbl32_4x4(
+            p + s2o, p - s2o, s, sec_lut, &min_u8, &max_u8);
+        sec_sum = vaddq_s8(vaddq_s8(sec_sum, sec_sum), vaddq_s8(sec0, sec1));
+      }
+
+      sum_lo = vaddw_s8(sum_lo, vget_low_s8(sec_sum));
+      sum_hi = vaddw_high_s8(sum_hi, sec_sum);
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      sum_lo = vaddq_s16(sum_lo, vreinterpretq_s16_u16(vcltzq_s16(sum_lo)));
+      sum_hi = vaddq_s16(sum_hi, vreinterpretq_s16_u16(vcltzq_s16(sum_hi)));
+      const int16x8_t res0_s16 = vrsraq_n_s16(
+          vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(s))), sum_lo, 4);
+      const int16x8_t res1_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(vmovl_high_u8(s)), sum_hi, 4);
+
+      uint8x16_t res_u8 =
+          vcombine_u8(vqmovun_s16(res0_s16), vqmovun_s16(res1_s16));
+      res_u8 = vminq_u8(vmaxq_u8(res_u8, min_u8), max_u8);
+
+      store_u8x4_strided_x4(dst8, dstride, res_u8);
+
+      p += 4 * 8;
+      dst8 += 4 * (ptrdiff_t)dstride;
+      h -= 4;
+    } while (h != 0);
+  }
+}
+
+void cdef_filter_8_1_neon(void *dest, int dstride, const uint16_t *in,
+                          int pri_strength, int sec_strength, int dir,
+                          int pri_damping, int sec_damping, int coeff_shift,
+                          int block_width, int block_height) {
+  (void)sec_strength;
+  (void)sec_damping;
+  assert(coeff_shift == 0);
+  (void)coeff_shift;
+  assert(dir >= 0 && dir < 8);
+  assert(block_width == 4 || block_width == 8);
+  assert(block_height == 4 || block_height == 8);
+  assert(pri_strength >= 0 && pri_strength <= 63);
+  const int adj_pri_damping =
+      pri_strength ? AOMMAX(0, pri_damping - get_msb(pri_strength))
+                   : pri_damping;
+  assert(adj_pri_damping >= 0 && adj_pri_damping <= 7);
+
+  const int po1 = cdef_directions[dir][0];
+  const int po2 = cdef_directions[dir][1];
+  const int odd = pri_strength & 1;
+  assert(cdef_pri_taps[odd][0] == 4 - odd && cdef_pri_taps[odd][1] == 2 + odd);
+
+  const int8x16_t v_pri_tap0 = vdupq_n_s8((int8_t)(4 - odd));
+  const int8x16_t v_pri_tap1 = vdupq_n_s8((int8_t)(2 + odd));
+  const uint8x16_t v_pri_threshold = vdupq_n_u8((uint8_t)pri_strength);
+  const int8x16_t v_pri_neg_damping = vdupq_n_s8((int8_t)(-adj_pri_damping));
+
+  if (block_width == 8) {
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      const uint16x8_t s0 = vld1q_u16(in);
+      const uint16x8_t s1 = vld1q_u16(in + CDEF_BSTRIDE);
+      const uint8x16_t s_lo =
+          vuzp1q_u8(vreinterpretq_u8_u16(s0), vreinterpretq_u8_u16(s1));
+
+      const int8x16_t pri_near = load_constrain_pair_8x2(
+          in + po1, in - po1, s_lo, v_pri_threshold, v_pri_neg_damping);
+      const int8x16_t pri_far = load_constrain_pair_8x2(
+          in + po2, in - po2, s_lo, v_pri_threshold, v_pri_neg_damping);
+
+      int16x8_t sum_lo =
+          vmull_s8(vget_low_s8(pri_near), vget_low_s8(v_pri_tap0));
+      sum_lo = vmlal_s8(sum_lo, vget_low_s8(pri_far), vget_low_s8(v_pri_tap1));
+      int16x8_t sum_hi = vmull_high_s8(pri_near, v_pri_tap0);
+      sum_hi = vmlal_high_s8(sum_hi, pri_far, v_pri_tap1);
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      sum_lo = vaddq_s16(sum_lo, vreinterpretq_s16_u16(vcltzq_s16(sum_lo)));
+      sum_hi = vaddq_s16(sum_hi, vreinterpretq_s16_u16(vcltzq_s16(sum_hi)));
+      const int16x8_t res0_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(s0), sum_lo, 4);
+      const int16x8_t res1_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(s1), sum_hi, 4);
+
+      vst1_u8(dst8, vqmovun_s16(res0_s16));
+      vst1_u8(dst8 + dstride, vqmovun_s16(res1_s16));
+
+      in += 2 * CDEF_BSTRIDE;
+      dst8 += 2 * (ptrdiff_t)dstride;
+      h -= 2;
+    } while (h != 0);
+  } else {
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      uint16x8_t s0, s1;
+      load_unaligned_u16_4x4(in, CDEF_BSTRIDE, &s0, &s1);
+      const uint8x16_t s_lo =
+          vuzp1q_u8(vreinterpretq_u8_u16(s0), vreinterpretq_u8_u16(s1));
+
+      const int8x16_t pri_near = load_constrain_pair_4x4(
+          in + po1, in - po1, s_lo, v_pri_threshold, v_pri_neg_damping);
+      const int8x16_t pri_far = load_constrain_pair_4x4(
+          in + po2, in - po2, s_lo, v_pri_threshold, v_pri_neg_damping);
+
+      int16x8_t sum_lo =
+          vmull_s8(vget_low_s8(pri_near), vget_low_s8(v_pri_tap0));
+      sum_lo = vmlal_s8(sum_lo, vget_low_s8(pri_far), vget_low_s8(v_pri_tap1));
+      int16x8_t sum_hi = vmull_high_s8(pri_near, v_pri_tap0);
+      sum_hi = vmlal_high_s8(sum_hi, pri_far, v_pri_tap1);
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      sum_lo = vaddq_s16(sum_lo, vreinterpretq_s16_u16(vcltzq_s16(sum_lo)));
+      sum_hi = vaddq_s16(sum_hi, vreinterpretq_s16_u16(vcltzq_s16(sum_hi)));
+      const int16x8_t res0_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(s0), sum_lo, 4);
+      const int16x8_t res1_s16 =
+          vrsraq_n_s16(vreinterpretq_s16_u16(s1), sum_hi, 4);
+
+      const uint8x16_t res_u8 =
+          vcombine_u8(vqmovun_s16(res0_s16), vqmovun_s16(res1_s16));
+      store_u8x4_strided_x4(dst8, dstride, res_u8);
+
+      in += 4 * CDEF_BSTRIDE;
+      dst8 += 4 * (ptrdiff_t)dstride;
+      h -= 4;
+    } while (h != 0);
+  }
+}
+
+// Secondary-only filter is a convex sum (2*(s0+s1) + (s2+s3) + 8 - off) >> 4
+// with total tap weight 12 < 16 and sec_sum in [-120, 120] (adj in [-121,
+// 120]), keeping res strictly inside [min(in), max(in)] subset [0, 255] without
+// clamp.
+void cdef_filter_8_2_neon(void *dest, int dstride, const uint16_t *in,
+                          int pri_strength, int sec_strength, int dir,
+                          int pri_damping, int sec_damping, int coeff_shift,
+                          int block_width, int block_height) {
+  assert(coeff_shift == 0);
+  assert(dir >= 0 && dir < 8);
+  assert(block_width == 4 || block_width == 8);
+  assert(block_height == 4 || block_height == 8);
+  assert(sec_strength >= 0 && sec_strength <= 10);
+  assert(cdef_sec_taps[0] == 2 && cdef_sec_taps[1] == 1);
+  const int adj_sec_damping =
+      sec_strength ? AOMMAX(0, sec_damping - get_msb(sec_strength))
+                   : sec_damping;
+  assert(adj_sec_damping >= 0 && adj_sec_damping <= 7);
+  // For 4x4 (a single 16-pixel pass), LUT setup and lo_buf unpacking do not
+  // amortize; filter directly from the 16-bit buffer instead.
+  if ((block_width == 4 && block_height == 4) ||
+      (sec_strength << adj_sec_damping) > 32) {
+    cdef_filter_8_2_border_neon(dest, dstride, in, pri_strength, sec_strength,
+                                dir, pri_damping, sec_damping, coeff_shift,
+                                block_width, block_height);
+    return;
+  }
+
+  const uint8x16x2_t sec_lut =
+      build_constrain_lut32(sec_strength, adj_sec_damping);
+
+  if (block_width == 8) {
+    DECLARE_ALIGNED(16, uint8_t, lo_buf[12 * 16]);
+    if (unpack_cdef_w8_interior(in, block_height, lo_buf) != 0) {
+      cdef_filter_8_2_border_neon(dest, dstride, in, pri_strength, sec_strength,
+                                  dir, pri_damping, sec_damping, coeff_shift,
+                                  block_width, block_height);
+      return;
+    }
+
+    const int8_t (*const dirs)[2] = kCdefDirs16Padded + 2;
+    const int s1o1 = dirs[dir + 2][0];
+    const int s1o2 = dirs[dir + 2][1];
+    const int s2o1 = dirs[dir - 2][0];
+    const int s2o2 = dirs[dir - 2][1];
+
+    const uint8_t *p = lo_buf + 2 * 16 + 2;
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = block_height;
+    do {
+      const uint8x16_t s = load_u8_8x2_s16(p);
+
+      const int8x16_t sec_n0 =
+          load_constrain_pair_tbl32_8x2(p + s1o1, p - s1o1, s, sec_lut);
+      const int8x16_t sec_n1 =
+          load_constrain_pair_tbl32_8x2(p + s2o1, p - s2o1, s, sec_lut);
+      const int8x16_t sec_near = vaddq_s8(sec_n0, sec_n1);
+
+      const int8x16_t sec_f0 =
+          load_constrain_pair_tbl32_8x2(p + s1o2, p - s1o2, s, sec_lut);
+      const int8x16_t sec_f1 =
+          load_constrain_pair_tbl32_8x2(p + s2o2, p - s2o2, s, sec_lut);
+      const int8x16_t sec_sum =
+          vaddq_s8(vaddq_s8(sec_near, sec_near), vaddq_s8(sec_f0, sec_f1));
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      const int8x16_t adj =
+          vaddq_s8(sec_sum, vreinterpretq_s8_u8(vcltzq_s8(sec_sum)));
+      const uint8x16_t res_u8 =
+          vaddq_u8(s, vreinterpretq_u8_s8(vrshrq_n_s8(adj, 4)));
+
+      vst1_u8(dst8, vget_low_u8(res_u8));
+      vst1_u8(dst8 + dstride, vget_high_u8(res_u8));
+
+      p += 2 * 16;
+      dst8 += 2 * (ptrdiff_t)dstride;
+      h -= 2;
+    } while (h != 0);
+  } else {
+    assert(block_height == 8);
+    DECLARE_ALIGNED(16, uint8_t, lo_buf[13 * 8]);
+    if (unpack_cdef_w4_interior(in, 8, lo_buf) != 0) {
+      cdef_filter_8_2_border_neon(dest, dstride, in, pri_strength, sec_strength,
+                                  dir, pri_damping, sec_damping, coeff_shift,
+                                  block_width, block_height);
+      return;
+    }
+
+    const int8_t (*const dirs)[2] = kCdefDirs8Padded + 2;
+    const int s1o1 = dirs[dir + 2][0];
+    const int s1o2 = dirs[dir + 2][1];
+    const int s2o1 = dirs[dir - 2][0];
+    const int s2o2 = dirs[dir - 2][1];
+
+    const uint8_t *p = lo_buf + 2 * 8 + 2;
+    uint8_t *dst8 = (uint8_t *)dest;
+    int h = 8;
+    do {
+      const uint8x16_t s = load_u8_4x4_s8(p);
+
+      const int8x16_t sec_n0 =
+          load_constrain_pair_tbl32_4x4(p + s1o1, p - s1o1, s, sec_lut);
+      const int8x16_t sec_n1 =
+          load_constrain_pair_tbl32_4x4(p + s2o1, p - s2o1, s, sec_lut);
+      const int8x16_t sec_near = vaddq_s8(sec_n0, sec_n1);
+
+      const int8x16_t sec_f0 =
+          load_constrain_pair_tbl32_4x4(p + s1o2, p - s1o2, s, sec_lut);
+      const int8x16_t sec_f1 =
+          load_constrain_pair_tbl32_4x4(p + s2o2, p - s2o2, s, sec_lut);
+      const int8x16_t sec_sum =
+          vaddq_s8(vaddq_s8(sec_near, sec_near), vaddq_s8(sec_f0, sec_f1));
+
+      // res = s + ((sum - (sum < 0) + 8) >> 4)
+      const int8x16_t adj =
+          vaddq_s8(sec_sum, vreinterpretq_s8_u8(vcltzq_s8(sec_sum)));
+      const uint8x16_t res_u8 =
+          vaddq_u8(s, vreinterpretq_u8_s8(vrshrq_n_s8(adj, 4)));
+
+      store_u8x4_strided_x4(dst8, dstride, res_u8);
+
+      p += 4 * 8;
+      dst8 += 4 * (ptrdiff_t)dstride;
+      h -= 4;
+    } while (h != 0);
+  }
+}
+
+#endif  // !(AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN)
 
 void cdef_filter_8_3_neon(void *dest, int dstride, const uint16_t *in,
                           int pri_strength, int sec_strength, int dir,

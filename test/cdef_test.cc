@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -585,8 +586,109 @@ class CDEFCopyRect16to16Test
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(CDEFCopyRect16to16Test);
 #endif  // CONFIG_AV1_HIGHBITDEPTH
 
+void test_cdef_8bit_subblock_border(BLOCK_SIZE bsize,
+                                    CdefFilterBlockFunctions cdef,
+                                    CdefFilterBlockFunctions ref_cdef,
+                                    int boundary, int depth) {
+  ASSERT_EQ(depth, 8);
+  constexpr int kDstride = 16;
+  constexpr int kDstRows = 8 + 2;
+  constexpr uint8_t kCanary = 0xa5;
+  const int block_width =
+      ((bsize == BLOCK_8X8) || (bsize == BLOCK_8X4)) ? 8 : 4;
+  const int block_height =
+      ((bsize == BLOCK_8X8) || (bsize == BLOCK_4X8)) ? 8 : 4;
+  const int ysize = block_height + 2 * CDEF_VBORDER;
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(16, uint16_t, s[(8 + 2 * CDEF_VBORDER) * CDEF_BSTRIDE]);
+  DECLARE_ALIGNED(16, uint8_t, d_buf[kDstRows * kDstride]);
+  DECLARE_ALIGNED(16, uint8_t, ref_buf[kDstRows * kDstride]);
+  uint8_t *const d = d_buf + kDstride;
+  uint8_t *const ref_d = ref_buf + kDstride;
+
+  static constexpr int kPriStrengths[] = { 0, 2, 5, 12, 15 };
+  static constexpr int kSecStrengths[] = { 0, 1, 2, 4 };
+  static constexpr int kDampings[] = { 2, 3, 5, 6 };
+
+  // Pattern 0: uniform random [0, 255]; pattern 1: extreme {0, 1, 254, 255};
+  // pattern 2 (boundary == 0 only): CDEF_VERY_LARGE right outside the 2-pixel
+  // tap window (col >= block_width + 2) to exercise interior unpack masking.
+  const int num_patterns = (boundary == 0) ? 3 : 2;
+  for (int pat = 0; pat < num_patterns; ++pat) {
+    for (int i = 0; i < ysize * CDEF_BSTRIDE; ++i) {
+      if (pat == 1) {
+        static constexpr uint16_t kExtremes[4] = { 0, 1, 254, 255 };
+        s[i] = kExtremes[rnd.Rand8() & 3];
+      } else {
+        s[i] = rnd.Rand8();
+      }
+    }
+    if (boundary & 1) {  // Left (col < 0)
+      for (int i = 0; i < ysize; ++i)
+        for (int j = 0; j < CDEF_HBORDER; ++j)
+          s[i * CDEF_BSTRIDE + j] = CDEF_VERY_LARGE;
+    }
+    if (boundary & 2) {  // Tight right border (col >= block_width)
+      for (int i = 0; i < ysize; ++i)
+        for (int j = CDEF_HBORDER + block_width; j < CDEF_BSTRIDE; ++j)
+          s[i * CDEF_BSTRIDE + j] = CDEF_VERY_LARGE;
+    }
+    if (boundary & 4) {  // Above (row < 0)
+      for (int i = 0; i < CDEF_VBORDER; ++i)
+        for (int j = 0; j < CDEF_BSTRIDE; ++j)
+          s[i * CDEF_BSTRIDE + j] = CDEF_VERY_LARGE;
+    }
+    if (boundary & 8) {  // Tight bottom border (row >= block_height)
+      for (int i = CDEF_VBORDER + block_height; i < ysize; ++i)
+        for (int j = 0; j < CDEF_BSTRIDE; ++j)
+          s[i * CDEF_BSTRIDE + j] = CDEF_VERY_LARGE;
+    }
+    if (pat == 2) {
+      for (int i = 0; i < ysize; ++i)
+        for (int j = CDEF_HBORDER + block_width + 2; j < CDEF_BSTRIDE; ++j)
+          s[i * CDEF_BSTRIDE + j] = CDEF_VERY_LARGE;
+    }
+
+    const uint16_t *const in = s + CDEF_HBORDER + CDEF_VBORDER * CDEF_BSTRIDE;
+    memset(d_buf, kCanary, sizeof(d_buf));
+    memset(ref_buf, kCanary, sizeof(ref_buf));
+
+    for (int damping : kDampings) {
+      for (int dir = 0; dir < 8; ++dir) {
+        for (int pri_strength : kPriStrengths) {
+          for (int sec_strength : kSecStrengths) {
+            const int strength_index =
+                (sec_strength == 0) | ((pri_strength == 0) << 1);
+            ref_cdef[strength_index](ref_d, kDstride, in, pri_strength,
+                                     sec_strength, dir, damping, damping, 0,
+                                     block_width, block_height);
+            API_REGISTER_STATE_CHECK(cdef[strength_index](
+                d, kDstride, in, pri_strength, sec_strength, dir, damping,
+                damping, 0, block_width, block_height));
+            if (memcmp(ref_buf, d_buf, sizeof(d_buf)) != 0) {
+              for (size_t idx = 0; idx < sizeof(d_buf); ++idx) {
+                ASSERT_EQ(ref_buf[idx], d_buf[idx])
+                    << "bsize=" << bsize << " boundary=" << boundary
+                    << " pat=" << pat << " dir=" << dir
+                    << " pri=" << pri_strength << " sec=" << sec_strength
+                    << " damping=" << damping
+                    << " row=" << (static_cast<int>(idx) / kDstride - 1)
+                    << " col=" << (idx % kDstride);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_P(CDEFBlockTest, TestSIMDNoMismatch) {
   test_cdef(bsize_, 1, cdef_, ref_cdef_, boundary_, depth_);
+}
+
+TEST_P(CDEFBlockTest, TestSIMDSubblockBorder) {
+  test_cdef_8bit_subblock_border(bsize_, cdef_, ref_cdef_, boundary_, depth_);
 }
 
 TEST_P(CDEFBlockHighbdTest, TestSIMDHighbdNoMismatch) {
