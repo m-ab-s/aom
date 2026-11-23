@@ -9,340 +9,744 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <immintrin.h>  // AVX2
+#include <stddef.h>
+#include <stdint.h>
+
+#include "config/aom_config.h"
+#include "config/av1_rtcd.h"
+
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/x86/mem_sse2.h"
 #include "aom_dsp/x86/synonyms.h"
 #include "aom_dsp/x86/synonyms_avx2.h"
-#include "aom_dsp/x86/transpose_sse2.h"
 
-#include "config/av1_rtcd.h"
 #include "av1/common/restoration.h"
 #include "av1/encoder/pickrst.h"
 
 #if CONFIG_AV1_HIGHBITDEPTH
-static inline void acc_stat_highbd_avx2(int64_t *dst, const uint16_t *dgd,
-                                        const __m256i *shuffle,
-                                        const __m256i *dgd_ijkl) {
-  // Load two 128-bit chunks from dgd
-  const __m256i s0 = _mm256_inserti128_si256(
-      _mm256_castsi128_si256(_mm_loadu_si128((__m128i *)dgd)),
-      _mm_loadu_si128((__m128i *)(dgd + 4)), 1);
-  // s0 = [11 10 9 8 7 6 5 4] [7 6 5 4 3 2 1 0] as u16 (values are dgd indices)
-  // The weird order is so the shuffle stays within 128-bit lanes
+// Forward declarations for AVX2 reduction, tail mask, and symmetry helpers.
+static inline __m256i convert_and_add_avx2(__m256i src);
+static inline __m256i load_mask_16bit_avx2(int count);
+static inline void fill_lower_triag_elements_avx2(const int32_t wiener_win2,
+                                                  int64_t *const H);
 
-  // Shuffle 16x u16 values within lanes according to the mask:
-  // [0 1 1 2 2 3 3 4] [0 1 1 2 2 3 3 4]
-  // (Actually we shuffle u8 values as there's no 16-bit shuffle)
-  const __m256i s1 = _mm256_shuffle_epi8(s0, *shuffle);
-  // s1 = [8 7 7 6 6 5 5 4] [4 3 3 2 2 1 1 0] as u16 (values are dgd indices)
+// High-bitdepth Wiener stats use a two-stage mean-subtracted border-delta
+// formulation for 5x5 and 7x7 windows:
+//  1. Subtract ROI dgd average into int16_t tiles and accumulate all M[c][r]
+//     plus the H border blocks Top_acc (tap (0,0) vs (c,r)) and Left_acc
+//     (tap (0,r) vs (c,0)).
+//  2. Reconstruct all remaining upper-triangular H blocks via 1D boundary
+//     shift-invariance deltas (row T/B and column L/R border differences).
+#define HBD_WIENER_TILE_H 16
+#define HBD_WIENER_TILE_H_12B 4
+#define HBD_WIENER_TILE_W 128
+#define HBD_WIENER_DGD_H (HBD_WIENER_TILE_H + WIENER_WIN - 1)
+#define HBD_WIENER_DGD_W (HBD_WIENER_TILE_W + 32)
+#define HBD_WIENER_STRIP 256
+#define HBD_WIENER_STRIP_PAD (HBD_WIENER_STRIP + 32)
+#define HBD_WIENER_MAX_PAIRS ((WIENER_WIN - 1) * WIENER_WIN / 2)
 
-  // Multiply 16x 16-bit integers in dgd_ijkl and s1, resulting in 16x 32-bit
-  // integers then horizontally add pairs of these integers resulting in 8x
-  // 32-bit integers
-  const __m256i d0 = _mm256_madd_epi16(*dgd_ijkl, s1);
-  // d0 = [a b c d] [e f g h] as u32
-
-  // Take the lower-half of d0, extend to u64, add it on to dst (H)
-  const __m256i d0l = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(d0, 0));
-  // d0l = [a b] [c d] as u64
-  const __m256i dst0 = yy_load_256(dst);
-  yy_store_256(dst, _mm256_add_epi64(d0l, dst0));
-
-  // Take the upper-half of d0, extend to u64, add it on to dst (H)
-  const __m256i d0h = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(d0, 1));
-  // d0h = [e f] [g h] as u64
-  const __m256i dst1 = yy_load_256(dst + 4);
-  yy_store_256(dst + 4, _mm256_add_epi64(d0h, dst1));
+// Horizontally sum 4 int64_t lanes in *a and store the scalar result.
+static inline void store_hadd_one_64_avx2(int64_t *dst, const __m256i *a) {
+  const __m128i sum = _mm_add_epi64(_mm256_castsi256_si128(*a),
+                                    _mm256_extracti128_si256(*a, 1));
+  const __m128i tot = _mm_add_epi64(sum, _mm_srli_si128(sum, 8));
+  _mm_storel_epi64((__m128i *)dst, tot);
 }
 
-static inline void acc_stat_highbd_win7_one_line_avx2(
-    const uint16_t *dgd, const uint16_t *src, int h_start, int h_end,
-    int dgd_stride, const __m256i *shuffle, int32_t *sumX,
-    int32_t sumY[WIENER_WIN][WIENER_WIN], int64_t M_int[WIENER_WIN][WIENER_WIN],
-    int64_t H_int[WIENER_WIN2][WIENER_WIN * 8]) {
-  int j, k, l;
-  const int wiener_win = WIENER_WIN;
-  // Main loop handles two pixels at a time
-  // We can assume that h_start is even, since it will always be aligned to
-  // a tile edge + some number of restoration units, and both of those will
-  // be 64-pixel aligned.
-  // However, at the edge of the image, h_end may be odd, so we need to handle
-  // that case correctly.
-  assert(h_start % 2 == 0);
-  const int h_end_even = h_end & ~1;
-  const int has_odd_pixel = h_end & 1;
-  for (j = h_start; j < h_end_even; j += 2) {
-    const uint16_t X1 = src[j];
-    const uint16_t X2 = src[j + 1];
-    *sumX += X1 + X2;
-    const uint16_t *dgd_ij = dgd + j;
-    for (k = 0; k < wiener_win; k++) {
-      const uint16_t *dgd_ijk = dgd_ij + k * dgd_stride;
-      for (l = 0; l < wiener_win; l++) {
-        int64_t *H_ = &H_int[(l * wiener_win + k)][0];
-        const uint16_t D1 = dgd_ijk[l];
-        const uint16_t D2 = dgd_ijk[l + 1];
-        sumY[k][l] += D1 + D2;
-        M_int[k][l] += D1 * X1 + D2 * X2;
+// Widen 8 int32_t lanes in *a to int64_t and return their scalar sum.
+static inline int64_t hadd_i32_to_i64_avx2(const __m256i *a) {
+  const __m256i sum64 = convert_and_add_avx2(*a);
+  int64_t out;
+  store_hadd_one_64_avx2(&out, &sum64);
+  return out;
+}
 
-        // Load two u16 values from dgd_ijkl combined as a u32,
-        // then broadcast to 8x u32 slots of a 256
-        const __m256i dgd_ijkl = _mm256_set1_epi32(loadu_int32(dgd_ijk + l));
-        // dgd_ijkl = [y x y x y x y x] [y x y x y x y x] where each is a u16
+// Compute the truncated integer mean of the ROI in src.
+// Process in 64-row bands and flush band_v to 64-bit sums to prevent
+// int32_t accumulation overflow in band_v (for width <= 65536 at 12-bit:
+// 64 * 4096 * 2 * 4095 = 2.147e9 < INT32_MAX).
+static inline uint16_t find_average_highbd_avx2(const uint16_t *src,
+                                                int h_start, int h_end,
+                                                int v_start, int v_end,
+                                                int stride) {
+  const int width = h_end - h_start;
+  const int height = v_end - v_start;
+  assert(width > 0 && height > 0);
+  const uint16_t *const base = src + (ptrdiff_t)v_start * stride + h_start;
+  const __m256i ones = _mm256_set1_epi16(1);
+  __m256i sum_v = _mm256_setzero_si256();
+  uint64_t sum = 0;
 
-        acc_stat_highbd_avx2(H_ + 0 * 8, dgd_ij + 0 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 1 * 8, dgd_ij + 1 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 2 * 8, dgd_ij + 2 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 3 * 8, dgd_ij + 3 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 4 * 8, dgd_ij + 4 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 5 * 8, dgd_ij + 5 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 6 * 8, dgd_ij + 6 * dgd_stride, shuffle,
-                             &dgd_ijkl);
+  const int w16 = width & ~15;
+  int r = 0;
+  do {
+    const int band = AOMMIN(64, height - r);
+    __m256i band_v = _mm256_setzero_si256();
+    for (int i = 0; i < band; ++i) {
+      const uint16_t *const row = base + (ptrdiff_t)(r + i) * stride;
+      for (int j = 0; j < w16; j += 16) {
+        const __m256i s = _mm256_loadu_si256((const __m256i *)(row + j));
+        band_v = _mm256_add_epi32(band_v, _mm256_madd_epi16(s, ones));
+      }
+      for (int j = w16; j < width; ++j) {
+        sum += row[j];
       }
     }
+    sum_v = _mm256_add_epi64(sum_v, convert_and_add_avx2(band_v));
+    r += band;
+  } while (r < height);
+
+  int64_t v_total;
+  store_hadd_one_64_avx2(&v_total, &sum_v);
+  sum += (uint64_t)v_total;
+  return (uint16_t)(sum / ((uint64_t)width * (uint64_t)height));
+}
+
+// Subtract avg from len uint16_t pixels into int16_t dst; zero-pads a
+// partial 16-pixel tail if len % 16 != 0 (callers pad shifted loads).
+static inline void sub_avg_row_highbd_avx2(const uint16_t *src, int16_t *dst,
+                                           int len, uint16_t avg) {
+  const __m256i v_avg = _mm256_set1_epi16((int16_t)avg);
+  int x = 0;
+  for (; x <= len - 16; x += 16) {
+    const __m256i s = _mm256_loadu_si256((const __m256i *)(src + x));
+    _mm256_storeu_si256((__m256i *)(dst + x), _mm256_sub_epi16(s, v_avg));
   }
-  // If the width is odd, add in the final pixel
-  if (has_odd_pixel) {
-    const uint16_t X1 = src[j];
-    *sumX += X1;
-    const uint16_t *dgd_ij = dgd + j;
-    for (k = 0; k < wiener_win; k++) {
-      const uint16_t *dgd_ijk = dgd_ij + k * dgd_stride;
-      for (l = 0; l < wiener_win; l++) {
-        int64_t *H_ = &H_int[(l * wiener_win + k)][0];
-        const uint16_t D1 = dgd_ijk[l];
-        sumY[k][l] += D1;
-        M_int[k][l] += D1 * X1;
-
-        // The `acc_stat_highbd_avx2` function wants its input to have
-        // interleaved copies of two pixels, but we only have one. However, the
-        // pixels are (effectively) used as inputs to a multiply-accumulate. So
-        // if we set the extra pixel slot to 0, then it is effectively ignored.
-        const __m256i dgd_ijkl = _mm256_set1_epi32((int)D1);
-
-        acc_stat_highbd_avx2(H_ + 0 * 8, dgd_ij + 0 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 1 * 8, dgd_ij + 1 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 2 * 8, dgd_ij + 2 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 3 * 8, dgd_ij + 3 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 4 * 8, dgd_ij + 4 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 5 * 8, dgd_ij + 5 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 6 * 8, dgd_ij + 6 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-      }
+  if (x < len) {
+    _mm256_storeu_si256((__m256i *)(dst + x), _mm256_setzero_si256());
+    for (; x < len; ++x) {
+      dst[x] = (int16_t)(src[x] - avg);
     }
   }
 }
 
-static inline void compute_stats_highbd_win7_opt_avx2(
-    const uint8_t *dgd8, const uint8_t *src8, int h_start, int h_end,
-    int v_start, int v_end, int dgd_stride, int src_stride, int64_t *M,
-    int64_t *H, aom_bit_depth_t bit_depth) {
-  int i, j, k, l, m, n;
-  const int wiener_win = WIENER_WIN;
-  const int pixel_count = (h_end - h_start) * (v_end - v_start);
-  const int wiener_win2 = wiener_win * wiener_win;
-  const int wiener_halfwin = (wiener_win >> 1);
-  const uint16_t *src = CONVERT_TO_SHORTPTR(src8);
-  const uint16_t *dgd = CONVERT_TO_SHORTPTR(dgd8);
-  const uint16_t avg =
-      find_average_highbd(dgd, h_start, h_end, v_start, v_end, dgd_stride);
+// Multiply-add 16 adjacent int16_t pixels against *w_ptr via madd_epi16,
+// accumulating pairwise 32-bit products into m_acc (M) and t_acc (Top H).
+#define ACC_HBD_M_TOP_STEP(s_v, d_v, w_ptr, m_acc, t_acc)             \
+  do {                                                                \
+    const __m256i w = _mm256_loadu_si256((const __m256i *)(w_ptr));   \
+    (m_acc) = _mm256_add_epi32((m_acc), _mm256_madd_epi16((s_v), w)); \
+    (t_acc) = _mm256_add_epi32((t_acc), _mm256_madd_epi16((d_v), w)); \
+  } while (0)
 
-  int64_t M_int[WIENER_WIN][WIENER_WIN] = { { 0 } };
-  DECLARE_ALIGNED(32, int64_t, H_int[WIENER_WIN2][WIENER_WIN * 8]) = { { 0 } };
-  int32_t sumY[WIENER_WIN][WIENER_WIN] = { { 0 } };
-  int32_t sumX = 0;
-  const uint16_t *dgd_win = dgd - wiener_halfwin * dgd_stride - wiener_halfwin;
+// Accumulate 7x7 M, Top_acc (H[(0,0),(c,r)]), and Left_acc (H[(0,r),(c,0)])
+// over one th x tw mean-subtracted tile.
+static void acc_area_win7_tile_avx2(
+    const int16_t s_tile[HBD_WIENER_TILE_H][HBD_WIENER_TILE_W],
+    const int16_t d_tile[HBD_WIENER_DGD_H][HBD_WIENER_DGD_W], int th, int tw,
+    __m256i M_acc[WIENER_WIN][WIENER_WIN],
+    __m256i Top_acc[WIENER_WIN][WIENER_WIN],
+    __m256i Left_acc[WIENER_WIN][WIENER_WIN]) {
+  const int tw_full = tw & ~15;
+  const int rem_w = tw & 15;
 
-  const __m256i shuffle = yy_loadu_256(g_shuffle_stats_highbd_data);
-  for (j = v_start; j < v_end; j += 64) {
-    const int vert_end = AOMMIN(64, v_end - j) + j;
-    for (i = j; i < vert_end; i++) {
-      acc_stat_highbd_win7_one_line_avx2(
-          dgd_win + i * dgd_stride, src + i * src_stride, h_start, h_end,
-          dgd_stride, &shuffle, &sumX, sumY, M_int, H_int);
+  // Pass 1a: accumulate rows r = 0..5 across all columns c = 0..6 (12 YMM
+  // accumulators fit within 16 AVX2 registers without spills).
+  for (int c = 0; c < 7; ++c) {
+    __m256i m0 = _mm256_setzero_si256();
+    __m256i m1 = m0, m2 = m0, m3 = m0, m4 = m0, m5 = m0;
+    __m256i t0 = m0, t1 = m0, t2 = m0, t3 = m0, t4 = m0, t5 = m0;
+    for (int y = 0; y < th; ++y) {
+      const int16_t *sp = s_tile[y];
+      const int16_t *dp = d_tile[y];
+      const int16_t *d0p = d_tile[y + 0] + c;
+      const int16_t *d1p = d_tile[y + 1] + c;
+      const int16_t *d2p = d_tile[y + 2] + c;
+      const int16_t *d3p = d_tile[y + 3] + c;
+      const int16_t *d4p = d_tile[y + 4] + c;
+      const int16_t *d5p = d_tile[y + 5] + c;
+      for (int x = 0; x < tw_full; x += 16) {
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_load_si256((const __m256i *)(dp + x));
+        ACC_HBD_M_TOP_STEP(s, d, d0p + x, m0, t0);
+        ACC_HBD_M_TOP_STEP(s, d, d1p + x, m1, t1);
+        ACC_HBD_M_TOP_STEP(s, d, d2p + x, m2, t2);
+        ACC_HBD_M_TOP_STEP(s, d, d3p + x, m3, t3);
+        ACC_HBD_M_TOP_STEP(s, d, d4p + x, m4, t4);
+        ACC_HBD_M_TOP_STEP(s, d, d5p + x, m5, t5);
+      }
+      if (rem_w) {
+        const __m256i tail_mask = load_mask_16bit_avx2(rem_w);
+        const int x = tw_full;
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(dp + x)), tail_mask);
+        ACC_HBD_M_TOP_STEP(s, d, d0p + x, m0, t0);
+        ACC_HBD_M_TOP_STEP(s, d, d1p + x, m1, t1);
+        ACC_HBD_M_TOP_STEP(s, d, d2p + x, m2, t2);
+        ACC_HBD_M_TOP_STEP(s, d, d3p + x, m3, t3);
+        ACC_HBD_M_TOP_STEP(s, d, d4p + x, m4, t4);
+        ACC_HBD_M_TOP_STEP(s, d, d5p + x, m5, t5);
+      }
     }
+    M_acc[c][0] = _mm256_add_epi64(M_acc[c][0], convert_and_add_avx2(m0));
+    M_acc[c][1] = _mm256_add_epi64(M_acc[c][1], convert_and_add_avx2(m1));
+    M_acc[c][2] = _mm256_add_epi64(M_acc[c][2], convert_and_add_avx2(m2));
+    M_acc[c][3] = _mm256_add_epi64(M_acc[c][3], convert_and_add_avx2(m3));
+    M_acc[c][4] = _mm256_add_epi64(M_acc[c][4], convert_and_add_avx2(m4));
+    M_acc[c][5] = _mm256_add_epi64(M_acc[c][5], convert_and_add_avx2(m5));
+    Top_acc[c][0] = _mm256_add_epi64(Top_acc[c][0], convert_and_add_avx2(t0));
+    Top_acc[c][1] = _mm256_add_epi64(Top_acc[c][1], convert_and_add_avx2(t1));
+    Top_acc[c][2] = _mm256_add_epi64(Top_acc[c][2], convert_and_add_avx2(t2));
+    Top_acc[c][3] = _mm256_add_epi64(Top_acc[c][3], convert_and_add_avx2(t3));
+    Top_acc[c][4] = _mm256_add_epi64(Top_acc[c][4], convert_and_add_avx2(t4));
+    Top_acc[c][5] = _mm256_add_epi64(Top_acc[c][5], convert_and_add_avx2(t5));
   }
 
-  uint8_t bit_depth_divider = 1;
-  if (bit_depth == AOM_BITS_12)
-    bit_depth_divider = 16;
-  else if (bit_depth == AOM_BITS_10)
-    bit_depth_divider = 4;
+  // Pass 1b: finish row r = 6 for columns c = 0..5.
+  {
+    __m256i m0 = _mm256_setzero_si256();
+    __m256i m1 = m0, m2 = m0, m3 = m0, m4 = m0, m5 = m0;
+    __m256i t0 = m0, t1 = m0, t2 = m0, t3 = m0, t4 = m0, t5 = m0;
+    for (int y = 0; y < th; ++y) {
+      const int16_t *sp = s_tile[y];
+      const int16_t *dp = d_tile[y];
+      const int16_t *d6p = d_tile[y + 6];
+      for (int x = 0; x < tw_full; x += 16) {
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_load_si256((const __m256i *)(dp + x));
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 0, m0, t0);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 1, m1, t1);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 2, m2, t2);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 3, m3, t3);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 4, m4, t4);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 5, m5, t5);
+      }
+      if (rem_w) {
+        const __m256i tail_mask = load_mask_16bit_avx2(rem_w);
+        const int x = tw_full;
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(dp + x)), tail_mask);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 0, m0, t0);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 1, m1, t1);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 2, m2, t2);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 3, m3, t3);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 4, m4, t4);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x + 5, m5, t5);
+      }
+    }
+    M_acc[0][6] = _mm256_add_epi64(M_acc[0][6], convert_and_add_avx2(m0));
+    M_acc[1][6] = _mm256_add_epi64(M_acc[1][6], convert_and_add_avx2(m1));
+    M_acc[2][6] = _mm256_add_epi64(M_acc[2][6], convert_and_add_avx2(m2));
+    M_acc[3][6] = _mm256_add_epi64(M_acc[3][6], convert_and_add_avx2(m3));
+    M_acc[4][6] = _mm256_add_epi64(M_acc[4][6], convert_and_add_avx2(m4));
+    M_acc[5][6] = _mm256_add_epi64(M_acc[5][6], convert_and_add_avx2(m5));
+    Top_acc[0][6] = _mm256_add_epi64(Top_acc[0][6], convert_and_add_avx2(t0));
+    Top_acc[1][6] = _mm256_add_epi64(Top_acc[1][6], convert_and_add_avx2(t1));
+    Top_acc[2][6] = _mm256_add_epi64(Top_acc[2][6], convert_and_add_avx2(t2));
+    Top_acc[3][6] = _mm256_add_epi64(Top_acc[3][6], convert_and_add_avx2(t3));
+    Top_acc[4][6] = _mm256_add_epi64(Top_acc[4][6], convert_and_add_avx2(t4));
+    Top_acc[5][6] = _mm256_add_epi64(Top_acc[5][6], convert_and_add_avx2(t5));
+  }
 
-  const int64_t avg_square_sum = (int64_t)avg * (int64_t)avg * pixel_count;
-  for (k = 0; k < wiener_win; k++) {
-    for (l = 0; l < wiener_win; l++) {
-      const int32_t idx0 = l * wiener_win + k;
-      M[idx0] = (M_int[k][l] +
-                 (avg_square_sum - (int64_t)avg * (sumX + sumY[k][l]))) /
-                bit_depth_divider;
-      int64_t *H_ = H + idx0 * wiener_win2;
-      int64_t *H_int_ = &H_int[idx0][0];
-      for (m = 0; m < wiener_win; m++) {
-        for (n = 0; n < wiener_win; n++) {
-          H_[m * wiener_win + n] =
-              (H_int_[n * 8 + m] +
-               (avg_square_sum - (int64_t)avg * (sumY[k][l] + sumY[n][m]))) /
-              bit_depth_divider;
+  // Pass 1c: finish corner tap (c = 6, r = 6).
+  {
+    __m256i m6 = _mm256_setzero_si256();
+    __m256i t6 = _mm256_setzero_si256();
+    for (int y = 0; y < th; ++y) {
+      const int16_t *sp = s_tile[y];
+      const int16_t *dp = d_tile[y];
+      const int16_t *d6p = d_tile[y + 6] + 6;
+      for (int x = 0; x < tw_full; x += 16) {
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_load_si256((const __m256i *)(dp + x));
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x, m6, t6);
+      }
+      if (rem_w) {
+        const __m256i tail_mask = load_mask_16bit_avx2(rem_w);
+        const int x = tw_full;
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(dp + x)), tail_mask);
+        ACC_HBD_M_TOP_STEP(s, d, d6p + x, m6, t6);
+      }
+    }
+    M_acc[6][6] = _mm256_add_epi64(M_acc[6][6], convert_and_add_avx2(m6));
+    Top_acc[6][6] = _mm256_add_epi64(Top_acc[6][6], convert_and_add_avx2(t6));
+  }
+
+  // Pass 2: accumulate Left_acc[c][r] = sum d[y+r, x] * d[y, x+c] for
+  // c,r >= 1, pairing row offsets (r, r+1) to share each dp + x + c load.
+  for (int r = 1; r < 7; r += 2) {
+    __m256i la1 = _mm256_setzero_si256();
+    __m256i la2 = la1, la3 = la1, la4 = la1, la5 = la1, la6 = la1;
+    __m256i lb1 = la1, lb2 = la1, lb3 = la1, lb4 = la1, lb5 = la1, lb6 = la1;
+    for (int y = 0; y < th; ++y) {
+      const int16_t *dp = d_tile[y];
+      const int16_t *da = d_tile[y + r];
+      const int16_t *db = d_tile[y + r + 1];
+      for (int x = 0; x < tw_full; x += 16) {
+        const __m256i dA = _mm256_load_si256((const __m256i *)(da + x));
+        const __m256i dB = _mm256_load_si256((const __m256i *)(db + x));
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 1, la1, lb1);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 2, la2, lb2);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 3, la3, lb3);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 4, la4, lb4);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 5, la5, lb5);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 6, la6, lb6);
+      }
+      if (rem_w) {
+        const __m256i tail_mask = load_mask_16bit_avx2(rem_w);
+        const int x = tw_full;
+        const __m256i dA = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(da + x)), tail_mask);
+        const __m256i dB = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(db + x)), tail_mask);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 1, la1, lb1);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 2, la2, lb2);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 3, la3, lb3);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 4, la4, lb4);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 5, la5, lb5);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 6, la6, lb6);
+      }
+    }
+    Left_acc[1][r] =
+        _mm256_add_epi64(Left_acc[1][r], convert_and_add_avx2(la1));
+    Left_acc[2][r] =
+        _mm256_add_epi64(Left_acc[2][r], convert_and_add_avx2(la2));
+    Left_acc[3][r] =
+        _mm256_add_epi64(Left_acc[3][r], convert_and_add_avx2(la3));
+    Left_acc[4][r] =
+        _mm256_add_epi64(Left_acc[4][r], convert_and_add_avx2(la4));
+    Left_acc[5][r] =
+        _mm256_add_epi64(Left_acc[5][r], convert_and_add_avx2(la5));
+    Left_acc[6][r] =
+        _mm256_add_epi64(Left_acc[6][r], convert_and_add_avx2(la6));
+    Left_acc[1][r + 1] =
+        _mm256_add_epi64(Left_acc[1][r + 1], convert_and_add_avx2(lb1));
+    Left_acc[2][r + 1] =
+        _mm256_add_epi64(Left_acc[2][r + 1], convert_and_add_avx2(lb2));
+    Left_acc[3][r + 1] =
+        _mm256_add_epi64(Left_acc[3][r + 1], convert_and_add_avx2(lb3));
+    Left_acc[4][r + 1] =
+        _mm256_add_epi64(Left_acc[4][r + 1], convert_and_add_avx2(lb4));
+    Left_acc[5][r + 1] =
+        _mm256_add_epi64(Left_acc[5][r + 1], convert_and_add_avx2(lb5));
+    Left_acc[6][r + 1] =
+        _mm256_add_epi64(Left_acc[6][r + 1], convert_and_add_avx2(lb6));
+  }
+}
+
+// Accumulate 5x5 M, Top_acc (H[(0,0),(c,r)]), and Left_acc (H[(0,r),(c,0)])
+// over one th x tw mean-subtracted tile.
+static void acc_area_win5_tile_avx2(
+    const int16_t s_tile[HBD_WIENER_TILE_H][HBD_WIENER_TILE_W],
+    const int16_t d_tile[HBD_WIENER_DGD_H][HBD_WIENER_DGD_W], int th, int tw,
+    __m256i M_acc[WIENER_WIN][WIENER_WIN],
+    __m256i Top_acc[WIENER_WIN][WIENER_WIN],
+    __m256i Left_acc[WIENER_WIN][WIENER_WIN]) {
+  const int tw_full = tw & ~15;
+  const int rem_w = tw & 15;
+
+  for (int c = 0; c < 5; ++c) {
+    __m256i m0 = _mm256_setzero_si256();
+    __m256i m1 = m0, m2 = m0, m3 = m0, m4 = m0;
+    __m256i t0 = m0, t1 = m0, t2 = m0, t3 = m0, t4 = m0;
+    for (int y = 0; y < th; ++y) {
+      const int16_t *sp = s_tile[y];
+      const int16_t *dp = d_tile[y];
+      const int16_t *d0p = d_tile[y + 0] + c;
+      const int16_t *d1p = d_tile[y + 1] + c;
+      const int16_t *d2p = d_tile[y + 2] + c;
+      const int16_t *d3p = d_tile[y + 3] + c;
+      const int16_t *d4p = d_tile[y + 4] + c;
+      for (int x = 0; x < tw_full; x += 16) {
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_load_si256((const __m256i *)(dp + x));
+        ACC_HBD_M_TOP_STEP(s, d, d0p + x, m0, t0);
+        ACC_HBD_M_TOP_STEP(s, d, d1p + x, m1, t1);
+        ACC_HBD_M_TOP_STEP(s, d, d2p + x, m2, t2);
+        ACC_HBD_M_TOP_STEP(s, d, d3p + x, m3, t3);
+        ACC_HBD_M_TOP_STEP(s, d, d4p + x, m4, t4);
+      }
+      if (rem_w) {
+        const __m256i tail_mask = load_mask_16bit_avx2(rem_w);
+        const int x = tw_full;
+        const __m256i s = _mm256_load_si256((const __m256i *)(sp + x));
+        const __m256i d = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(dp + x)), tail_mask);
+        ACC_HBD_M_TOP_STEP(s, d, d0p + x, m0, t0);
+        ACC_HBD_M_TOP_STEP(s, d, d1p + x, m1, t1);
+        ACC_HBD_M_TOP_STEP(s, d, d2p + x, m2, t2);
+        ACC_HBD_M_TOP_STEP(s, d, d3p + x, m3, t3);
+        ACC_HBD_M_TOP_STEP(s, d, d4p + x, m4, t4);
+      }
+    }
+    M_acc[c][0] = _mm256_add_epi64(M_acc[c][0], convert_and_add_avx2(m0));
+    M_acc[c][1] = _mm256_add_epi64(M_acc[c][1], convert_and_add_avx2(m1));
+    M_acc[c][2] = _mm256_add_epi64(M_acc[c][2], convert_and_add_avx2(m2));
+    M_acc[c][3] = _mm256_add_epi64(M_acc[c][3], convert_and_add_avx2(m3));
+    M_acc[c][4] = _mm256_add_epi64(M_acc[c][4], convert_and_add_avx2(m4));
+    Top_acc[c][0] = _mm256_add_epi64(Top_acc[c][0], convert_and_add_avx2(t0));
+    Top_acc[c][1] = _mm256_add_epi64(Top_acc[c][1], convert_and_add_avx2(t1));
+    Top_acc[c][2] = _mm256_add_epi64(Top_acc[c][2], convert_and_add_avx2(t2));
+    Top_acc[c][3] = _mm256_add_epi64(Top_acc[c][3], convert_and_add_avx2(t3));
+    Top_acc[c][4] = _mm256_add_epi64(Top_acc[c][4], convert_and_add_avx2(t4));
+  }
+
+  // Accumulate Left_acc[c][r] for c,r >= 1, pairing rows (r, r+1).
+  for (int r = 1; r < 5; r += 2) {
+    __m256i la1 = _mm256_setzero_si256();
+    __m256i la2 = la1, la3 = la1, la4 = la1;
+    __m256i lb1 = la1, lb2 = la1, lb3 = la1, lb4 = la1;
+    for (int y = 0; y < th; ++y) {
+      const int16_t *dp = d_tile[y];
+      const int16_t *da = d_tile[y + r];
+      const int16_t *db = d_tile[y + r + 1];
+      for (int x = 0; x < tw_full; x += 16) {
+        const __m256i dA = _mm256_load_si256((const __m256i *)(da + x));
+        const __m256i dB = _mm256_load_si256((const __m256i *)(db + x));
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 1, la1, lb1);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 2, la2, lb2);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 3, la3, lb3);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 4, la4, lb4);
+      }
+      if (rem_w) {
+        const __m256i tail_mask = load_mask_16bit_avx2(rem_w);
+        const int x = tw_full;
+        const __m256i dA = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(da + x)), tail_mask);
+        const __m256i dB = _mm256_and_si256(
+            _mm256_load_si256((const __m256i *)(db + x)), tail_mask);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 1, la1, lb1);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 2, la2, lb2);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 3, la3, lb3);
+        ACC_HBD_M_TOP_STEP(dA, dB, dp + x + 4, la4, lb4);
+      }
+    }
+    Left_acc[1][r] =
+        _mm256_add_epi64(Left_acc[1][r], convert_and_add_avx2(la1));
+    Left_acc[2][r] =
+        _mm256_add_epi64(Left_acc[2][r], convert_and_add_avx2(la2));
+    Left_acc[3][r] =
+        _mm256_add_epi64(Left_acc[3][r], convert_and_add_avx2(la3));
+    Left_acc[4][r] =
+        _mm256_add_epi64(Left_acc[4][r], convert_and_add_avx2(la4));
+    Left_acc[1][r + 1] =
+        _mm256_add_epi64(Left_acc[1][r + 1], convert_and_add_avx2(lb1));
+    Left_acc[2][r + 1] =
+        _mm256_add_epi64(Left_acc[2][r + 1], convert_and_add_avx2(lb2));
+    Left_acc[3][r + 1] =
+        _mm256_add_epi64(Left_acc[3][r + 1], convert_and_add_avx2(lb3));
+    Left_acc[4][r + 1] =
+        _mm256_add_epi64(Left_acc[4][r + 1], convert_and_add_avx2(lb4));
+  }
+#undef ACC_HBD_M_TOP_STEP
+}
+
+// Reconstruct vertical shift blocks H[(0,r0+1), (c1,r1+1)] from
+// H[(0,r0), (c1,r1)]: shifting both vertical offsets down by 1 subtracts
+// the top boundary row T and adds the bottom boundary row B.
+static void compute_vert_deltas_highbd_avx2(const uint16_t *dgd_win,
+                                            int dgd_stride, int width,
+                                            int height, uint16_t avg, int win,
+                                            int64_t *H) {
+  const int win2 = win * win;
+  const int w1 = win - 1;
+  // Per 256-pel strip, each int32 lane accumulates <= 32 signed madd_epi16
+  // pairs (12-bit max: 16 * 4 * 4095^2 = 1.07e9 < INT32_MAX).
+  assert(width > 0);
+  assert(win == WIENER_WIN || win == WIENER_WIN_CHROMA);
+  int64_t delta_v[WIENER_WIN][WIENER_WIN - 1][WIENER_WIN - 1];
+  DECLARE_ALIGNED(32, int16_t, T_row[WIENER_WIN - 1][HBD_WIENER_STRIP_PAD]);
+  DECLARE_ALIGNED(32, int16_t, B_row[WIENER_WIN - 1][HBD_WIENER_STRIP_PAD]);
+  const __m256i zero = _mm256_setzero_si256();
+
+  int x_base = 0;
+  do {
+    const int bw = AOMMIN(HBD_WIENER_STRIP, width - x_base);
+    const int bw16 = bw & ~15;
+    const int rem_w = bw & 15;
+    const int dw = bw + w1;
+
+    for (int r = 0; r < w1; ++r) {
+      sub_avg_row_highbd_avx2(dgd_win + (ptrdiff_t)r * dgd_stride + x_base,
+                              T_row[r], dw, avg);
+      sub_avg_row_highbd_avx2(
+          dgd_win + (ptrdiff_t)(height + r) * dgd_stride + x_base, B_row[r], dw,
+          avg);
+      _mm256_storeu_si256((__m256i *)(T_row[r] + dw), zero);
+      _mm256_storeu_si256((__m256i *)(B_row[r] + dw), zero);
+    }
+
+    for (int c1 = 0; c1 < win; ++c1) {
+      for (int r0 = 0; r0 < w1; ++r0) {
+        const int r1_start = (c1 == 0) ? r0 : 0;
+        __m256i acc[WIENER_WIN - 1];
+        for (int r1 = 0; r1 < WIENER_WIN - 1; ++r1) acc[r1] = zero;
+
+        for (int x = 0; x < bw16; x += 16) {
+          const __m256i t0 =
+              _mm256_load_si256((const __m256i *)(T_row[r0] + x));
+          const __m256i b0 =
+              _mm256_load_si256((const __m256i *)(B_row[r0] + x));
+          for (int r1 = r1_start; r1 < w1; ++r1) {
+            const __m256i t1 =
+                _mm256_loadu_si256((const __m256i *)(T_row[r1] + x + c1));
+            const __m256i b1 =
+                _mm256_loadu_si256((const __m256i *)(B_row[r1] + x + c1));
+            acc[r1] = _mm256_add_epi32(acc[r1], _mm256_madd_epi16(b0, b1));
+            acc[r1] = _mm256_sub_epi32(acc[r1], _mm256_madd_epi16(t0, t1));
+          }
+        }
+        if (rem_w) {
+          const __m256i tail_mask = load_mask_16bit_avx2(rem_w);
+          const int x = bw16;
+          const __m256i t0 = _mm256_and_si256(
+              _mm256_load_si256((const __m256i *)(T_row[r0] + x)), tail_mask);
+          const __m256i b0 = _mm256_and_si256(
+              _mm256_load_si256((const __m256i *)(B_row[r0] + x)), tail_mask);
+          for (int r1 = r1_start; r1 < w1; ++r1) {
+            const __m256i t1 =
+                _mm256_loadu_si256((const __m256i *)(T_row[r1] + x + c1));
+            const __m256i b1 =
+                _mm256_loadu_si256((const __m256i *)(B_row[r1] + x + c1));
+            acc[r1] = _mm256_add_epi32(acc[r1], _mm256_madd_epi16(b0, b1));
+            acc[r1] = _mm256_sub_epi32(acc[r1], _mm256_madd_epi16(t0, t1));
+          }
+        }
+        for (int r1 = r1_start; r1 < w1; ++r1) {
+          const int64_t dv = hadd_i32_to_i64_avx2(&acc[r1]);
+          delta_v[c1][r0][r1] = (x_base == 0) ? dv : delta_v[c1][r0][r1] + dv;
+        }
+      }
+    }
+    x_base += HBD_WIENER_STRIP;
+  } while (x_base < width);
+
+  // Propagate vertical boundary deltas down each column block (for c1 = 0,
+  // only r1 >= r0 lies in the upper triangle of H).
+  for (int r0 = 0; r0 < w1; ++r0) {
+    for (int r1 = r0; r1 < w1; ++r1) {
+      H[(r0 + 1) * win2 + (r1 + 1)] = H[r0 * win2 + r1] + delta_v[0][r0][r1];
+    }
+  }
+  for (int c1 = 1; c1 < win; ++c1) {
+    for (int r0 = 0; r0 < w1; ++r0) {
+      for (int r1 = 0; r1 < w1; ++r1) {
+        H[(r0 + 1) * win2 + c1 * win + (r1 + 1)] =
+            H[r0 * win2 + c1 * win + r1] + delta_v[c1][r0][r1];
+      }
+    }
+  }
+}
+
+// Reconstruct remaining upper-triangular column blocks (c0+1, c1+1) from
+// (c0, c1) for 0 <= c0 <= c1 < win - 1: shifting both horizontal offsets
+// right by 1 subtracts left boundary column L and adds right column R.
+static void compute_horiz_deltas_highbd_avx2(const uint16_t *dgd_win,
+                                             int dgd_stride, int width,
+                                             int height, uint16_t avg, int win,
+                                             int64_t *H) {
+  const int win2 = win * win;
+  const int w1 = win - 1;
+  assert(height > 0);
+  assert(win == WIENER_WIN || win == WIENER_WIN_CHROMA);
+  // Per 256-pel strip, each int32 lane accumulates <= 32 signed madd_epi16
+  // pairs (12-bit max: 16 * 4 * 4095^2 = 1.07e9 < INT32_MAX).
+  int64_t delta_h[HBD_WIENER_MAX_PAIRS][WIENER_WIN][WIENER_WIN];
+  DECLARE_ALIGNED(32, int16_t, L_col[WIENER_WIN - 1][HBD_WIENER_STRIP_PAD]);
+  DECLARE_ALIGNED(32, int16_t, R_col[WIENER_WIN - 1][HBD_WIENER_STRIP_PAD]);
+  const __m256i zero = _mm256_setzero_si256();
+
+  int y_base = 0;
+  do {
+    const int bh = AOMMIN(HBD_WIENER_STRIP, height - y_base);
+    const int bh16 = bh & ~15;
+    const int rem_h = bh & 15;
+    const int dh = bh + w1;
+
+    for (int y = 0; y < dh; ++y) {
+      const uint16_t *lp = dgd_win + (ptrdiff_t)(y_base + y) * dgd_stride;
+      const uint16_t *rp = lp + width;
+      for (int c = 0; c < w1; ++c) {
+        L_col[c][y] = (int16_t)(lp[c] - avg);
+        R_col[c][y] = (int16_t)(rp[c] - avg);
+      }
+    }
+    for (int c = 0; c < w1; ++c) {
+      _mm256_storeu_si256((__m256i *)(L_col[c] + dh), zero);
+      _mm256_storeu_si256((__m256i *)(R_col[c] + dh), zero);
+    }
+
+    int pair_idx = 0;
+    for (int c0 = 0; c0 < w1; ++c0) {
+      for (int c1 = c0; c1 < w1; ++c1, ++pair_idx) {
+        for (int r0 = 0; r0 < win; ++r0) {
+          const int r1_start = (c0 == c1) ? r0 : 0;
+          __m256i acc[WIENER_WIN];
+          for (int r1 = 0; r1 < WIENER_WIN; ++r1) acc[r1] = zero;
+
+          for (int y = 0; y < bh16; y += 16) {
+            const __m256i l0 =
+                _mm256_loadu_si256((const __m256i *)(L_col[c0] + y + r0));
+            const __m256i r0v =
+                _mm256_loadu_si256((const __m256i *)(R_col[c0] + y + r0));
+            for (int r1 = r1_start; r1 < win; ++r1) {
+              const __m256i l1 =
+                  _mm256_loadu_si256((const __m256i *)(L_col[c1] + y + r1));
+              const __m256i r1v =
+                  _mm256_loadu_si256((const __m256i *)(R_col[c1] + y + r1));
+              acc[r1] = _mm256_add_epi32(acc[r1], _mm256_madd_epi16(r0v, r1v));
+              acc[r1] = _mm256_sub_epi32(acc[r1], _mm256_madd_epi16(l0, l1));
+            }
+          }
+          if (rem_h) {
+            const __m256i tail_mask = load_mask_16bit_avx2(rem_h);
+            const int y = bh16;
+            const __m256i l0 = _mm256_and_si256(
+                _mm256_loadu_si256((const __m256i *)(L_col[c0] + y + r0)),
+                tail_mask);
+            const __m256i r0v = _mm256_and_si256(
+                _mm256_loadu_si256((const __m256i *)(R_col[c0] + y + r0)),
+                tail_mask);
+            for (int r1 = r1_start; r1 < win; ++r1) {
+              const __m256i l1 =
+                  _mm256_loadu_si256((const __m256i *)(L_col[c1] + y + r1));
+              const __m256i r1v =
+                  _mm256_loadu_si256((const __m256i *)(R_col[c1] + y + r1));
+              acc[r1] = _mm256_add_epi32(acc[r1], _mm256_madd_epi16(r0v, r1v));
+              acc[r1] = _mm256_sub_epi32(acc[r1], _mm256_madd_epi16(l0, l1));
+            }
+          }
+          for (int r1 = r1_start; r1 < win; ++r1) {
+            const int64_t dh_val = hadd_i32_to_i64_avx2(&acc[r1]);
+            delta_h[pair_idx][r0][r1] =
+                (y_base == 0) ? dh_val : delta_h[pair_idx][r0][r1] + dh_val;
+          }
+        }
+      }
+    }
+    y_base += HBD_WIENER_STRIP;
+  } while (y_base < height);
+
+  int pair_idx = 0;
+  for (int c0 = 0; c0 < w1; ++c0) {
+    for (int c1 = c0; c1 < w1; ++c1, ++pair_idx) {
+      const int src_blk = c0 * win * win2 + c1 * win;
+      const int dst_blk = (c0 + 1) * win * win2 + (c1 + 1) * win;
+      for (int r0 = 0; r0 < win; ++r0) {
+        const int r1_start = (c0 == c1) ? r0 : 0;
+        for (int r1 = r1_start; r1 < win; ++r1) {
+          H[dst_blk + r0 * win2 + r1] =
+              H[src_blk + r0 * win2 + r1] + delta_h[pair_idx][r0][r1];
         }
       }
     }
   }
 }
 
-static inline void acc_stat_highbd_win5_one_line_avx2(
-    const uint16_t *dgd, const uint16_t *src, int h_start, int h_end,
-    int dgd_stride, const __m256i *shuffle, int32_t *sumX,
-    int32_t sumY[WIENER_WIN_CHROMA][WIENER_WIN_CHROMA],
-    int64_t M_int[WIENER_WIN_CHROMA][WIENER_WIN_CHROMA],
-    int64_t H_int[WIENER_WIN2_CHROMA][WIENER_WIN_CHROMA * 8]) {
-  int j, k, l;
-  const int wiener_win = WIENER_WIN_CHROMA;
-  // Main loop handles two pixels at a time
-  // We can assume that h_start is even, since it will always be aligned to
-  // a tile edge + some number of restoration units, and both of those will
-  // be 64-pixel aligned.
-  // However, at the edge of the image, h_end may be odd, so we need to handle
-  // that case correctly.
-  assert(h_start % 2 == 0);
-  const int h_end_even = h_end & ~1;
-  const int has_odd_pixel = h_end & 1;
-  for (j = h_start; j < h_end_even; j += 2) {
-    const uint16_t X1 = src[j];
-    const uint16_t X2 = src[j + 1];
-    *sumX += X1 + X2;
-    const uint16_t *dgd_ij = dgd + j;
-    for (k = 0; k < wiener_win; k++) {
-      const uint16_t *dgd_ijk = dgd_ij + k * dgd_stride;
-      for (l = 0; l < wiener_win; l++) {
-        int64_t *H_ = &H_int[(l * wiener_win + k)][0];
-        const uint16_t D1 = dgd_ijk[l];
-        const uint16_t D2 = dgd_ijk[l + 1];
-        sumY[k][l] += D1 + D2;
-        M_int[k][l] += D1 * X1 + D2 * X2;
-
-        // Load two u16 values from dgd_ijkl combined as a u32,
-        // then broadcast to 8x u32 slots of a 256
-        const __m256i dgd_ijkl = _mm256_set1_epi32(loadu_int32(dgd_ijk + l));
-        // dgd_ijkl = [x y x y x y x y] [x y x y x y x y] where each is a u16
-
-        acc_stat_highbd_avx2(H_ + 0 * 8, dgd_ij + 0 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 1 * 8, dgd_ij + 1 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 2 * 8, dgd_ij + 2 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 3 * 8, dgd_ij + 3 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 4 * 8, dgd_ij + 4 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-      }
-    }
-  }
-  // If the width is odd, add in the final pixel
-  if (has_odd_pixel) {
-    const uint16_t X1 = src[j];
-    *sumX += X1;
-    const uint16_t *dgd_ij = dgd + j;
-    for (k = 0; k < wiener_win; k++) {
-      const uint16_t *dgd_ijk = dgd_ij + k * dgd_stride;
-      for (l = 0; l < wiener_win; l++) {
-        int64_t *H_ = &H_int[(l * wiener_win + k)][0];
-        const uint16_t D1 = dgd_ijk[l];
-        sumY[k][l] += D1;
-        M_int[k][l] += D1 * X1;
-
-        // The `acc_stat_highbd_avx2` function wants its input to have
-        // interleaved copies of two pixels, but we only have one. However, the
-        // pixels are (effectively) used as inputs to a multiply-accumulate. So
-        // if we set the extra pixel slot to 0, then it is effectively ignored.
-        const __m256i dgd_ijkl = _mm256_set1_epi32((int)D1);
-
-        acc_stat_highbd_avx2(H_ + 0 * 8, dgd_ij + 0 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 1 * 8, dgd_ij + 1 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 2 * 8, dgd_ij + 2 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 3 * 8, dgd_ij + 3 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-        acc_stat_highbd_avx2(H_ + 4 * 8, dgd_ij + 4 * dgd_stride, shuffle,
-                             &dgd_ijkl);
-      }
-    }
-  }
-}
-
-static inline void compute_stats_highbd_win5_opt_avx2(
-    const uint8_t *dgd8, const uint8_t *src8, int h_start, int h_end,
-    int v_start, int v_end, int dgd_stride, int src_stride, int64_t *M,
-    int64_t *H, aom_bit_depth_t bit_depth) {
-  int i, j, k, l, m, n;
-  const int wiener_win = WIENER_WIN_CHROMA;
-  const int pixel_count = (h_end - h_start) * (v_end - v_start);
-  const int wiener_win2 = wiener_win * wiener_win;
-  const int wiener_halfwin = (wiener_win >> 1);
+static void compute_stats_highbd_win_avx2(const uint8_t *dgd8,
+                                          const uint8_t *src8, int h_start,
+                                          int h_end, int v_start, int v_end,
+                                          int dgd_stride, int src_stride,
+                                          int64_t *M, int64_t *H,
+                                          aom_bit_depth_t bit_depth, int win) {
+  assert(win == WIENER_WIN || win == WIENER_WIN_CHROMA);
+  assert(bit_depth == AOM_BITS_8 || bit_depth == AOM_BITS_10 ||
+         bit_depth == AOM_BITS_12);
+  const int width = h_end - h_start;
+  const int height = v_end - v_start;
+  assert(width > 0 && height > 0);
+  const int win2 = win * win;
+  const int halfwin = win >> 1;
   const uint16_t *src = CONVERT_TO_SHORTPTR(src8);
   const uint16_t *dgd = CONVERT_TO_SHORTPTR(dgd8);
   const uint16_t avg =
-      find_average_highbd(dgd, h_start, h_end, v_start, v_end, dgd_stride);
+      find_average_highbd_avx2(dgd, h_start, h_end, v_start, v_end, dgd_stride);
 
-  int64_t M_int64[WIENER_WIN_CHROMA][WIENER_WIN_CHROMA] = { { 0 } };
-  DECLARE_ALIGNED(
-      32, int64_t,
-      H_int64[WIENER_WIN2_CHROMA][WIENER_WIN_CHROMA * 8]) = { { 0 } };
-  int32_t sumY[WIENER_WIN_CHROMA][WIENER_WIN_CHROMA] = { { 0 } };
-  int32_t sumX = 0;
-  const uint16_t *dgd_win = dgd - wiener_halfwin * dgd_stride - wiener_halfwin;
+  const uint16_t *src_start = src + (ptrdiff_t)v_start * src_stride + h_start;
+  const uint16_t *dgd_win =
+      dgd + (ptrdiff_t)(v_start - halfwin) * dgd_stride + (h_start - halfwin);
 
-  const __m256i shuffle = yy_loadu_256(g_shuffle_stats_highbd_data);
-  for (j = v_start; j < v_end; j += 64) {
-    const int vert_end = AOMMIN(64, v_end - j) + j;
-    for (i = j; i < vert_end; i++) {
-      acc_stat_highbd_win5_one_line_avx2(
-          dgd_win + i * dgd_stride, src + i * src_stride, h_start, h_end,
-          dgd_stride, &shuffle, &sumX, sumY, M_int64, H_int64);
+  DECLARE_ALIGNED(32, __m256i, M_acc[WIENER_WIN][WIENER_WIN]);
+  DECLARE_ALIGNED(32, __m256i, Top_acc[WIENER_WIN][WIENER_WIN]);
+  DECLARE_ALIGNED(32, __m256i, Left_acc[WIENER_WIN][WIENER_WIN]);
+  const __m256i zero = _mm256_setzero_si256();
+  for (int c = 0; c < win; ++c) {
+    for (int r = 0; r < win; ++r) {
+      M_acc[c][r] = zero;
+      Top_acc[c][r] = zero;
+      Left_acc[c][r] = zero;
     }
   }
 
-  uint8_t bit_depth_divider = 1;
-  if (bit_depth == AOM_BITS_12)
-    bit_depth_divider = 16;
-  else if (bit_depth == AOM_BITS_10)
-    bit_depth_divider = 4;
+  DECLARE_ALIGNED(32, int16_t, s_tile[HBD_WIENER_TILE_H][HBD_WIENER_TILE_W]);
+  DECLARE_ALIGNED(32, int16_t, d_tile[HBD_WIENER_DGD_H][HBD_WIENER_DGD_W]);
+  // Keep per-lane int32 sums within INT32_MAX: 12-bit 4x128 accumulates 32
+  // pairs (32 * 2 * 4095^2 = 1.07e9); <= 10-bit 16x128 accumulates 128 pairs
+  // (128 * 2 * 1023^2 = 2.68e8).
+  const int tile_h_max =
+      (bit_depth == AOM_BITS_12) ? HBD_WIENER_TILE_H_12B : HBD_WIENER_TILE_H;
 
-  const int64_t avg_square_sum = (int64_t)avg * (int64_t)avg * pixel_count;
-  for (k = 0; k < wiener_win; k++) {
-    for (l = 0; l < wiener_win; l++) {
-      const int32_t idx0 = l * wiener_win + k;
-      M[idx0] = (M_int64[k][l] +
-                 (avg_square_sum - (int64_t)avg * (sumX + sumY[k][l]))) /
-                bit_depth_divider;
-      int64_t *H_ = H + idx0 * wiener_win2;
-      int64_t *H_int_ = &H_int64[idx0][0];
-      for (m = 0; m < wiener_win; m++) {
-        for (n = 0; n < wiener_win; n++) {
-          H_[m * wiener_win + n] =
-              (H_int_[n * 8 + m] +
-               (avg_square_sum - (int64_t)avg * (sumY[k][l] + sumY[n][m]))) /
-              bit_depth_divider;
-        }
+  for (int y_base = 0; y_base < height; y_base += tile_h_max) {
+    const int th = AOMMIN(tile_h_max, height - y_base);
+    for (int x_base = 0; x_base < width; x_base += HBD_WIENER_TILE_W) {
+      const int tw = AOMMIN(HBD_WIENER_TILE_W, width - x_base);
+      const int dw = tw + win - 1;
+
+      for (int y = 0; y < th; ++y) {
+        sub_avg_row_highbd_avx2(
+            src_start + (ptrdiff_t)(y_base + y) * src_stride + x_base,
+            s_tile[y], tw, avg);
+      }
+      for (int y = 0; y < th + win - 1; ++y) {
+        sub_avg_row_highbd_avx2(
+            dgd_win + (ptrdiff_t)(y_base + y) * dgd_stride + x_base, d_tile[y],
+            dw, avg);
+        _mm256_storeu_si256((__m256i *)(d_tile[y] + dw), zero);
+      }
+
+      if (win == WIENER_WIN) {
+        acc_area_win7_tile_avx2(s_tile, d_tile, th, tw, M_acc, Top_acc,
+                                Left_acc);
+      } else {
+        acc_area_win5_tile_avx2(s_tile, d_tile, th, tw, M_acc, Top_acc,
+                                Left_acc);
       }
     }
   }
+
+  // Reduce border accumulators into M, top row of H, and left border of H.
+  for (int c = 0; c < win; ++c) {
+    for (int r = 0; r < win; ++r) {
+      store_hadd_one_64_avx2(&M[c * win + r], &M_acc[c][r]);
+      store_hadd_one_64_avx2(&H[c * win + r], &Top_acc[c][r]);
+    }
+  }
+  for (int c = 1; c < win; ++c) {
+    for (int r = 1; r < win; ++r) {
+      store_hadd_one_64_avx2(&H[r * win2 + c * win], &Left_acc[c][r]);
+    }
+  }
+
+  compute_vert_deltas_highbd_avx2(dgd_win, dgd_stride, width, height, avg, win,
+                                  H);
+  compute_horiz_deltas_highbd_avx2(dgd_win, dgd_stride, width, height, avg, win,
+                                   H);
+
+  // Scale upper-triangular H and M to 8-bit range before mirroring.
+  if (bit_depth == AOM_BITS_10) {
+    for (int i = 0; i < win2; ++i) {
+      M[i] /= 4;
+      for (int j = i; j < win2; ++j) {
+        H[i * win2 + j] /= 4;
+      }
+    }
+  } else if (bit_depth == AOM_BITS_12) {
+    for (int i = 0; i < win2; ++i) {
+      M[i] /= 16;
+      for (int j = i; j < win2; ++j) {
+        H[i * win2 + j] /= 16;
+      }
+    }
+  }
+
+  fill_lower_triag_elements_avx2(win2, H);
 }
 
 void av1_compute_stats_highbd_avx2(int wiener_win, const uint8_t *dgd8,
@@ -351,24 +755,26 @@ void av1_compute_stats_highbd_avx2(int wiener_win, const uint8_t *dgd8,
                                    int v_start, int v_end, int dgd_stride,
                                    int src_stride, int64_t *M, int64_t *H,
                                    aom_bit_depth_t bit_depth) {
-  if (wiener_win == WIENER_WIN) {
+  if (wiener_win == WIENER_WIN || wiener_win == WIENER_WIN_CHROMA) {
     (void)dgd_avg;
     (void)src_avg;
-    compute_stats_highbd_win7_opt_avx2(dgd8, src8, h_start, h_end, v_start,
-                                       v_end, dgd_stride, src_stride, M, H,
-                                       bit_depth);
-  } else if (wiener_win == WIENER_WIN_CHROMA) {
-    (void)dgd_avg;
-    (void)src_avg;
-    compute_stats_highbd_win5_opt_avx2(dgd8, src8, h_start, h_end, v_start,
-                                       v_end, dgd_stride, src_stride, M, H,
-                                       bit_depth);
+    compute_stats_highbd_win_avx2(dgd8, src8, h_start, h_end, v_start, v_end,
+                                  dgd_stride, src_stride, M, H, bit_depth,
+                                  wiener_win);
   } else {
     av1_compute_stats_highbd_c(wiener_win, dgd8, src8, dgd_avg, src_avg,
                                h_start, h_end, v_start, v_end, dgd_stride,
                                src_stride, M, H, bit_depth);
   }
 }
+#undef HBD_WIENER_MAX_PAIRS
+#undef HBD_WIENER_STRIP_PAD
+#undef HBD_WIENER_STRIP
+#undef HBD_WIENER_DGD_W
+#undef HBD_WIENER_DGD_H
+#undef HBD_WIENER_TILE_W
+#undef HBD_WIENER_TILE_H_12B
+#undef HBD_WIENER_TILE_H
 #endif  // CONFIG_AV1_HIGHBITDEPTH
 
 static inline void madd_and_accum_avx2(__m256i src, __m256i dgd, __m256i *sum) {
@@ -465,6 +871,12 @@ static const int16_t mask_16bit[32] = {
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  // 16 bytes
   0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,   // 16 bytes
 };
+
+#if CONFIG_AV1_HIGHBITDEPTH
+static inline __m256i load_mask_16bit_avx2(int count) {
+  return _mm256_loadu_si256((const __m256i *)(&mask_16bit[16 - count]));
+}
+#endif  // CONFIG_AV1_HIGHBITDEPTH
 
 static inline uint8_t calc_dgd_buf_avg_avx2(const uint8_t *src, int32_t h_start,
                                             int32_t h_end, int32_t v_start,
