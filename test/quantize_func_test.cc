@@ -1032,6 +1032,21 @@ const QuantizeParam<QuantizeFunc> kQParamArrayNEON[] = {
   make_tuple(&quan_b_qm_wrapper<av1_quantize_b_qm_c, TX_64X64>,
              &quan_b_qm_wrapper<av1_quantize_b_qm_neon, TX_64X64>,
              static_cast<TX_SIZE>(TX_64X64), TYPE_B, AOM_BITS_8),
+  make_tuple(&quan_b_qm_wrapper<av1_quantize_b_qm_c, TX_4X4, 0>,
+             &quan_b_qm_wrapper<av1_quantize_b_qm_neon, TX_4X4, 0>,
+             static_cast<TX_SIZE>(TX_4X4), TYPE_B, AOM_BITS_8),
+  make_tuple(&quan_b_qm_wrapper<av1_quantize_b_qm_c, TX_8X8, 0>,
+             &quan_b_qm_wrapper<av1_quantize_b_qm_neon, TX_8X8, 0>,
+             static_cast<TX_SIZE>(TX_8X8), TYPE_B, AOM_BITS_8),
+  make_tuple(&quan_b_qm_wrapper<av1_quantize_b_qm_c, TX_16X16, 0>,
+             &quan_b_qm_wrapper<av1_quantize_b_qm_neon, TX_16X16, 0>,
+             static_cast<TX_SIZE>(TX_16X16), TYPE_B, AOM_BITS_8),
+  make_tuple(&quan_b_qm_wrapper<av1_quantize_b_qm_c, TX_32X32, 0>,
+             &quan_b_qm_wrapper<av1_quantize_b_qm_neon, TX_32X32, 0>,
+             static_cast<TX_SIZE>(TX_32X32), TYPE_B, AOM_BITS_8),
+  make_tuple(&quan_b_qm_wrapper<av1_quantize_b_qm_c, TX_64X64, 0>,
+             &quan_b_qm_wrapper<av1_quantize_b_qm_neon, TX_64X64, 0>,
+             static_cast<TX_SIZE>(TX_64X64), TYPE_B, AOM_BITS_8),
 #endif  // CONFIG_QUANT_MATRIX || CONFIG_AV1_DECODER
 
 #if CONFIG_AV1_HIGHBITDEPTH
