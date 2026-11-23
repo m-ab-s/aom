@@ -629,6 +629,180 @@ static AOM_NOINLINE void nn_predict_hidden_neon(
   }
 }
 
+#if AOM_ARCH_AARCH64
+static inline void nn_part_branch_l0_8(const float *const input_nodes,
+                                       int num_inputs, const float *const w0,
+                                       const float *const b0,
+                                       float32x4_t *const out_lo,
+                                       float32x4_t *const out_hi) {
+  assert(num_inputs >= 4);
+  const float32x4_t zero = vdupq_n_f32(0.0f);
+  const float *const ww0 = w0;
+  const float *const ww2 = w0 + 2 * num_inputs;
+  const float *const ww4 = w0 + 4 * num_inputs;
+  const float *const ww6 = w0 + 6 * num_inputs;
+
+  // Peel the first 4 inputs with vmulq_f32 to avoid zero-initializing vadd0..7
+  // while preserving exact 4-lane FP accumulation order for all num_inputs
+  // >= 4.
+  const float32x4_t in0 = vld1q_f32(&input_nodes[0]);
+  float32x4_t vadd0 = vmulq_f32(in0, vld1q_f32(&ww0[0]));
+  float32x4_t vadd1 = vmulq_f32(in0, vld1q_f32(&ww0[num_inputs]));
+  float32x4_t vadd2 = vmulq_f32(in0, vld1q_f32(&ww2[0]));
+  float32x4_t vadd3 = vmulq_f32(in0, vld1q_f32(&ww2[num_inputs]));
+  float32x4_t vadd4 = vmulq_f32(in0, vld1q_f32(&ww4[0]));
+  float32x4_t vadd5 = vmulq_f32(in0, vld1q_f32(&ww4[num_inputs]));
+  float32x4_t vadd6 = vmulq_f32(in0, vld1q_f32(&ww6[0]));
+  float32x4_t vadd7 = vmulq_f32(in0, vld1q_f32(&ww6[num_inputs]));
+
+  int j = num_inputs - 4;
+  int in = 4;
+  while (j >= 8) {
+    const float32x4_t in_l = vld1q_f32(&input_nodes[in]);
+    const float32x4_t in_h = vld1q_f32(&input_nodes[in + 4]);
+    vadd0 = vmlaq_f32(vadd0, in_l, vld1q_f32(&ww0[in]));
+    vadd1 = vmlaq_f32(vadd1, in_l, vld1q_f32(&ww0[in + num_inputs]));
+    vadd2 = vmlaq_f32(vadd2, in_l, vld1q_f32(&ww2[in]));
+    vadd3 = vmlaq_f32(vadd3, in_l, vld1q_f32(&ww2[in + num_inputs]));
+    vadd4 = vmlaq_f32(vadd4, in_l, vld1q_f32(&ww4[in]));
+    vadd5 = vmlaq_f32(vadd5, in_l, vld1q_f32(&ww4[in + num_inputs]));
+    vadd6 = vmlaq_f32(vadd6, in_l, vld1q_f32(&ww6[in]));
+    vadd7 = vmlaq_f32(vadd7, in_l, vld1q_f32(&ww6[in + num_inputs]));
+    vadd0 = vmlaq_f32(vadd0, in_h, vld1q_f32(&ww0[in + 4]));
+    vadd1 = vmlaq_f32(vadd1, in_h, vld1q_f32(&ww0[in + num_inputs + 4]));
+    vadd2 = vmlaq_f32(vadd2, in_h, vld1q_f32(&ww2[in + 4]));
+    vadd3 = vmlaq_f32(vadd3, in_h, vld1q_f32(&ww2[in + num_inputs + 4]));
+    vadd4 = vmlaq_f32(vadd4, in_h, vld1q_f32(&ww4[in + 4]));
+    vadd5 = vmlaq_f32(vadd5, in_h, vld1q_f32(&ww4[in + num_inputs + 4]));
+    vadd6 = vmlaq_f32(vadd6, in_h, vld1q_f32(&ww6[in + 4]));
+    vadd7 = vmlaq_f32(vadd7, in_h, vld1q_f32(&ww6[in + num_inputs + 4]));
+    in += 8;
+    j -= 8;
+  }
+  if (j >= 4) {
+    const float32x4_t in_l = vld1q_f32(&input_nodes[in]);
+    vadd0 = vmlaq_f32(vadd0, in_l, vld1q_f32(&ww0[in]));
+    vadd1 = vmlaq_f32(vadd1, in_l, vld1q_f32(&ww0[in + num_inputs]));
+    vadd2 = vmlaq_f32(vadd2, in_l, vld1q_f32(&ww2[in]));
+    vadd3 = vmlaq_f32(vadd3, in_l, vld1q_f32(&ww2[in + num_inputs]));
+    vadd4 = vmlaq_f32(vadd4, in_l, vld1q_f32(&ww4[in]));
+    vadd5 = vmlaq_f32(vadd5, in_l, vld1q_f32(&ww4[in + num_inputs]));
+    vadd6 = vmlaq_f32(vadd6, in_l, vld1q_f32(&ww6[in]));
+    vadd7 = vmlaq_f32(vadd7, in_l, vld1q_f32(&ww6[in + num_inputs]));
+    in += 4;
+  }
+  const float32x4_t p0 = vpaddq_f32(vadd0, vadd1);
+  const float32x4_t p1 = vpaddq_f32(vadd2, vadd3);
+  const float32x4_t p2 = vpaddq_f32(vadd4, vadd5);
+  const float32x4_t p3 = vpaddq_f32(vadd6, vadd7);
+  float32x4_t lo = vaddq_f32(vld1q_f32(&b0[0]), vpaddq_f32(p0, p1));
+  float32x4_t hi = vaddq_f32(vld1q_f32(&b0[4]), vpaddq_f32(p2, p3));
+  for (int i = in; i < num_inputs; i++) {
+    const float inp = input_nodes[i];
+    float32x4_t wl = vld1q_dup_f32(&ww0[i]);
+    wl = vld1q_lane_f32(&ww0[i + num_inputs], wl, 1);
+    wl = vld1q_lane_f32(&ww2[i], wl, 2);
+    wl = vld1q_lane_f32(&ww2[i + num_inputs], wl, 3);
+    float32x4_t wh = vld1q_dup_f32(&ww4[i]);
+    wh = vld1q_lane_f32(&ww4[i + num_inputs], wh, 1);
+    wh = vld1q_lane_f32(&ww6[i], wh, 2);
+    wh = vld1q_lane_f32(&ww6[i + num_inputs], wh, 3);
+    lo = vmlaq_n_f32(lo, wl, inp);
+    hi = vmlaq_n_f32(hi, wh, inp);
+  }
+  *out_lo = vmaxq_f32(lo, zero);
+  *out_hi = vmaxq_f32(hi, zero);
+}
+
+static inline void nn_part_branch_l1_8(const float *const ww,
+                                       const float *const b1, float32x4_t r0,
+                                       float32x4_t r1, float32x4_t r2,
+                                       float32x4_t r3, float32x4_t zero,
+                                       float32x4_t *const s0,
+                                       float32x4_t *const s1) {
+  float32x4_t m0 = vmulq_f32(vld1q_f32(&ww[0]), r0);
+  float32x4_t m1 = vmulq_f32(vld1q_f32(&ww[16]), r0);
+  float32x4_t m2 = vmulq_f32(vld1q_f32(&ww[32]), r0);
+  float32x4_t m3 = vmulq_f32(vld1q_f32(&ww[48]), r0);
+  float32x4_t m4 = vmulq_f32(vld1q_f32(&ww[64]), r0);
+  float32x4_t m5 = vmulq_f32(vld1q_f32(&ww[80]), r0);
+  float32x4_t m6 = vmulq_f32(vld1q_f32(&ww[96]), r0);
+  float32x4_t m7 = vmulq_f32(vld1q_f32(&ww[112]), r0);
+
+  m0 = vmlaq_f32(m0, vld1q_f32(&ww[4]), r1);
+  m1 = vmlaq_f32(m1, vld1q_f32(&ww[20]), r1);
+  m2 = vmlaq_f32(m2, vld1q_f32(&ww[36]), r1);
+  m3 = vmlaq_f32(m3, vld1q_f32(&ww[52]), r1);
+  m4 = vmlaq_f32(m4, vld1q_f32(&ww[68]), r1);
+  m5 = vmlaq_f32(m5, vld1q_f32(&ww[84]), r1);
+  m6 = vmlaq_f32(m6, vld1q_f32(&ww[100]), r1);
+  m7 = vmlaq_f32(m7, vld1q_f32(&ww[116]), r1);
+
+  m0 = vmlaq_f32(m0, vld1q_f32(&ww[8]), r2);
+  m1 = vmlaq_f32(m1, vld1q_f32(&ww[24]), r2);
+  m2 = vmlaq_f32(m2, vld1q_f32(&ww[40]), r2);
+  m3 = vmlaq_f32(m3, vld1q_f32(&ww[56]), r2);
+  m4 = vmlaq_f32(m4, vld1q_f32(&ww[72]), r2);
+  m5 = vmlaq_f32(m5, vld1q_f32(&ww[88]), r2);
+  m6 = vmlaq_f32(m6, vld1q_f32(&ww[104]), r2);
+  m7 = vmlaq_f32(m7, vld1q_f32(&ww[120]), r2);
+
+  m0 = vmlaq_f32(m0, vld1q_f32(&ww[12]), r3);
+  m1 = vmlaq_f32(m1, vld1q_f32(&ww[28]), r3);
+  m2 = vmlaq_f32(m2, vld1q_f32(&ww[44]), r3);
+  m3 = vmlaq_f32(m3, vld1q_f32(&ww[60]), r3);
+  m4 = vmlaq_f32(m4, vld1q_f32(&ww[76]), r3);
+  m5 = vmlaq_f32(m5, vld1q_f32(&ww[92]), r3);
+  m6 = vmlaq_f32(m6, vld1q_f32(&ww[108]), r3);
+  m7 = vmlaq_f32(m7, vld1q_f32(&ww[124]), r3);
+
+  const float32x4_t p0 = vpaddq_f32(m0, m1);
+  const float32x4_t p1 = vpaddq_f32(m2, m3);
+  const float32x4_t p2 = vpaddq_f32(m4, m5);
+  const float32x4_t p3 = vpaddq_f32(m6, m7);
+  *s0 = vmaxq_f32(vaddq_f32(vld1q_f32(&b1[0]), vpaddq_f32(p0, p1)), zero);
+  *s1 = vmaxq_f32(vaddq_f32(vld1q_f32(&b1[4]), vpaddq_f32(p2, p3)), zero);
+}
+
+// Specialize the (num_inputs -> 16 -> 24 -> 1) intra CNN partition branch
+// topology without a hidden-layer stack buffer, and avoid inlining its
+// register usage into av1_nn_predict_neon.
+static AOM_NOINLINE void nn_predict_partition_branch_neon(
+    const float *const input_nodes, const NN_CONFIG *const nn_config,
+    float *const output) {
+  const float32x4_t zero = vdupq_n_f32(0.0f);
+  const int num_inputs = nn_config->num_inputs;
+  const float *const w0 = nn_config->weights[0];
+  const float *const b0 = nn_config->bias[0];
+
+  // Layer 0 (num_inputs -> 16): keep all 16 ReLU outputs in r0..r3.
+  float32x4_t r0, r1, r2, r3;
+  nn_part_branch_l0_8(input_nodes, num_inputs, w0, b0, &r0, &r1);
+  nn_part_branch_l0_8(input_nodes, num_inputs, w0 + 8 * num_inputs, b0 + 8, &r2,
+                      &r3);
+
+  // Layer 1 (16 -> 24) fused with Layer 2 (24 -> 1) in identical FP order to
+  // nn_propagate_4to8 + nn_propagate_8to1, with out == 0 peeled.
+  const float *const w1 = nn_config->weights[1];
+  const float *const b1 = nn_config->bias[1];
+  const float *const w2 = nn_config->weights[2];
+  float32x4_t s0, s1;
+  nn_part_branch_l1_8(w1, b1, r0, r1, r2, r3, zero, &s0, &s1);
+  float32x4_t sum_v = vmulq_f32(s1, vld1q_f32(&w2[4]));
+  sum_v = vmlaq_f32(sum_v, s0, vld1q_f32(&w2[0]));
+  int out = 8;
+  do {
+    nn_part_branch_l1_8(&w1[out * 16], &b1[out], r0, r1, r2, r3, zero, &s0,
+                        &s1);
+    sum_v = vmlaq_f32(sum_v, s1, vld1q_f32(&w2[out + 4]));
+    sum_v = vmlaq_f32(sum_v, s0, vld1q_f32(&w2[out]));
+    out += 8;
+  } while (out != 24);
+
+  *output = nn_config->bias[2][0] + vaddvq_f32(sum_v);
+}
+#endif  // AOM_ARCH_AARCH64
+
 // Calculate prediction based on the given input features and neural net config.
 // Assume there are no more than NN_MAX_NODES_PER_LAYER nodes in each hidden
 // layer.
@@ -639,6 +813,13 @@ void av1_nn_predict_neon(const float *input_nodes,
     nn_predict_layer_neon(input_nodes, nn_config->weights[0],
                           nn_config->bias[0], nn_config->num_inputs,
                           nn_config->num_outputs, true, output);
+#if AOM_ARCH_AARCH64
+  } else if (nn_config->num_hidden_layers == 2 &&
+             nn_config->num_hidden_nodes[0] == 16 &&
+             nn_config->num_hidden_nodes[1] == 24 &&
+             nn_config->num_outputs == 1 && nn_config->num_inputs >= 4) {
+    nn_predict_partition_branch_neon(input_nodes, nn_config, output);
+#endif
   } else {
     nn_predict_hidden_neon(input_nodes, nn_config, output);
   }

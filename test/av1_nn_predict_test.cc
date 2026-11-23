@@ -56,11 +56,11 @@ class NnPredictTest : public ::testing::TestWithParam<NnPredictTestParam> {
     aom_free(weights_buf);
     aom_free(bias_buf);
   }
-  void RunNnPredictTest(const NN_CONFIG *const shape);
+  void RunNnPredictTest(const NN_CONFIG *const shape, int num_iters = 10000);
   void RunNnPredictReducePrecTest(const NN_CONFIG *const shape);
   void RunNnPredictSpeedTest(const NN_CONFIG *const shape, const int run_times);
-  void RunNnPredictTest_all(const NN_CONFIG *const shapes,
-                            const int num_shapes);
+  void RunNnPredictTest_all(const NN_CONFIG *const shapes, const int num_shapes,
+                            int num_iters = 10000);
   void RunNnPredictReducePrecTest_all(const NN_CONFIG *const shapes,
                                       const int num_shapes);
   void RunNnPredictReducePrecBoundaryTest();
@@ -76,7 +76,8 @@ class NnPredictTest : public ::testing::TestWithParam<NnPredictTestParam> {
 };
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(NnPredictTest);
 
-void NnPredictTest::RunNnPredictTest(const NN_CONFIG *const shape) {
+void NnPredictTest::RunNnPredictTest(const NN_CONFIG *const shape,
+                                     int num_iters) {
   float inputs[NN_MAX_NODES_PER_LAYER] = { 0 };
   float outputs_test[NN_MAX_NODES_PER_LAYER] = { 0 };
   float outputs_ref[NN_MAX_NODES_PER_LAYER] = { 0 };
@@ -97,7 +98,7 @@ void NnPredictTest::RunNnPredictTest(const NN_CONFIG *const shape) {
     nn_config.bias[i] = bias[i];
   }
 
-  for (int iter = 0; iter < 10000 && !HasFatalFailure(); ++iter) {
+  for (int iter = 0; iter < num_iters && !HasFatalFailure(); ++iter) {
     for (int node = 0; node < shape->num_inputs; node++) {
       inputs[node] = ((float)rng_.Rand31() - (1 << 30)) / (1u << 31);
     }
@@ -269,9 +270,18 @@ static const NN_CONFIG kShapes[] = {
   { 3, 4, 0, { 0 }, {}, {} },       { 7, 8, 0, { 0 }, {}, {} },
 };
 
+static const NN_CONFIG kPartitionBranchShapes[] = {
+  { 3, 1, 2, { 16, 24 }, {}, {} },  { 4, 1, 2, { 16, 24 }, {}, {} },
+  { 6, 1, 2, { 16, 24 }, {}, {} },  { 7, 1, 2, { 16, 24 }, {}, {} },
+  { 11, 1, 2, { 16, 24 }, {}, {} }, { 12, 1, 2, { 16, 24 }, {}, {} },
+  { 13, 1, 2, { 16, 24 }, {}, {} }, { 18, 1, 2, { 16, 24 }, {}, {} },
+  { 24, 1, 2, { 16, 24 }, {}, {} }, { 25, 1, 2, { 16, 24 }, {}, {} },
+  { 41, 1, 2, { 16, 24 }, {}, {} },
+};
+
 void NnPredictTest::RunNnPredictTest_all(const NN_CONFIG *const shapes,
-                                         const int num_shapes) {
-  for (int i = 0; i < num_shapes; i++) RunNnPredictTest(&shapes[i]);
+                                         const int num_shapes, int num_iters) {
+  for (int i = 0; i < num_shapes; i++) RunNnPredictTest(&shapes[i], num_iters);
 }
 
 void NnPredictTest::RunNnPredictReducePrecTest_all(
@@ -288,6 +298,12 @@ void NnPredictTest::RunNnPredictSpeedTest_all(const NN_CONFIG *const shapes,
 
 TEST_P(NnPredictTest, RandomValues) {
   RunNnPredictTest_all(kShapes, sizeof(kShapes) / sizeof(kShapes[0]));
+}
+
+TEST_P(NnPredictTest, PartitionBranch) {
+  RunNnPredictTest_all(
+      kPartitionBranchShapes,
+      sizeof(kPartitionBranchShapes) / sizeof(kPartitionBranchShapes[0]), 500);
 }
 
 void NnPredictTest::RunNnPredictReducePrecBoundaryTest() {
@@ -322,6 +338,9 @@ void NnPredictTest::RunNnPredictReducePrecBoundaryTest() {
 
 TEST_P(NnPredictTest, ReducePrec) {
   RunNnPredictReducePrecTest_all(kShapes, sizeof(kShapes) / sizeof(kShapes[0]));
+  RunNnPredictReducePrecTest_all(
+      kPartitionBranchShapes,
+      sizeof(kPartitionBranchShapes) / sizeof(kPartitionBranchShapes[0]));
   RunNnPredictReducePrecBoundaryTest();
 }
 
