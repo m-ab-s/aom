@@ -537,6 +537,49 @@ TEST_P(AVxEncoderThreadRTIntraBCTest, SameOutput) {
 AV1_INSTANTIATE_TEST_SUITE(AVxEncoderThreadRTIntraBCTest,
                            ::testing::Range(7, 12));
 
+// Switches between one thread and row mt on every frame.
+class AVxEncoderThreadRTSwitchTest
+    : public ::libaom_test::CodecTestWithParam<int>,
+      public ::libaom_test::EncoderTest {
+ protected:
+  AVxEncoderThreadRTSwitchTest()
+      : EncoderTest(GET_PARAM(0)), cpu_used_(GET_PARAM(1)) {}
+  ~AVxEncoderThreadRTSwitchTest() override = default;
+
+  void SetUp() override {
+    InitializeConfig(::libaom_test::kRealTime);
+    cfg_.g_w = 640;
+    cfg_.g_h = 480;
+    cfg_.g_lag_in_frames = 0;
+    cfg_.g_threads = 4;
+    cfg_.rc_target_bitrate = 1000;
+  }
+
+  void PreEncodeFrameHook(::libaom_test::VideoSource *video,
+                          ::libaom_test::Encoder *encoder) override {
+    if (video->img() == nullptr) return;
+
+    if (video->frame() == 0) {
+      encoder->Control(AOME_SET_CPUUSED, cpu_used_);
+      encoder->Control(AV1E_SET_ROW_MT, 1);
+      return;
+    }
+    cfg_.g_threads = (video->frame() % 2) ? 1 : 4;
+    encoder->Config(&cfg_);
+  }
+
+  int cpu_used_;
+};
+
+TEST_P(AVxEncoderThreadRTSwitchTest, EncoderDecoderMatch) {
+  ::libaom_test::YUVVideoSource video("niklas_640_480_30.yuv", AOM_IMG_FMT_I420,
+                                      640, 480, 30, 1, 0, 10);
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+}
+
+AV1_INSTANTIATE_TEST_SUITE(AVxEncoderThreadRTSwitchTest,
+                           ::testing::Values(5, 7, 10));
+
 // Without error resilience the segment map may be coded with temporal
 // prediction, which is chosen from costs gathered over all tiles.
 class AVxEncoderThreadRTSegTest : public AVxEncoderThreadTest {
