@@ -1555,9 +1555,7 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   const struct buf_2d *const ref = ms_params->ms_buffers.ref;
   const int ref_stride = ref->stride;
   unsigned int best_sad = INT_MAX;
-  int r, c, i;
   int start_col, end_col, start_row, end_row;
-  const int col_step = (step > 1) ? step : 4;
 
   assert(step >= 1);
 
@@ -1571,46 +1569,84 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   end_row = AOMMIN(range, ms_params->mv_limits.row_max - start_mv.row);
   end_col = AOMMIN(range, ms_params->mv_limits.col_max - start_mv.col);
 
-  for (r = start_row; r <= end_row; r += step) {
-    for (c = start_col; c <= end_col; c += col_step) {
-      // Step > 1 means we are not checking every location in this pass.
-      if (step > 1) {
-        const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c };
-        unsigned int sad = get_mvpred_sad(
-            ms_params, src, get_buf_from_fullmv(ref, &mv), ref_stride);
-        update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
-                           /*raw_best_sad=*/NULL, best_mv, second_best_mv);
-      } else {
-        // 4 sads in a single call if we are checking every location
-        if (c + 3 <= end_col) {
-          unsigned int sads[4];
-          const uint8_t *addrs[4];
-          for (i = 0; i < 4; ++i) {
-            const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c + i };
-            addrs[i] = get_buf_from_fullmv(ref, &mv);
-          }
+  // TODO(jazarwil@google.com): Existing off-by-one inherited from libvpx (the
+  // original step == 1 tail loop used `i < end_col - c`): with step == 1 the
+  // last column is skipped unless the column count is a multiple of 4. Kept
+  // bit-exact here; searching end_col changes the encoder output.
+  const int last_col =
+      (step == 1 && ((end_col - start_col + 1) & 3)) ? end_col - 1 : end_col;
+  if (start_row > end_row || start_col > last_col) return best_sad;
 
-          ms_params->sdx4df(src->buf, src->stride, addrs, ref_stride, sads);
+  // Last column at which 4 candidates still fit in the row.
+  const int last_batch_col = last_col - 3 * step;
+  const uint8_t *const src_buf = src->buf;
+  const int src_stride = src->stride;
+  const aom_sad_multi_d_fn_t sdx4df = ms_params->sdx4df;
+  const int step4 = step * 4;
+  const uint8_t *tail_addrs[4];
+  FULLPEL_MV tail_mvs[4];
+  int tail_count = 0;
 
-          for (i = 0; i < 4; ++i) {
-            if (sads[i] < best_sad) {
-              const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c + i };
-              update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
-                                 /*raw_best_sad=*/NULL, best_mv,
-                                 second_best_mv);
-            }
-          }
-        } else {
-          for (i = 0; i < end_col - c; ++i) {
-            const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c + i };
-            unsigned int sad = get_mvpred_sad(
-                ms_params, src, get_buf_from_fullmv(ref, &mv), ref_stride);
-            update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
-                               /*raw_best_sad=*/NULL, best_mv, second_best_mv);
-          }
+  for (int r = start_row; r <= end_row; r += step) {
+    const int16_t mv_row = (int16_t)(start_mv.row + r);
+    const FULLPEL_MV row_mv = { mv_row, start_mv.col };
+    const uint8_t *const row_ptr = get_buf_from_fullmv(ref, &row_mv);
+    int c = start_col;
+
+    // Complete any batch carried from the previous row first so candidates are
+    // evaluated in raster order; update_mvs_and_sad() keeps the first MV on
+    // ties and records second_best_mv in visit order.
+    if (tail_count > 0) {
+      while (tail_count < 4 && c <= last_col) {
+        tail_addrs[tail_count] = row_ptr + c;
+        tail_mvs[tail_count].row = mv_row;
+        tail_mvs[tail_count].col = (int16_t)(start_mv.col + c);
+        ++tail_count;
+        c += step;
+      }
+      if (tail_count == 4) {
+        unsigned int sads[4];
+        sdx4df(src_buf, src_stride, tail_addrs, ref_stride, sads);
+        for (int i = 0; i < 4; ++i) {
+          update_mvs_and_sad(sads[i], &tail_mvs[i], mv_cost_params, &best_sad,
+                             /*raw_best_sad=*/NULL, best_mv, second_best_mv);
+        }
+        tail_count = 0;
+      }
+    }
+
+    for (; c <= last_batch_col; c += step4) {
+      unsigned int sads[4];
+      const uint8_t *const col_ptr = row_ptr + c;
+      const uint8_t *const addrs[4] = { col_ptr, col_ptr + step,
+                                        col_ptr + 2 * step,
+                                        col_ptr + 3 * step };
+      sdx4df(src_buf, src_stride, addrs, ref_stride, sads);
+      for (int i = 0; i < 4; ++i) {
+        if (sads[i] < best_sad) {
+          const FULLPEL_MV mv = { mv_row,
+                                  (int16_t)(start_mv.col + c + i * step) };
+          update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
+                             /*raw_best_sad=*/NULL, best_mv, second_best_mv);
         }
       }
     }
+
+    assert(c > last_col || tail_count == 0);
+    for (; c <= last_col; c += step) {
+      assert(tail_count < 4);
+      tail_addrs[tail_count] = row_ptr + c;
+      tail_mvs[tail_count].row = mv_row;
+      tail_mvs[tail_count].col = (int16_t)(start_mv.col + c);
+      ++tail_count;
+    }
+  }
+
+  for (int i = 0; i < tail_count; ++i) {
+    const unsigned int sad =
+        get_mvpred_sad(ms_params, src, tail_addrs[i], ref_stride);
+    update_mvs_and_sad(sad, &tail_mvs[i], mv_cost_params, &best_sad,
+                       /*raw_best_sad=*/NULL, best_mv, second_best_mv);
   }
 
   return best_sad;
