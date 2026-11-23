@@ -806,14 +806,20 @@ static void set_good_speed_feature_framesize_dependent(
     sf->hl_sf.recode_tolerance = 25 + (rate_tolerance >> 2);
   }
 
+  if (is_480p_or_lesser) {
+    sf->intra_sf.ml_skip_intra_in_inter = 2;
+  }
+
   if (speed >= 1) {
     sf->part_sf.ml_4_partition_search_level_index = 1;
     sf->inter_sf.skip_newmv_in_drl = 1;
 
     if (is_480p_or_lesser) {
       sf->inter_sf.skip_cmp_using_top_cmp_avg_est_rd_lvl = 1;
+      sf->intra_sf.ml_skip_intra_in_inter = 2;
     } else {
       sf->inter_sf.skip_cmp_using_top_cmp_avg_est_rd_lvl = 2;
+      sf->intra_sf.ml_skip_intra_in_inter = boosted ? 0 : 1;
     }
 
     if (is_1080p_or_larger) {
@@ -853,6 +859,7 @@ static void set_good_speed_feature_framesize_dependent(
     sf->inter_sf.skip_newmv_in_drl = boosted ? 1 : !is_720p_or_larger ? 2 : 3;
     sf->part_sf.ml_4_partition_search_level_index = 2;
     sf->intra_sf.skip_intra_in_interframe = 2;
+    sf->intra_sf.ml_skip_intra_in_inter = 2;
     if (is_720p_or_larger) {
       sf->part_sf.use_square_partition_only_threshold = BLOCK_64X64;
     } else {
@@ -1165,6 +1172,7 @@ static void set_good_speed_feature_framesize_dependent(
       (frame_is_intra_only(cm) ||
        cpi->ppi->gf_group.update_type[cpi->gf_frame_index] == ARF_UPDATE)) {
     sf->intra_sf.skip_intra_in_interframe = 0;
+    sf->intra_sf.ml_skip_intra_in_inter = 0;
   }
 
   if (cpi->oxcf.enable_low_complexity_decode)
@@ -1173,6 +1181,7 @@ static void set_good_speed_feature_framesize_dependent(
   if (cpi->oxcf.tune_cfg.tuning == AOM_TUNE_IQ ||
       cpi->oxcf.tune_cfg.tuning == AOM_TUNE_SSIMULACRA2) {
     sf->intra_sf.skip_intra_in_interframe = 0;
+    sf->intra_sf.ml_skip_intra_in_inter = 0;
   }
 }
 
@@ -2472,6 +2481,7 @@ static void set_rt_speed_features_framesize_independent(AV1_COMP *cpi,
   if (cpi->oxcf.tune_cfg.tuning == AOM_TUNE_IQ ||
       cpi->oxcf.tune_cfg.tuning == AOM_TUNE_SSIMULACRA2) {
     sf->intra_sf.skip_intra_in_interframe = 0;
+    sf->intra_sf.ml_skip_intra_in_inter = 0;
   }
 }
 
@@ -2732,6 +2742,7 @@ static inline void init_interp_sf(INTERP_FILTER_SPEED_FEATURES *interp_sf) {
 static inline void init_intra_sf(INTRA_MODE_SPEED_FEATURES *intra_sf) {
   intra_sf->dv_cost_upd_level = INTERNAL_COST_UPD_SB;
   intra_sf->skip_intra_in_interframe = 1;
+  intra_sf->ml_skip_intra_in_inter = 0;
   intra_sf->intra_pruning_with_hog = 0;
   intra_sf->chroma_intra_pruning_with_hog = 0;
   intra_sf->prune_palette_search_level = 0;

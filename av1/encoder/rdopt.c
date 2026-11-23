@@ -5943,7 +5943,8 @@ static inline void search_intra_modes_in_interframe(
   mbmi->skip_txfm = 0;
 
   for (int mode_idx = 0; mode_idx < LUMA_MODE_COUNT; ++mode_idx) {
-    if (sf->intra_sf.skip_intra_in_interframe &&
+    if ((sf->intra_sf.skip_intra_in_interframe ||
+         sf->intra_sf.ml_skip_intra_in_inter) &&
         search_state->intra_search_state.skip_intra_modes)
       break;
     set_y_mode_and_delta_angle(
@@ -6150,8 +6151,8 @@ static inline void calculate_cost_from_tpl_data(const AV1_COMP *cpi,
 }
 #endif  // !CONFIG_REALTIME_ONLY
 
-// When the speed feature skip_intra_in_interframe > 0, enable ML model to prune
-// intra mode search.
+// Prune intra mode search in inter frames based on RT MV range, skip-txfm
+// heuristics, and an ML model.
 static inline void skip_intra_modes_in_interframe(
     AV1_COMMON *const cm, struct macroblock *x, BLOCK_SIZE bsize,
     InterModeSearchState *search_state, const SPEED_FEATURES *const sf,
@@ -6170,12 +6171,10 @@ static inline void skip_intra_modes_in_interframe(
   }
 
   const unsigned int src_var_thresh_intra_skip = 1;
-  const int skip_intra_in_interframe = sf->intra_sf.skip_intra_in_interframe;
-  if (!(skip_intra_in_interframe &&
-        (x->source_variance > src_var_thresh_intra_skip)))
-    return;
+  if (x->source_variance <= src_var_thresh_intra_skip) return;
 
-  // Prune intra search based on best inter mode being transfrom skip.
+  // Prune intra search based on best inter mode being transform skip.
+  const int skip_intra_in_interframe = sf->intra_sf.skip_intra_in_interframe;
   if ((skip_intra_in_interframe >= 2) && search_state->best_mbmode.skip_txfm) {
     const int qindex_thresh[2] = { 200, MAXQ };
     const int ind = (skip_intra_in_interframe >= 3) ? 1 : 0;
@@ -6189,8 +6188,10 @@ static inline void skip_intra_modes_in_interframe(
       return;
     }
   }
+
   // Use ML model to prune intra search.
-  if (inter_cost >= 0 && intra_cost >= 0) {
+  const int ml_skip_intra_in_inter = sf->intra_sf.ml_skip_intra_in_inter;
+  if (ml_skip_intra_in_inter && inter_cost >= 0 && intra_cost >= 0) {
     const NN_CONFIG *nn_config = (AOMMIN(cm->width, cm->height) <= 480)
                                      ? &av1_intrap_nn_config
                                      : &av1_intrap_hd_nn_config;
@@ -6211,9 +6212,9 @@ static inline void skip_intra_modes_in_interframe(
     // For two parameters, the max prob returned from av1_nn_softmax equals
     // 1.0 / (1.0 + e^(-|diff_score|)). Here use scores directly to avoid the
     // calling of av1_nn_softmax.
-    const float thresh[5] = { 1.4f, 1.4f, 1.4f, 1.4f, 1.4f };
-    assert(skip_intra_in_interframe <= 5);
-    if (scores[1] > scores[0] + thresh[skip_intra_in_interframe - 1]) {
+    const float thresh[2] = { 9.0f, 1.4f };
+    assert(ml_skip_intra_in_inter <= 2);
+    if (scores[1] > scores[0] + thresh[ml_skip_intra_in_inter - 1]) {
       search_state->intra_search_state.skip_intra_modes = 1;
     }
   }
@@ -6392,7 +6393,6 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   // Prepared stats used later to check if we could skip intra mode eval.
   int64_t inter_cost = -1;
   int64_t intra_cost = -1;
-  // Need to tweak the threshold for hdres speed 0 & 1.
   const int mi_row = xd->mi_row;
   const int mi_col = xd->mi_col;
 
@@ -6420,9 +6420,7 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
                               &inter_cost_info_from_tpl);
   }
 
-  const int do_pruning =
-      (AOMMIN(cm->width, cm->height) > 480 && cpi->speed <= 1) ? 0 : 1;
-  if (do_pruning && sf->intra_sf.skip_intra_in_interframe &&
+  if (sf->intra_sf.ml_skip_intra_in_inter &&
       cpi->oxcf.algo_cfg.enable_tpl_model)
     calculate_cost_from_tpl_data(cpi, x, bsize, mi_row, mi_col, &inter_cost,
                                  &intra_cost);

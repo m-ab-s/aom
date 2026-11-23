@@ -1438,6 +1438,12 @@ typedef struct INTRA_MODE_SPEED_FEATURES {
   // flag to allow skipping intra mode for inter frame prediction
   int skip_intra_in_interframe;
 
+  // Prune intra mode candidates in inter frames using ML model.
+  // 0: No pruning
+  // 1: Conservative pruning (threshold = 9.0f)
+  // 2: Aggressive pruning (threshold = 1.4f)
+  int ml_skip_intra_in_inter;
+
   // Prune intra mode candidates based on source block histogram of gradient.
   // Applies to luma plane only.
   // Feasible values are 0..4. The feature is disabled for 0. An increasing
