@@ -25,6 +25,7 @@
 #include "av1/encoder/intra_mode_search_utils.h"
 
 #if AOM_ARCH_AARCH64
+#if CONFIG_AV1_HIGHBITDEPTH || CONFIG_BIG_ENDIAN
 static AOM_FORCE_INLINE int32x4_t count_gt_32bins(int32x4_t v_r, int32x4_t t0,
                                                   int32x4_t t1, int32x4_t t2,
                                                   int32x4_t t3, int32x4_t t4,
@@ -87,6 +88,124 @@ static AOM_FORCE_INLINE int8x8_t compute_8_bins_neon(
   const int8x8_t bins_8 = vmovn_s16(bins_16);
   return vbsl_s8(vmovn_u16(dx_zero_16), vdup_n_s8(HOG_BINS), bins_8);
 }
+#endif  // CONFIG_AV1_HIGHBITDEPTH || CONFIG_BIG_ENDIAN
+
+#if !CONFIG_BIG_ENDIAN
+// Preloaded binary-search threshold tables for 8-bit 3x3 Sobel gradients,
+// derived from av1_get_hog_thresholds():
+//   - For dx != 0, let adx = |dx| in [1, 1020] and n = sgn(dx) * dy * 2^16 in
+//     [-66846720, 66846720]. Under C truncation toward zero:
+//       trunc(n / adx) > t  <=>  n > adx * t            for t < 0 (bins 0..15)
+//       trunc(n / adx) > t  <=>  n + 1 > adx * (t + 1)  for t >= 0 (bins >= 16)
+//   - All table entries thus hold thresholds[k] for k < 16 and
+//     thresholds[k] + 1 for k >= 16:
+//       t15 = thresholds[15], t7 = thresholds[7], t23 = thresholds[23] + 1,
+//       kTbl3[i] = adj(thresholds[8 * i + 3])  for i = 0..3,
+//       kTbl4[i] = adj(thresholds[4 * i + 1])  for i = 0..7,
+//       kTbl5[i] = adj(thresholds[2 * i])      for i = 0..15.
+//   - Max |thr| = 1334015, so |adx * thr| <= 1020 * 1334015 = 1360695300 < 2^31
+//     (and |n_adj| <= 66846721 < 2^31): strictly overflow-free in int32_t and
+//     exact across all 2041^2 = 4,165,681 (dx, dy) pairs in [-1020, 1020]^2.
+static_assert(HOG_BINS == 32 && HOG_FIX_PREC_BITS == 16, "");
+static_assert(1020LL * 1334015LL <= INT32_MAX, "");
+
+typedef struct {
+  int32x4_t t15;
+  int32x4_t t7;
+  int32x4_t t23;
+  uint8x16_t byte_seq;
+  uint8x16_t tbl3;
+  uint8x16x2_t tbl4;
+  uint8x16x4_t tbl5;
+} HogLowbdTables;
+
+static AOM_FORCE_INLINE void init_hog_lowbd_tables(HogLowbdTables *t) {
+  static const int32_t kTbl3[4] = { -183158, -30982, 23479, 138594 };
+  static const int32_t kTbl4[8] = { -441798, -109331, -48579, -16400,
+                                    9749,    39306,   88393,  261639 };
+  static const int32_t kTbl5[16] = { -1334015, -261605, -138560, -88359,
+                                     -59392,   -39272,  -23445,  -9715,
+                                     3228,     16434,   31016,   48612,
+                                     72337,    109365,  183192,  441832 };
+#ifndef NDEBUG
+  const int32_t *const ref = av1_get_hog_thresholds();
+  assert(ref[15] == -3194 && ref[7] == -72303 && ref[23] + 1 == 59426);
+  for (int i = 0; i < 4; ++i) {
+    assert(kTbl3[i] == ref[8 * i + 3] + (i >= 2));
+  }
+  for (int i = 0; i < 8; ++i) {
+    assert(kTbl4[i] == ref[4 * i + 1] + (i >= 4));
+  }
+  for (int i = 0; i < 16; ++i) {
+    assert(kTbl5[i] == ref[2 * i] + (i >= 8));
+  }
+#endif
+  const uint8x16x2_t tbl4 = { { vreinterpretq_u8_s32(vld1q_s32(&kTbl4[0])),
+                                vreinterpretq_u8_s32(vld1q_s32(&kTbl4[4])) } };
+  const uint8x16x4_t tbl5 = { { vreinterpretq_u8_s32(vld1q_s32(&kTbl5[0])),
+                                vreinterpretq_u8_s32(vld1q_s32(&kTbl5[4])),
+                                vreinterpretq_u8_s32(vld1q_s32(&kTbl5[8])),
+                                vreinterpretq_u8_s32(vld1q_s32(&kTbl5[12])) } };
+  t->t15 = vdupq_n_s32(-3194);
+  t->t7 = vdupq_n_s32(-72303);
+  t->t23 = vdupq_n_s32(59426);
+  t->byte_seq = vreinterpretq_u8_u32(vdupq_n_u32(0x03020100u));
+  t->tbl3 = vreinterpretq_u8_s32(vld1q_s32(kTbl3));
+  t->tbl4 = tbl4;
+  t->tbl5 = tbl5;
+}
+
+static AOM_FORCE_INLINE int8x16_t
+compute_4_bins_lowbd_neon(int32x4_t adx, int32x4_t n, const HogLowbdTables *t) {
+  const uint32x4_t m0 = vcgtq_s32(n, vmulq_s32(adx, t->t15));
+  const int32x4_t n_adj = vsubq_s32(n, vreinterpretq_s32_u32(m0));
+
+  const int32x4_t thr2 = vbslq_s32(m0, t->t23, t->t7);
+  const uint32x4_t m1 = vcgtq_s32(n_adj, vmulq_s32(adx, thr2));
+
+  const uint8x16_t w0 = vandq_u8(vreinterpretq_u8_u32(m0), vdupq_n_u8(16));
+  const uint8x16_t w1 = vandq_u8(vreinterpretq_u8_u32(m1), vdupq_n_u8(8));
+  const uint8x16_t w01 = vorrq_u8(w0, w1);
+  const uint8x16_t idx3 = vorrq_u8(vshrq_n_u8(w01, 1), t->byte_seq);
+  const int32x4_t thr3 = vreinterpretq_s32_u8(vqtbl1q_u8(t->tbl3, idx3));
+  const uint32x4_t m2 = vcgtq_s32(n_adj, vmulq_s32(adx, thr3));
+
+  const uint8x16_t w2 = vandq_u8(vreinterpretq_u8_u32(m2), vdupq_n_u8(4));
+  const uint8x16_t off4 = vorrq_u8(w01, w2);
+  const uint8x16_t idx4 = vorrq_u8(off4, t->byte_seq);
+  const int32x4_t thr4 = vreinterpretq_s32_u8(vqtbl2q_u8(t->tbl4, idx4));
+  const uint32x4_t m3 = vcgtq_s32(n_adj, vmulq_s32(adx, thr4));
+
+  const uint8x16_t w3 = vandq_u8(vreinterpretq_u8_u32(m3), vdupq_n_u8(4));
+  const uint8x16_t off5 = vorrq_u8(vshlq_n_u8(off4, 1), w3);
+  const uint8x16_t idx5 = vorrq_u8(off5, t->byte_seq);
+  const int32x4_t thr5 = vreinterpretq_s32_u8(vqtbl4q_u8(t->tbl5, idx5));
+  const uint32x4_t m4 = vcgtq_s32(n_adj, vmulq_s32(adx, thr5));
+
+  return vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(off5, 1)),
+                  vreinterpretq_s8_u32(m4));
+}
+
+static AOM_FORCE_INLINE int8x8_t compute_8_bins_lowbd_neon(
+    int16x8_t v_dx, int16x8_t v_dy, const HogLowbdTables *t) {
+  // For 8-bit 3x3 Sobel, dx, dy in [-1020, 1020], so 16-bit abs/neg cannot
+  // overflow and widening shift by 16 fits comfortably in int32_t.
+  const int16x8_t adx16 = vabsq_s16(v_dx);
+  const uint16x8_t dx_neg16 = vcltq_s16(v_dx, vdupq_n_s16(0));
+  const int16x8_t ndy16 = vbslq_s16(dx_neg16, vnegq_s16(v_dy), v_dy);
+  const int8x16_t lo = compute_4_bins_lowbd_neon(
+      vmovl_s16(vget_low_s16(adx16)),
+      vshll_n_s16(vget_low_s16(ndy16), HOG_FIX_PREC_BITS), t);
+  const int8x16_t hi = compute_4_bins_lowbd_neon(
+      vmovl_high_s16(adx16), vshll_high_n_s16(ndy16, HOG_FIX_PREC_BITS), t);
+  const int8x16_t packed16 = vreinterpretq_s8_s16(
+      vuzp1q_s16(vreinterpretq_s16_s8(lo), vreinterpretq_s16_s8(hi)));
+  const int8x8_t bins_8 =
+      vuzp1_s8(vget_low_s8(packed16), vget_high_s8(packed16));
+  const uint8x8_t dx_zero_8 = vmovn_u16(vceqzq_s16(adx16));
+  return vbsl_s8(dx_zero_8, vdup_n_s8(HOG_BINS), bins_8);
+}
+#endif  // !CONFIG_BIG_ENDIAN
 
 static AOM_FORCE_INLINE void sobel_8_lowbd(const uint8_t *row_above,
                                            const uint8_t *row_cur,
@@ -199,6 +318,10 @@ void av1_lowbd_generate_hog_neon(const uint8_t *src, int stride, int rows,
                                  int cols, float *hist) {
   float total = 0.1f;
   if (cols >= 3 && rows >= 3) {
+#if !CONFIG_BIG_ENDIAN
+    HogLowbdTables tables;
+    init_hog_lowbd_tables(&tables);
+#else
     const int32_t *const thresholds = av1_get_hog_thresholds();
     const int32x4_t t0 = vld1q_s32(&thresholds[0]);
     const int32x4_t t1 = vld1q_s32(&thresholds[4]);
@@ -208,6 +331,7 @@ void av1_lowbd_generate_hog_neon(const uint8_t *src, int stride, int rows,
     const int32x4_t t5 = vld1q_s32(&thresholds[20]);
     const int32x4_t t6 = vld1q_s32(&thresholds[24]);
     const int32x4_t t7 = vld1q_s32(&thresholds[28]);
+#endif
 
     src += stride;
     for (int r = 1; r < rows - 1; ++r) {
@@ -222,8 +346,12 @@ void av1_lowbd_generate_hog_neon(const uint8_t *src, int stride, int rows,
         sobel_8_lowbd(row_above, row_cur, row_below, c, &v_dx, &v_dy, &v_sum);
         if (vmaxvq_u16(v_sum) == 0) continue;
 
+#if !CONFIG_BIG_ENDIAN
+        const int8x8_t bins_8 = compute_8_bins_lowbd_neon(v_dx, v_dy, &tables);
+#else
         const int8x8_t bins_8 =
             compute_8_bins_neon(v_dx, v_dy, t0, t1, t2, t3, t4, t5, t6, t7);
+#endif
         accum_hog_8(v_sum, bins_8, &total, hist);
       }
 
@@ -274,6 +402,10 @@ void av1_lowbd_compute_gradient_info_sb_neon(MACROBLOCK *const x,
   const int sb_width = block_size_wide[sb_size] >> ss_x;
   if (sb_width < 3 || sb_height < 3) return;
 
+#if !CONFIG_BIG_ENDIAN
+  HogLowbdTables tables;
+  init_hog_lowbd_tables(&tables);
+#else
   const int32_t *const thresholds = av1_get_hog_thresholds();
   const int32x4_t t0 = vld1q_s32(&thresholds[0]);
   const int32x4_t t1 = vld1q_s32(&thresholds[4]);
@@ -283,6 +415,7 @@ void av1_lowbd_compute_gradient_info_sb_neon(MACROBLOCK *const x,
   const int32x4_t t5 = vld1q_s32(&thresholds[20]);
   const int32x4_t t6 = vld1q_s32(&thresholds[24]);
   const int32x4_t t7 = vld1q_s32(&thresholds[28]);
+#endif
 
   src += stride;
   for (int r = 1; r < sb_height - 1; ++r) {
@@ -300,8 +433,12 @@ void av1_lowbd_compute_gradient_info_sb_neon(MACROBLOCK *const x,
         store_flat_grad_info_8(row_info + c);
         continue;
       }
+#if !CONFIG_BIG_ENDIAN
+      const int8x8_t bins_8 = compute_8_bins_lowbd_neon(v_dx, v_dy, &tables);
+#else
       const int8x8_t bins_8 =
           compute_8_bins_neon(v_dx, v_dy, t0, t1, t2, t3, t4, t5, t6, t7);
+#endif
       store_grad_info_8(row_info + c, v_sum, bins_8);
     }
 

@@ -386,6 +386,103 @@ TEST_P(LowbdIntraHogSimdTest, ComputeGradientInfoSbMatchesC) {
   }
 }
 
+// Constructs an 8-bit 3x3 patch with exact target Sobel gradient (dx, dy).
+bool MakeLowbdSobelPatch(int dx, int dy, uint8_t patch[9]) {
+  const int u_min = std::max(-255, (dx + dy) / 2 - 510);
+  const int u_max = std::min(255, (dx + dy) / 2 + 510);
+  const int v_min = std::max(-255, (dx - dy) / 2 - 510);
+  const int v_max = std::min(255, (dx - dy) / 2 + 510);
+  for (int u = u_min; u <= u_max; ++u) {
+    for (int v = v_min; v <= v_max; ++v) {
+      const int rx = dx - (u + v);
+      const int ry = dy - (u - v);
+      if ((rx & 1) == 0 && (ry & 1) == 0 && std::abs(rx) <= 510 &&
+          std::abs(ry) <= 510) {
+        const int hx = rx / 2;
+        const int hy = ry / 2;
+        patch[0] = static_cast<uint8_t>(u >= 0 ? 0 : -u);
+        patch[8] = static_cast<uint8_t>(u >= 0 ? u : 0);
+        patch[6] = static_cast<uint8_t>(v >= 0 ? 0 : -v);
+        patch[2] = static_cast<uint8_t>(v >= 0 ? v : 0);
+        patch[3] = static_cast<uint8_t>(hx >= 0 ? 0 : -hx);
+        patch[5] = static_cast<uint8_t>(hx >= 0 ? hx : 0);
+        patch[1] = static_cast<uint8_t>(hy >= 0 ? 0 : -hy);
+        patch[7] = static_cast<uint8_t>(hy >= 0 ? hy : 0);
+        patch[4] = 0;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+TEST_P(LowbdIntraHogSimdTest, ThresholdTiesAndExtremeGradients) {
+  const GenerateHogFunc hog_fn = std::get<0>(GetParam());
+  const ComputeGradSbFunc grad_fn = std::get<1>(GetParam());
+  struct GradCase {
+    int dx;
+    int dy;
+    int expected_bin;
+  };
+  // Tightest achievable 8-bit Sobel C-truncation tie pairs straddling
+  // thresholds k = 0 (-1334015), 15 (-3194), 16 (3227), and 30 (441831) for
+  // both signs of dx, plus extreme near-vertical/horizontal/zero gradients.
+  static constexpr GradCase kCases[] = {
+    { 28, -570, 0 },  { -28, 570, 0 },    { 31, -631, 1 },  { -31, 631, 1 },
+    { 595, -29, 15 }, { -595, 29, 15 },   { 513, -25, 16 }, { -513, 25, 16 },
+    { 467, 23, 16 },  { -467, -23, 16 },  { 873, 43, 17 },  { -873, -43, 17 },
+    { 116, 782, 30 }, { -116, -782, 30 }, { 31, 209, 31 },  { -31, -209, 31 },
+    { 1, 1019, 31 },  { -1, 1019, 0 },    { 1, -1019, 0 },  { -1, -1019, 31 },
+    { 2, 1020, 31 },  { -2, 1020, 0 },    { 2, -1020, 0 },  { -2, -1020, 31 },
+    { 0, 1020, 32 },  { 0, -1020, 32 },   { 1020, 0, 16 },  { -1020, 0, 16 },
+  };
+
+  constexpr int kSbW = 16;
+  constexpr int kSbH = 16;
+  const size_t grad_count = PLANE_TYPES * MAX_SB_SQUARE;
+  std::vector<PixelLevelGradientInfo> grad_ref(grad_count);
+  std::vector<PixelLevelGradientInfo> grad_tst(grad_count);
+  auto x = std::make_unique<MACROBLOCK>();
+
+  for (const GradCase &tc : kCases) {
+    uint8_t patch[9];
+    ASSERT_TRUE(MakeLowbdSobelPatch(tc.dx, tc.dy, patch))
+        << "dx=" << tc.dx << " dy=" << tc.dy;
+    if (tc.dx != 0) {
+      ASSERT_EQ(RefGetHistBinIdx(tc.dx, tc.dy), tc.expected_bin);
+    }
+    // Test low vector half (col 1), high vector half (col 5), and scalar tail
+    // (col 9) within a 16x16 block.
+    for (int target_col : { 1, 5, 9 }) {
+      uint8_t buf[kSbH * kSbW] = { 0 };
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          buf[r * kSbW + (target_col - 1 + c)] = patch[r * 3 + c];
+        }
+      }
+      float hist_ref[kHogBins] = { 0.0f };
+      float hist_tst[kHogBins] = { 0.0f };
+      RefGenerateHog(buf, kSbW, kSbH, kSbW, hist_ref);
+      API_REGISTER_STATE_CHECK(hog_fn(buf, kSbW, kSbH, kSbW, hist_tst));
+      ExpectHogNear(hist_ref, hist_tst, kSbH, kSbW, kSbW, 8);
+
+      memset(grad_ref.data(), 0, grad_count * sizeof(grad_ref[0]));
+      memset(grad_tst.data(), 0, grad_count * sizeof(grad_tst[0]));
+      memset(x.get(), 0, sizeof(*x));
+      x->plane[PLANE_TYPE_Y].src.buf = buf;
+      x->plane[PLANE_TYPE_Y].src.stride = kSbW;
+      x->pixel_gradient_info = grad_ref.data();
+      av1_lowbd_compute_gradient_info_sb_c(x.get(), BLOCK_16X16, PLANE_TYPE_Y);
+      x->pixel_gradient_info = grad_tst.data();
+      API_REGISTER_STATE_CHECK(grad_fn(x.get(), BLOCK_16X16, PLANE_TYPE_Y));
+      ExpectGradInfoEq(grad_ref.data(), grad_tst.data(), grad_count,
+                       BLOCK_16X16, PLANE_TYPE_Y, 0, 0, kSbW, 8);
+      ASSERT_EQ(grad_tst[kSbW + target_col].hist_bin_idx, tc.expected_bin)
+          << "dx=" << tc.dx << " dy=" << tc.dy << " col=" << target_col;
+    }
+  }
+}
+
 #if HAVE_SSE2
 INSTANTIATE_TEST_SUITE_P(SSE2, LowbdIntraHogSimdTest,
                          ::testing::Values(std::make_tuple(
