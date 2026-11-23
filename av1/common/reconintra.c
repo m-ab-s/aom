@@ -633,13 +633,16 @@ void av1_filter_intra_predictor_c(uint8_t *dst, ptrdiff_t stride,
 }
 
 #if CONFIG_AV1_HIGHBITDEPTH
-static void highbd_filter_intra_predictor(uint16_t *dst, ptrdiff_t stride,
-                                          TX_SIZE tx_size,
-                                          const uint16_t *above,
-                                          const uint16_t *left, int mode,
-                                          int bd) {
+void av1_highbd_filter_intra_predictor_c(uint16_t *dst, ptrdiff_t stride,
+                                         TX_SIZE tx_size, const uint16_t *above,
+                                         const uint16_t *left, int mode,
+                                         int bd) {
   int r, c;
   uint16_t buffer[33][33];
+  assert(tx_size < TX_SIZES_ALL);
+  assert(dst != NULL && above != NULL && left != NULL);
+  assert(mode >= 0 && mode < FILTER_INTRA_MODES);
+  assert(bd == 8 || bd == 10 || bd == 12);
   const int bw = tx_size_wide[tx_size];
   const int bh = tx_size_high[tx_size];
 
@@ -2356,8 +2359,8 @@ static AOM_NOINLINE void highbd_build_directional_and_filter_intra_predictors(
   }
 
   if (use_filter_intra) {
-    highbd_filter_intra_predictor(dst, dst_stride, tx_size, above_row, left_col,
-                                  filter_intra_mode, bit_depth);
+    av1_highbd_filter_intra_predictor(dst, dst_stride, tx_size, above_row,
+                                      left_col, filter_intra_mode, bit_depth);
     return;
   }
 

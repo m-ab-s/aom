@@ -11,11 +11,14 @@
 
 #include <assert.h>
 #include <smmintrin.h>
-#include <string.h>
+#include <stddef.h>
+#include <stdint.h>
 
+#include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
 #include "aom_dsp/x86/synonyms.h"
+#include "av1/common/common_data.h"
 #include "av1/common/enums.h"
 #include "av1/common/reconintra.h"
 
@@ -348,3 +351,221 @@ void av1_filter_intra_predictor_sse4_1(uint8_t *dst, ptrdiff_t stride,
   const int bh = tx_size_high[tx_size];
   filter_intra_predictor_sse4_1(dst, stride, above, left, mode, bw, bh);
 }
+
+#if CONFIG_AV1_HIGHBITDEPTH
+static inline void load_highbd_filter_taps_sse4_1(int mode, __m128i taps[7]) {
+  const __m128i r01 = xx_load_128(av1_filter_intra_taps[mode][0]);
+  const __m128i r23 = xx_load_128(av1_filter_intra_taps[mode][2]);
+  const __m128i p02 = _mm_unpacklo_epi16(r01, r23);
+  const __m128i p13 = _mm_unpackhi_epi16(r01, r23);
+  const __m128i q0 = _mm_unpacklo_epi16(p02, p13);
+  const __m128i q1 = _mm_unpackhi_epi16(p02, p13);
+  // av1_filter_intra_taps[mode][0..3][6..7] are all zero, and
+  // av1_filter_intra_taps[mode][4..7][7] are also zero (so lane 7 of
+  // |pixels|, with lane layout [p0..p6, 0], is ignored).
+  taps[0] = _mm_cvtepi8_epi16(q0);
+  taps[1] = _mm_cvtepi8_epi16(_mm_srli_si128(q0, 8));
+  taps[2] = _mm_cvtepi8_epi16(q1);
+  const __m128i r45 = xx_load_128(av1_filter_intra_taps[mode][4]);
+  const __m128i r67 = xx_load_128(av1_filter_intra_taps[mode][6]);
+  const __m128i p46 = _mm_unpacklo_epi16(r45, r67);
+  const __m128i p57 = _mm_unpackhi_epi16(r45, r67);
+  const __m128i q2 = _mm_unpacklo_epi16(p46, p57);
+  const __m128i q3 = _mm_unpackhi_epi16(p46, p57);
+  taps[3] = _mm_cvtepi8_epi16(q2);
+  taps[4] = _mm_cvtepi8_epi16(_mm_srli_si128(q2, 8));
+  taps[5] = _mm_cvtepi8_epi16(q3);
+  taps[6] = _mm_cvtepi8_epi16(_mm_srli_si128(q3, 8));
+}
+
+static inline __m128i highbd_filter_4x2_sse4_1(uint16_t *dst, ptrdiff_t stride,
+                                               const __m128i *pixels,
+                                               const __m128i taps[7],
+                                               const __m128i *max_val) {
+  const __m128i pix = *pixels;
+  const __m128i p01 = _mm_shuffle_epi32(pix, 0x00);
+  const __m128i p23 = _mm_shuffle_epi32(pix, 0x55);
+  const __m128i p45 = _mm_shuffle_epi32(pix, 0xAA);
+  const __m128i p67 = _mm_shuffle_epi32(pix, 0xFF);
+  const __m128i sum0 = _mm_add_epi32(
+      _mm_add_epi32(_mm_madd_epi16(p01, taps[0]), _mm_madd_epi16(p23, taps[1])),
+      _mm_madd_epi16(p45, taps[2]));
+  const __m128i r0 = xx_roundn_epi32_unsigned(sum0, FILTER_INTRA_SCALE_BITS);
+
+  const __m128i sum1 = _mm_add_epi32(
+      _mm_add_epi32(_mm_madd_epi16(p01, taps[3]), _mm_madd_epi16(p23, taps[4])),
+      _mm_add_epi32(_mm_madd_epi16(p45, taps[5]),
+                    _mm_madd_epi16(p67, taps[6])));
+  const __m128i r1 = xx_roundn_epi32_unsigned(sum1, FILTER_INTRA_SCALE_BITS);
+
+  const __m128i row01 = _mm_min_epu16(_mm_packus_epi32(r0, r1), *max_val);
+  xx_storel_64(dst, row01);
+  xx_storel_64(dst + stride, _mm_srli_si128(row01, 8));
+  return row01;
+}
+
+static inline void highbd_filter_4xh_sse4_1(uint16_t *dst, ptrdiff_t stride,
+                                            const uint16_t *top_ptr,
+                                            const uint16_t *left_ptr,
+                                            const __m128i *taps,
+                                            const __m128i *max_val,
+                                            int height) {
+  assert(height == 4 || height == 8 || height == 16);
+  const __m128i left_p56_mask =
+      _mm_set_epi8(-1, -1, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  const __m128i left_p056_mask =
+      _mm_set_epi8(-1, -1, 5, 4, 3, 2, -1, -1, -1, -1, -1, -1, -1, -1, 1, 0);
+
+  __m128i left_vec =
+      (height == 4) ? xx_loadl_64(left_ptr) : xx_loadu_128(left_ptr);
+  const __m128i top = _mm_insert_epi16(_mm_slli_si128(xx_loadl_64(top_ptr), 2),
+                                       (int16_t)top_ptr[-1], 0);
+  __m128i pixels = _mm_or_si128(top, _mm_shuffle_epi8(left_vec, left_p56_mask));
+  __m128i row01 = highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, max_val);
+
+  left_vec = _mm_srli_si128(left_vec, 2);
+  dst += stride * 2;
+  pixels = _mm_blend_epi16(_mm_srli_si128(row01, 6),
+                           _mm_shuffle_epi8(left_vec, left_p056_mask), 0xE1);
+  row01 = highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, max_val);
+
+  if (height == 4) return;
+
+  int n = 2;
+  do {
+    left_vec = _mm_srli_si128(left_vec, 4);
+    dst += stride * 2;
+    pixels = _mm_blend_epi16(_mm_srli_si128(row01, 6),
+                             _mm_shuffle_epi8(left_vec, left_p056_mask), 0xE1);
+    row01 = highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, max_val);
+  } while (--n != 0);
+
+  if (height == 16) {
+    left_vec = xx_loadu_128(left_ptr + 7);
+    n = 3;
+    do {
+      dst += stride * 2;
+      pixels =
+          _mm_blend_epi16(_mm_srli_si128(row01, 6),
+                          _mm_shuffle_epi8(left_vec, left_p056_mask), 0xE1);
+      row01 = highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, max_val);
+      left_vec = _mm_srli_si128(left_vec, 4);
+    } while (--n != 0);
+    left_vec = _mm_srli_si128(xx_loadl_64(left_ptr + 12), 2);
+    dst += stride * 2;
+    pixels = _mm_blend_epi16(_mm_srli_si128(row01, 6),
+                             _mm_shuffle_epi8(left_vec, left_p056_mask), 0xE1);
+    highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, max_val);
+  }
+}
+
+void av1_highbd_filter_intra_predictor_sse4_1(uint16_t *dst, ptrdiff_t stride,
+                                              TX_SIZE tx_size,
+                                              const uint16_t *above,
+                                              const uint16_t *left, int mode,
+                                              int bd) {
+  assert(tx_size < TX_SIZES_ALL);
+  assert(dst != NULL && above != NULL && left != NULL);
+  assert(mode >= 0 && mode < FILTER_INTRA_MODES);
+  assert(bd == 8 || bd == 10 || bd == 12);
+  const int bw = tx_size_wide[tx_size];
+  const int bh = tx_size_high[tx_size];
+  assert(bw >= 4 && bw <= 32 && (bw & 3) == 0);
+  assert(bh >= 4 && bh <= 32 && (bh & 3) == 0);
+
+  __m128i taps[7];
+  load_highbd_filter_taps_sse4_1(mode, taps);
+  const __m128i max_val = _mm_set1_epi16((int16_t)((1 << bd) - 1));
+
+  if (bw == 4) {
+    highbd_filter_4xh_sse4_1(dst, stride, above, left, taps, &max_val, bh);
+    return;
+  }
+
+  const __m128i left_p56_mask =
+      _mm_set_epi8(-1, -1, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  const __m128i left_p056_mask =
+      _mm_set_epi8(-1, -1, 5, 4, 3, 2, -1, -1, -1, -1, -1, -1, -1, -1, 1, 0);
+  const __m128i right_p56_mask = _mm_set_epi8(-1, -1, 15, 14, 7, 6, -1, -1, -1,
+                                              -1, -1, -1, -1, -1, -1, -1);
+
+  const ptrdiff_t stride2 = stride * 2;
+  const ptrdiff_t stride4 = stride * 4;
+
+  __m128i prev_top = xx_loadl_64(above);
+  __m128i p04 =
+      _mm_insert_epi16(_mm_slli_si128(prev_top, 2), (int16_t)above[-1], 0);
+  __m128i left_vec = xx_loadl_64(left);
+  __m128i pixels = _mm_or_si128(p04, _mm_shuffle_epi8(left_vec, left_p56_mask));
+  __m128i prev_top_out =
+      highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, &max_val);
+
+  left_vec = _mm_srli_si128(left_vec, 2);
+  pixels = _mm_blend_epi16(_mm_srli_si128(prev_top_out, 6),
+                           _mm_shuffle_epi8(left_vec, left_p056_mask), 0xE1);
+  __m128i prev_bot_out =
+      highbd_filter_4x2_sse4_1(dst + stride2, stride, &pixels, taps, &max_val);
+  dst += 4;
+
+  int x = 4;
+  do {
+    const __m128i cur_top = xx_loadl_64(above + x);
+    p04 = _mm_or_si128(_mm_srli_si128(prev_top, 6), _mm_slli_si128(cur_top, 2));
+    pixels = _mm_or_si128(p04, _mm_shuffle_epi8(prev_top_out, right_p56_mask));
+    prev_top = cur_top;
+
+    const __m128i cur_top_out =
+        highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, &max_val);
+    p04 = _mm_alignr_epi8(_mm_srli_si128(cur_top_out, 8), prev_top_out, 14);
+    pixels = _mm_or_si128(p04, _mm_shuffle_epi8(prev_bot_out, right_p56_mask));
+
+    prev_bot_out = highbd_filter_4x2_sse4_1(dst + stride2, stride, &pixels,
+                                            taps, &max_val);
+    prev_top_out = cur_top_out;
+    dst += 4;
+    x += 4;
+  } while (x != bw);
+
+  for (int y = 4; y != bh; y += 4) {
+    dst -= bw;
+    dst += stride4;
+
+    left_vec = xx_loadl_64(left + y);
+    prev_top = xx_loadl_64(dst - stride);
+    p04 =
+        _mm_insert_epi16(_mm_slli_si128(prev_top, 2), (int16_t)left[y - 1], 0);
+    pixels = _mm_or_si128(p04, _mm_shuffle_epi8(left_vec, left_p56_mask));
+    prev_top_out =
+        highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, &max_val);
+
+    const __m128i left_bot = _mm_srli_si128(left_vec, 2);
+    pixels = _mm_blend_epi16(_mm_srli_si128(prev_top_out, 6),
+                             _mm_shuffle_epi8(left_bot, left_p056_mask), 0xE1);
+    prev_bot_out = highbd_filter_4x2_sse4_1(dst + stride2, stride, &pixels,
+                                            taps, &max_val);
+    dst += 4;
+
+    x = 4;
+    do {
+      const __m128i cur_top = xx_loadl_64(dst - stride);
+      p04 =
+          _mm_or_si128(_mm_srli_si128(prev_top, 6), _mm_slli_si128(cur_top, 2));
+      pixels =
+          _mm_or_si128(p04, _mm_shuffle_epi8(prev_top_out, right_p56_mask));
+      prev_top = cur_top;
+
+      const __m128i cur_top_out =
+          highbd_filter_4x2_sse4_1(dst, stride, &pixels, taps, &max_val);
+      p04 = _mm_alignr_epi8(_mm_srli_si128(cur_top_out, 8), prev_top_out, 14);
+      pixels =
+          _mm_or_si128(p04, _mm_shuffle_epi8(prev_bot_out, right_p56_mask));
+
+      prev_bot_out = highbd_filter_4x2_sse4_1(dst + stride2, stride, &pixels,
+                                              taps, &max_val);
+      prev_top_out = cur_top_out;
+      dst += 4;
+      x += 4;
+    } while (x != bw);
+  }
+}
+#endif  // CONFIG_AV1_HIGHBITDEPTH
