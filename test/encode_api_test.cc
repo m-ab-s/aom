@@ -6366,4 +6366,94 @@ TEST(EncodeAPI, ConfigSetAllKeyFramesAndLargerSize) {
     ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
   }
 }
+
+#if !CONFIG_REALTIME_ONLY
+// Regression test for bug 589789465: exercise temporal filtering on high-
+// contrast screen content when cur_frame_force_integer_mv is active (where
+// sub-block TF motion search is skipped while allow_me_for_sub_blks is true).
+TEST(EncodeAPI, ScreenContentForceIntegerMvTemporalFilter) {
+  constexpr int kWidth = 258;
+  constexpr int kHeight = 146;
+  constexpr int kFrames = 30;
+
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_timebase.num = 1;
+  cfg.g_timebase.den = 30;
+  cfg.g_pass = AOM_RC_ONE_PASS;
+
+  aom_codec_ctx_t enc_ctx;
+  ASSERT_EQ(aom_codec_enc_init(&enc_ctx, iface, &cfg, 0), AOM_CODEC_OK);
+  struct CodecDeleter {
+    void operator()(aom_codec_ctx_t *c) const { aom_codec_destroy(c); }
+  };
+  std::unique_ptr<aom_codec_ctx_t, CodecDeleter> enc(&enc_ctx);
+  ASSERT_EQ(aom_codec_control(enc.get(), AOME_SET_CPUUSED, 5), AOM_CODEC_OK);
+
+  std::unique_ptr<aom_image_t, decltype(&aom_img_free)> img(
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 16),
+      &aom_img_free);
+  ASSERT_NE(img.get(), nullptr);
+  // Static SMPTE-like color bars with a ramp and contrast step trigger screen-
+  // content integer MVs on the first GF group and sub-block temporal filtering
+  // on the following group.
+  static constexpr uint8_t kBarY[7] = { 180, 168, 145, 133, 63, 51, 28 };
+  static constexpr uint8_t kBarU[7] = { 128, 44, 147, 63, 193, 109, 212 };
+  static constexpr uint8_t kBarV[7] = { 128, 136, 44, 52, 204, 212, 120 };
+  for (int r = 0; r < kHeight; ++r) {
+    uint8_t *row = img->planes[0] + r * img->stride[0];
+    for (int c = 0; c < kWidth; ++c) {
+      if (r >= 96 && r < 112) {
+        row[c] = (c < 60) ? ((c < 32) ? 219 : 44)
+                          : static_cast<uint8_t>(((c - 60) * 255) / 198);
+      } else if (r >= 112) {
+        row[c] = (c >= 74 && c < 130) ? 235 : 16;
+      } else {
+        row[c] = kBarY[(c * 7) / kWidth];
+      }
+    }
+  }
+  const int uv_h = aom_img_plane_height(img.get(), 1);
+  const int uv_w = aom_img_plane_width(img.get(), 1);
+  for (int r = 0; r < uv_h; ++r) {
+    uint8_t *u_row = img->planes[1] + r * img->stride[1];
+    uint8_t *v_row = img->planes[2] + r * img->stride[2];
+    const bool bottom = r >= (uv_h * 3) / 4;
+    for (int c = 0; c < uv_w; ++c) {
+      const int idx = bottom ? 0 : ((c * 7) / uv_w);
+      u_row[c] = kBarU[idx];
+      v_row[c] = kBarV[idx];
+    }
+  }
+
+  int encoded_frames = 0;
+  for (int f = 0; f < kFrames; ++f) {
+    ASSERT_EQ(aom_codec_encode(enc.get(), img.get(), f, 1, 0), AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt =
+               aom_codec_get_cx_data(enc.get(), &iter)) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) ++encoded_frames;
+    }
+  }
+  img.reset();
+  bool got_pkts = false;
+  do {
+    got_pkts = false;
+    ASSERT_EQ(aom_codec_encode(enc.get(), nullptr, -1, 0, 0), AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt =
+               aom_codec_get_cx_data(enc.get(), &iter)) {
+      got_pkts = true;
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) ++encoded_frames;
+    }
+  } while (got_pkts);
+  EXPECT_EQ(encoded_frames, kFrames);
+  ASSERT_EQ(aom_codec_destroy(enc.release()), AOM_CODEC_OK);
+}
+#endif  // !CONFIG_REALTIME_ONLY
+
 }  // namespace

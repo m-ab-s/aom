@@ -259,7 +259,7 @@ static void tf_motion_search(AV1_COMP *cpi, MACROBLOCK *mb,
   const int step_param = av1_init_search_range(
       AOMMAX(frame_to_filter->y_crop_width, frame_to_filter->y_crop_height));
   const SUBPEL_SEARCH_TYPE subpel_search_type = USE_8_TAPS;
-  const int force_integer_mv = cpi->common.features.cur_frame_force_integer_mv;
+  const bool force_integer_mv = cpi->common.features.cur_frame_force_integer_mv;
   const MV_COST_TYPE mv_cost_type =
       min_frame_size >= 720
           ? MV_COST_L1_HDRES
@@ -351,7 +351,7 @@ static void tf_motion_search(AV1_COMP *cpi, MACROBLOCK *mb,
                         cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_TF),
                         &best_mv.as_fullmv, &best_mv_stats, NULL);
 
-  if (force_integer_mv == 1) {  // Only do full search on the entire block.
+  if (force_integer_mv) {  // Only do full search on the entire block.
     const int mv_row = best_mv.as_mv.row;
     const int mv_col = best_mv.as_mv.col;
     best_mv.as_mv.row = GET_MV_SUBPEL(mv_row);
@@ -459,8 +459,9 @@ static void tf_motion_search(AV1_COMP *cpi, MACROBLOCK *mb,
   mb->plane[0].src = ori_src_buf;
   mbd->plane[0].pre[0] = ori_pre_buf;
 
-  // Make partition decision.
-  if (allow_me_for_sub_blks) {
+  // Make partition decision. When force_integer_mv is set, mid-block and
+  // sub-block motion searches are skipped above.
+  if (!force_integer_mv && allow_me_for_sub_blks) {
     tf_determine_block_partition(block_mv, block_mse, midblock_mvs,
                                  midblock_mses, subblock_mvs, subblock_mses);
   } else {
@@ -516,10 +517,11 @@ static void tf_determine_block_partition(const MV block_mv, const int block_mse,
       max_subblock_mse = AOMMAX(max_subblock_mse, subblock_mses[i]);
     }
 
-    if (((midblock_mses[idx] * 15 <= sum_subblock_mse * 4) &&
-         max_subblock_mse - min_subblock_mse < 48) ||
-        ((midblock_mses[idx] * 14 <= sum_subblock_mse * 4) &&
-         max_subblock_mse - min_subblock_mse < 24)) {  // No split.
+    const int64_t mid_diff_mse = (int64_t)max_subblock_mse - min_subblock_mse;
+    if ((((int64_t)midblock_mses[idx] * 15 <= sum_subblock_mse * 4) &&
+         mid_diff_mse < 48) ||
+        (((int64_t)midblock_mses[idx] * 14 <= sum_subblock_mse * 4) &&
+         mid_diff_mse < 24)) {  // No split.
       for (i = sub_idx; i < sub_idx + 4; ++i) {
         subblock_mvs[i] = midblock_mvs[idx];
         subblock_mses[i] = midblock_mses[idx];
@@ -536,11 +538,11 @@ static void tf_determine_block_partition(const MV block_mv, const int block_mse,
     max_subblock_mse = AOMMAX(max_subblock_mse, subblock_mses[i]);
   }
 
-  if (((block_mse * 15 <= sum_subblock_mse) &&
-       (max_subblock_mse - min_subblock_mse) * 16 < sum_subblock_mse * 3) ||
-      ((block_mse * 14 <= sum_subblock_mse) &&
-       (max_subblock_mse - min_subblock_mse) * 8 <
-           sum_subblock_mse)) {  // No split.
+  const int64_t diff_mse = (int64_t)max_subblock_mse - min_subblock_mse;
+  if ((((int64_t)block_mse * 15 <= sum_subblock_mse) &&
+       diff_mse * 16 < sum_subblock_mse * 3) ||
+      (((int64_t)block_mse * 14 <= sum_subblock_mse) &&
+       diff_mse * 8 < sum_subblock_mse)) {  // No split.
     for (i = 0; i < NUM_16X16; ++i) {
       subblock_mvs[i] = block_mv;
       subblock_mses[i] = block_mse;
