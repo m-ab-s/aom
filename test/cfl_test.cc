@@ -395,6 +395,70 @@ TEST_P(CFLPredictTest, PredictTest) {
     assert_eq<uint8_t>(chroma_pels, chroma_pels_ref, width, height);
   }
 }
+
+TEST_P(CFLPredictTest, PredictReadsOnlyFirstDcPixelTest) {
+  for (int it = 0; it < NUM_ITERATIONS; it++) {
+    randData(8);
+    if (it == 0) {
+      dc = 0x12;
+      for (int j = 0; j < height; j++) {
+        for (int i = 0; i < width; i++) {
+          chroma_pels_ref[j * CFL_BUF_LINE + i] = dc;
+        }
+      }
+    }
+    predict_ref(sub_luma_pels_ref, chroma_pels_ref, CFL_BUF_LINE, alpha_q3);
+
+    for (int j = 0; j < height; j++) {
+      for (int i = 0; i < width; i++) {
+        chroma_pels[j * CFL_BUF_LINE + i] = 0xA5;
+      }
+    }
+    chroma_pels[0] = dc;
+    predict(sub_luma_pels, chroma_pels, CFL_BUF_LINE, alpha_q3);
+    assert_eq<uint8_t>(chroma_pels, chroma_pels_ref, width, height);
+
+    for (int j = 0; j < height; j++) {
+      for (int i = 0; i < width; i++) {
+        chroma_pels[j * CFL_BUF_LINE + i] = 0xA5;
+      }
+    }
+    chroma_pels[0] = dc;
+    predict_ref(sub_luma_pels, chroma_pels, CFL_BUF_LINE, alpha_q3);
+    assert_eq<uint8_t>(chroma_pels, chroma_pels_ref, width, height);
+  }
+}
+
+TEST(CFLPredictCTest, PredictReadsOnlyFirstDcPixelTest) {
+  static constexpr TX_SIZE kCflTxSizes[] = {
+    TX_4X4,  TX_4X8,  TX_4X16,  TX_8X4,   TX_8X8,  TX_8X16,  TX_8X32,
+    TX_16X4, TX_16X8, TX_16X16, TX_16X32, TX_32X8, TX_32X16, TX_32X32,
+  };
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  uint8_t ref_buf[CFL_BUF_SQUARE] = { 0 };
+  uint8_t tst_buf[CFL_BUF_SQUARE] = { 0 };
+  int16_t ac_buf[CFL_BUF_SQUARE] = { 0 };
+  for (TX_SIZE tx_size : kCflTxSizes) {
+    const int width = tx_size_wide[tx_size];
+    const int height = tx_size_high[tx_size];
+    const cfl_predict_lbd_fn predict_c = cfl_get_predict_lbd_fn_c(tx_size);
+    const int alpha_q3 = rnd(33) - 16;
+    const uint8_t dc = 0x12;
+    for (int j = 0; j < height; j++) {
+      for (int i = 0; i < width; i++) {
+        ac_buf[j * CFL_BUF_LINE + i] =
+            static_cast<int16_t>((rnd.Rand16() % 4081) - 2040);
+        ref_buf[j * CFL_BUF_LINE + i] = dc;
+        tst_buf[j * CFL_BUF_LINE + i] = 0xA5;
+      }
+    }
+    tst_buf[0] = dc;
+    predict_c(ac_buf, ref_buf, CFL_BUF_LINE, alpha_q3);
+    predict_c(ac_buf, tst_buf, CFL_BUF_LINE, alpha_q3);
+    assert_eq<uint8_t>(tst_buf, ref_buf, width, height);
+  }
+}
+
 TEST_P(CFLPredictTest, DISABLED_PredictSpeedTest) {
   aom_usec_timer ref_timer;
   aom_usec_timer timer;

@@ -239,9 +239,10 @@ static inline int cfl_idx_to_alpha(uint8_t alpha_idx, int8_t joint_sign,
 static inline void cfl_predict_lbd_c(const int16_t *ac_buf_q3, uint8_t *dst,
                                      int dst_stride, int alpha_q3, int width,
                                      int height) {
+  const uint8_t dc = *dst;
   for (int j = 0; j < height; j++) {
     for (int i = 0; i < width; i++) {
-      dst[i] = clip_pixel(get_scaled_luma_q0(alpha_q3, ac_buf_q3[i]) + dst[i]);
+      dst[i] = clip_pixel(get_scaled_luma_q0(alpha_q3, ac_buf_q3[i]) + dc);
     }
     dst += dst_stride;
     ac_buf_q3 += CFL_BUF_LINE;

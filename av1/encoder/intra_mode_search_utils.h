@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
@@ -424,13 +425,13 @@ static inline void produce_gradients_for_sb(AV1_COMP *cpi, MACROBLOCK *x,
 }
 
 // Reuses the pixel level gradient data generated at superblock level for block
-// level histogram computation.
-static inline void generate_hog_using_gradient_cache(const MACROBLOCK *x,
+// level histogram computation. Returns false if all gradients in the block are
+// zero.
+static inline bool generate_hog_using_gradient_cache(const MACROBLOCK *x,
                                                      int rows, int cols,
                                                      BLOCK_SIZE sb_size,
                                                      PLANE_TYPE plane,
                                                      float *hist) {
-  float total = 0.1f;
   const int ss_x = x->e_mbd.plane[plane].subsampling_x;
   const int ss_y = x->e_mbd.plane[plane].subsampling_y;
   const int sb_width = block_size_wide[sb_size] >> ss_x;
@@ -446,31 +447,68 @@ static inline void generate_hog_using_gradient_cache(const MACROBLOCK *x,
                                                 plane * MAX_SB_SQUARE +
                                                 block_offset_in_grad_cache;
 
-  // Accumulate cached gradients in integers first, using bin HOG_BINS as a
-  // sentinel bucket for dx == 0 so the inner loop is branchless.
-  uint32_t int_hist[HOG_BINS + 1] = { 0 };
+  const int num_cols = cols - 2;
+  if (rows <= 2 || num_cols <= 0) return false;
+  // Accumulate cached gradients across two separate 132-byte banks (staying
+  // below Clang's 256-byte inline-memset threshold) to break read-modify-write
+  // dependencies, using bin HOG_BINS as a sentinel bucket for dx == 0 so the
+  // inner loop is branchless.
+  uint32_t int_hist0[HOG_BINS + 1] = { 0 };
+  uint32_t int_hist1[HOG_BINS + 1] = { 0 };
+  const int even_cols = num_cols & ~1;
   for (int r = 1; r < rows - 1; ++r) {
-    const PixelLevelGradientInfo *const row_info = grad_info_blk + r * sb_width;
-    for (int c = 1; c < cols - 1; ++c) {
-      const uint16_t abs_dx_abs_dy_sum = row_info[c].abs_dx_abs_dy_sum;
-      if (!abs_dx_abs_dy_sum) continue;
-      total += abs_dx_abs_dy_sum;
-      const uint8_t idx = (uint8_t)row_info[c].hist_bin_idx;
-      assert(idx <= HOG_BINS);
-      int_hist[idx] += abs_dx_abs_dy_sum;
+    const PixelLevelGradientInfo *p = grad_info_blk + r * sb_width + 1;
+    const PixelLevelGradientInfo *const p_end = p + even_cols;
+    while (p < p_end) {
+      const uint8_t b0 = (uint8_t)p[0].hist_bin_idx;
+      const uint8_t b1 = (uint8_t)p[1].hist_bin_idx;
+      assert(b0 <= HOG_BINS && b1 <= HOG_BINS);
+      int_hist0[b0] += p[0].abs_dx_abs_dy_sum;
+      int_hist1[b1] += p[1].abs_dx_abs_dy_sum;
+      p += 2;
+    }
+    if (num_cols & 1) {
+      const uint8_t b0 = (uint8_t)p[0].hist_bin_idx;
+      assert(b0 <= HOG_BINS);
+      int_hist0[b0] += p[0].abs_dx_abs_dy_sum;
     }
   }
 
-  const uint32_t dx_zero_half = int_hist[HOG_BINS] >> 1;
-  int_hist[0] += dx_zero_half;
-  int_hist[HOG_BINS - 1] += dx_zero_half;
+  const uint32_t dx_zero = int_hist0[HOG_BINS] + int_hist1[HOG_BINS];
+  uint32_t int_total = dx_zero;
   for (int b = 0; b < HOG_BINS; ++b) {
-    hist[b] = (float)int_hist[b];
+    const uint32_t v = int_hist0[b] + int_hist1[b];
+    int_hist0[b] = v;
+    int_total += v;
+  }
+  if (int_total == 0) return false;
+  float total;
+  if (UNLIKELY(int_total >= (1u << 24))) {
+    // Above 2^24 (binary32 exact integer limit), fall back to sequential
+    // row-by-row float32 accumulation (0.1f + ...) for both LBD and HBD.
+    total = 0.1f;
+    for (int r = 1; r < rows - 1; ++r) {
+      const PixelLevelGradientInfo *const row_info =
+          grad_info_blk + r * sb_width;
+      for (int c = 1; c < cols - 1; ++c) {
+        const uint16_t abs_dx_abs_dy_sum = row_info[c].abs_dx_abs_dy_sum;
+        if (abs_dx_abs_dy_sum) total += abs_dx_abs_dy_sum;
+      }
+    }
+  } else {
+    total = 0.1f + (float)int_total;
+  }
+  const uint32_t dx_zero_half = dx_zero >> 1;
+  int_hist0[0] += dx_zero_half;
+  int_hist0[HOG_BINS - 1] += dx_zero_half;
+  for (int b = 0; b < HOG_BINS; ++b) {
+    hist[b] = (float)int_hist0[b];
   }
   normalize_hog(total, hist);
+  return true;
 }
 
-static inline void collect_hog_data(const MACROBLOCK *x, BLOCK_SIZE bsize,
+static inline bool collect_hog_data(const MACROBLOCK *x, BLOCK_SIZE bsize,
                                     BLOCK_SIZE sb_size, int plane, float *hog) {
   const MACROBLOCKD *xd = &x->e_mbd;
   const struct macroblockd_plane *const pd = &xd->plane[plane];
@@ -484,12 +522,15 @@ static inline void collect_hog_data(const MACROBLOCK *x, BLOCK_SIZE bsize,
   const int cols =
       ((xd->mb_to_right_edge >= 0) ? bw : (xd->mb_to_right_edge >> 3) + bw) >>
       ss_x;
+  if (rows <= 2 || cols <= 2) return false;
 
   // If gradient data is already generated at SB level, reuse the cached data.
   // Otherwise, compute the data.
   if (x->is_sb_gradient_cached[plane]) {
-    generate_hog_using_gradient_cache(x, rows, cols, sb_size, plane, hog);
+    if (!generate_hog_using_gradient_cache(x, rows, cols, sb_size, plane, hog))
+      return false;
   } else {
+    memset(hog, 0, sizeof(*hog) * HOG_BINS);
     const uint8_t *src = x->plane[plane].src.buf;
     const int src_stride = x->plane[plane].src.stride;
     generate_hog(src, src_stride, rows, cols, hog, is_cur_buf_hbd(xd));
@@ -502,17 +543,32 @@ static inline void collect_hog_data(const MACROBLOCK *x, BLOCK_SIZE bsize,
       hog[b] *= scale;
     }
   }
+  return true;
 }
 
 static inline void prune_intra_mode_with_hog(
     const MACROBLOCK *x, BLOCK_SIZE bsize, BLOCK_SIZE sb_size, float th,
     uint8_t *directional_mode_skip_mask, int is_chroma) {
   const int plane = is_chroma ? AOM_PLANE_U : AOM_PLANE_Y;
-  float hist[HOG_BINS] = { 0.0f };
-  collect_hog_data(x, bsize, sb_size, plane, hist);
+  float hist[HOG_BINS];
+  if (!collect_hog_data(x, bsize, sb_size, plane, hist)) {
+    // Precomputed from av1_nn_output_prec_reduce(av1_intra_hog_model_bias, 8)
+    // for the all-zero HoG input vector; keep in sync with the model bias.
+    static const float kZeroHogScores[DIRECTIONAL_MODES] = {
+      231.0f / 512.0f,  356.0f / 512.0f,  -367.0f / 512.0f, -327.0f / 512.0f,
+      -307.0f / 512.0f, -231.0f / 512.0f, 29.0f / 512.0f,   -237.0f / 512.0f,
+    };
+    for (UV_PREDICTION_MODE uv_mode = UV_V_PRED; uv_mode <= UV_D67_PRED;
+         uv_mode++) {
+      if (kZeroHogScores[uv_mode - UV_V_PRED] <= th) {
+        directional_mode_skip_mask[uv_mode] = 1;
+      }
+    }
+    return;
+  }
 
   // Make prediction for each of the mode
-  float scores[DIRECTIONAL_MODES] = { 0.0f };
+  float scores[DIRECTIONAL_MODES];
   av1_nn_predict(hist, &av1_intra_hog_model_nnconfig, 1, scores);
   for (UV_PREDICTION_MODE uv_mode = UV_V_PRED; uv_mode <= UV_D67_PRED;
        uv_mode++) {
@@ -583,51 +639,51 @@ static inline int intra_mode_info_cost_y(const AV1_COMP *cpi,
   // Can only activate one mode.
   assert(((mbmi->mode != DC_PRED) + use_palette + use_intrabc +
           use_filter_intra) <= 1);
-  const int try_palette = av1_allow_palette(
-      cpi->common.features.allow_screen_content_tools, mbmi->bsize);
-  if (try_palette && mbmi->mode == DC_PRED) {
-    const MACROBLOCKD *xd = &x->e_mbd;
-    const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
-    const int mode_ctx = av1_get_palette_mode_ctx(xd);
-    total_rate +=
-        mode_costs->palette_y_mode_cost[bsize_ctx][mode_ctx][use_palette];
-    if (use_palette) {
-      const uint8_t *const color_map = xd->plane[0].color_index_map;
-      int block_width, block_height, rows, cols;
-      av1_get_block_dimensions(bsize, 0, xd, &block_width, &block_height, &rows,
-                               &cols);
-      const int plt_size = mbmi->palette_mode_info.palette_size[0];
-      int palette_mode_cost =
-          mode_costs
-              ->palette_y_size_cost[bsize_ctx][plt_size - PALETTE_MIN_SIZE] +
-          write_uniform_cost(plt_size, color_map[0]);
-      uint16_t color_cache[2 * PALETTE_MAX_SIZE];
-      const int n_cache = av1_get_palette_cache(xd, 0, color_cache);
-      palette_mode_cost +=
-          av1_palette_color_cost_y(&mbmi->palette_mode_info, color_cache,
-                                   n_cache, cpi->common.seq_params->bit_depth);
-      if (!discount_color_cost)
-        palette_mode_cost +=
-            av1_cost_color_map(x, 0, bsize, mbmi->tx_size, PALETTE_MAP);
+  if (mbmi->mode == DC_PRED) {
+    if (av1_allow_palette(cpi->common.features.allow_screen_content_tools,
+                          mbmi->bsize)) {
+      const MACROBLOCKD *xd = &x->e_mbd;
+      const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
+      const int mode_ctx = av1_get_palette_mode_ctx(xd);
+      total_rate +=
+          mode_costs->palette_y_mode_cost[bsize_ctx][mode_ctx][use_palette];
+      if (use_palette) {
+        const uint8_t *const color_map = xd->plane[0].color_index_map;
+        int block_width, block_height, rows, cols;
+        av1_get_block_dimensions(bsize, 0, xd, &block_width, &block_height,
+                                 &rows, &cols);
+        const int plt_size = mbmi->palette_mode_info.palette_size[0];
+        int palette_mode_cost =
+            mode_costs
+                ->palette_y_size_cost[bsize_ctx][plt_size - PALETTE_MIN_SIZE] +
+            write_uniform_cost(plt_size, color_map[0]);
+        uint16_t color_cache[2 * PALETTE_MAX_SIZE];
+        const int n_cache = av1_get_palette_cache(xd, 0, color_cache);
+        palette_mode_cost += av1_palette_color_cost_y(
+            &mbmi->palette_mode_info, color_cache, n_cache,
+            cpi->common.seq_params->bit_depth);
+        if (!discount_color_cost)
+          palette_mode_cost +=
+              av1_cost_color_map(x, 0, bsize, mbmi->tx_size, PALETTE_MAP);
 
-      total_rate += palette_mode_cost;
+        total_rate += palette_mode_cost;
+      }
     }
-  }
-  if (av1_filter_intra_allowed(&cpi->common, mbmi)) {
-    total_rate += mode_costs->filter_intra_cost[mbmi->bsize][use_filter_intra];
-    if (use_filter_intra) {
+    if (!use_palette &&
+        av1_filter_intra_allowed_bsize(&cpi->common, mbmi->bsize)) {
       total_rate +=
-          mode_costs->filter_intra_mode_cost[mbmi->filter_intra_mode_info
-                                                 .filter_intra_mode];
+          mode_costs->filter_intra_cost[mbmi->bsize][use_filter_intra];
+      if (use_filter_intra) {
+        total_rate +=
+            mode_costs->filter_intra_mode_cost[mbmi->filter_intra_mode_info
+                                                   .filter_intra_mode];
+      }
     }
-  }
-  if (av1_is_directional_mode(mbmi->mode)) {
-    if (av1_use_angle_delta(bsize)) {
-      total_rate +=
-          mode_costs->angle_delta_cost[mbmi->mode - V_PRED]
-                                      [MAX_ANGLE_DELTA +
-                                       mbmi->angle_delta[PLANE_TYPE_Y]];
-    }
+  } else if (av1_is_directional_mode(mbmi->mode) &&
+             av1_use_angle_delta(bsize)) {
+    total_rate += mode_costs->angle_delta_cost[mbmi->mode - V_PRED]
+                                              [MAX_ANGLE_DELTA +
+                                               mbmi->angle_delta[PLANE_TYPE_Y]];
   }
   if (av1_allow_intrabc(&cpi->common))
     total_rate += mode_costs->intrabc_cost[use_intrabc];
@@ -649,33 +705,34 @@ static inline int intra_mode_info_cost_uv(const AV1_COMP *cpi,
   // Can only activate one mode.
   assert(((uv_mode != UV_DC_PRED) + use_palette + mbmi->use_intrabc) <= 1);
 
-  const int try_palette = av1_allow_palette(
-      cpi->common.features.allow_screen_content_tools, mbmi->bsize);
-  if (try_palette && uv_mode == UV_DC_PRED) {
-    const PALETTE_MODE_INFO *pmi = &mbmi->palette_mode_info;
-    total_rate +=
-        mode_costs->palette_uv_mode_cost[pmi->palette_size[0] > 0][use_palette];
-    if (use_palette) {
-      const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
-      const int plt_size = pmi->palette_size[1];
-      const MACROBLOCKD *xd = &x->e_mbd;
-      const uint8_t *const color_map = xd->plane[1].color_index_map;
-      int palette_mode_cost =
+  if (uv_mode == UV_DC_PRED) {
+    if (av1_allow_palette(cpi->common.features.allow_screen_content_tools,
+                          mbmi->bsize)) {
+      const PALETTE_MODE_INFO *pmi = &mbmi->palette_mode_info;
+      total_rate +=
           mode_costs
-              ->palette_uv_size_cost[bsize_ctx][plt_size - PALETTE_MIN_SIZE] +
-          write_uniform_cost(plt_size, color_map[0]);
-      uint16_t color_cache[2 * PALETTE_MAX_SIZE];
-      const int n_cache = av1_get_palette_cache(xd, 1, color_cache);
-      palette_mode_cost += av1_palette_color_cost_uv(
-          pmi, color_cache, n_cache, cpi->common.seq_params->bit_depth);
-      palette_mode_cost +=
-          av1_cost_color_map(x, 1, bsize, mbmi->tx_size, PALETTE_MAP);
-      total_rate += palette_mode_cost;
+              ->palette_uv_mode_cost[pmi->palette_size[0] > 0][use_palette];
+      if (use_palette) {
+        const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
+        const int plt_size = pmi->palette_size[1];
+        const MACROBLOCKD *xd = &x->e_mbd;
+        const uint8_t *const color_map = xd->plane[1].color_index_map;
+        int palette_mode_cost =
+            mode_costs
+                ->palette_uv_size_cost[bsize_ctx][plt_size - PALETTE_MIN_SIZE] +
+            write_uniform_cost(plt_size, color_map[0]);
+        uint16_t color_cache[2 * PALETTE_MAX_SIZE];
+        const int n_cache = av1_get_palette_cache(xd, 1, color_cache);
+        palette_mode_cost += av1_palette_color_cost_uv(
+            pmi, color_cache, n_cache, cpi->common.seq_params->bit_depth);
+        palette_mode_cost +=
+            av1_cost_color_map(x, 1, bsize, mbmi->tx_size, PALETTE_MAP);
+        total_rate += palette_mode_cost;
+      }
     }
-  }
-  const PREDICTION_MODE intra_mode = get_uv_mode(uv_mode);
-  if (av1_is_directional_mode(intra_mode)) {
-    if (av1_use_angle_delta(bsize)) {
+  } else {
+    const PREDICTION_MODE intra_mode = get_uv_mode(uv_mode);
+    if (av1_is_directional_mode(intra_mode) && av1_use_angle_delta(bsize)) {
       total_rate +=
           mode_costs->angle_delta_cost[intra_mode - V_PRED]
                                       [mbmi->angle_delta[PLANE_TYPE_UV] +
@@ -792,7 +849,10 @@ static int64_t intra_model_rd(const AV1_COMMON *cm, MACROBLOCK *const x,
 static inline int model_intra_yrd_and_prune(const AV1_COMP *const cpi,
                                             MACROBLOCK *x, BLOCK_SIZE bsize,
                                             int64_t *best_model_rd) {
-  const TX_SIZE tx_size = AOMMIN(TX_32X32, max_txsize_lookup[bsize]);
+  // Explicit cast avoids GCC -Wextra warning between TX_SIZE enum and uint8_t
+  // array element in the conditional expression.
+  const TX_SIZE tx_size =
+      (TX_SIZE)AOMMIN((int)TX_32X32, (int)max_txsize_lookup[bsize]);
   const int plane = 0;
   const AV1_COMMON *cm = &cpi->common;
   const int64_t this_model_rd = intra_model_rd(

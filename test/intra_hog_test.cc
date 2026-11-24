@@ -24,7 +24,10 @@
 #include "config/av1_rtcd.h"
 
 #include "aom_mem/aom_mem.h"
+#include "av1/common/blockd.h"
 #include "av1/encoder/block.h"
+#include "av1/encoder/intra_mode_search.h"
+#include "av1/encoder/intra_mode_search_utils.h"
 #include "test/acm_random.h"
 #include "test/register_state_check.h"
 #include "test/util.h"
@@ -508,5 +511,259 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(8, 10, 12)));
 #endif  // HAVE_NEON
 #endif  // CONFIG_AV1_HIGHBITDEPTH
+
+TEST(IntraModeSearchHelpersTest, ZeroHogScoresMatchNnPredict) {
+  float zero_hist[HOG_BINS] = { 0.0f };
+  float nn_scores[DIRECTIONAL_MODES] = { 0.0f };
+  av1_nn_predict(zero_hist, &av1_intra_hog_model_nnconfig, 1, nn_scores);
+
+  auto x = std::make_unique<MACROBLOCK>();
+  memset(x.get(), 0, sizeof(*x));
+  // Trigger the rows <= 2 zero-HoG fast path inside prune_intra_mode_with_hog.
+  x->e_mbd.mb_to_bottom_edge = -16;
+  x->e_mbd.mb_to_right_edge = 0;
+
+  for (int i = 0; i < DIRECTIONAL_MODES; ++i) {
+    const float s = nn_scores[i];
+    uint8_t skip_eq[UV_INTRA_MODES] = { 0 };
+    prune_intra_mode_with_hog(x.get(), BLOCK_4X4, BLOCK_64X64, s, skip_eq,
+                              /*is_chroma=*/0);
+    EXPECT_EQ(skip_eq[UV_V_PRED + i], 1) << "mode=" << i << " score=" << s;
+
+    uint8_t skip_below[UV_INTRA_MODES] = { 0 };
+    prune_intra_mode_with_hog(x.get(), BLOCK_4X4, BLOCK_64X64, s - 1e-4f,
+                              skip_below, /*is_chroma=*/0);
+    EXPECT_EQ(skip_below[UV_V_PRED + i], 0) << "mode=" << i << " score=" << s;
+  }
+}
+
+TEST(IntraModeSearchHelpersTest, CachedHogMatchesRefLbdAndHbd) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  std::vector<PixelLevelGradientInfo> grad_buf(PLANE_TYPES * MAX_SB_SQUARE);
+  auto x = std::make_unique<MACROBLOCK>();
+  memset(x.get(), 0, sizeof(*x));
+  YV12_BUFFER_CONFIG yv12;
+  memset(&yv12, 0, sizeof(yv12));
+  x->pixel_gradient_info = grad_buf.data();
+  x->is_sb_gradient_cached[0] = 1;
+  x->e_mbd.bd = 8;
+  x->e_mbd.cur_buf = &yv12;
+
+  auto compute_ref_cached_hog = [&](int dim, float *hist_ref) {
+    uint32_t int_hist[HOG_BINS + 1] = { 0 };
+    float total = 0.1f;
+    for (int r = 1; r < dim - 1; ++r) {
+      for (int c = 1; c < dim - 1; ++c) {
+        const PixelLevelGradientInfo info = grad_buf[r * dim + c];
+        const uint16_t amp = info.abs_dx_abs_dy_sum;
+        if (amp == 0) continue;
+        total += amp;
+        int_hist[static_cast<uint8_t>(info.hist_bin_idx)] += amp;
+      }
+    }
+    const uint32_t dx_zero_half = int_hist[HOG_BINS] >> 1;
+    int_hist[0] += dx_zero_half;
+    int_hist[HOG_BINS - 1] += dx_zero_half;
+    for (int b = 0; b < HOG_BINS; ++b) {
+      hist_ref[b] = static_cast<float>(int_hist[b]) / total;
+    }
+  };
+
+  // 8-bit 64x64 and 128x128 random blocks plus a 128x128 [0, 0, 255, 255]
+  // max-gradient stripe pattern; cached path must match reference
+  // bit-for-bit.
+  for (const BLOCK_SIZE sb_size : { BLOCK_64X64, BLOCK_128X128 }) {
+    const int dim = block_size_wide[sb_size];
+    std::vector<uint8_t> src(dim * dim);
+    for (int pattern_idx = 0; pattern_idx < (sb_size == BLOCK_128X128 ? 2 : 1);
+         ++pattern_idx) {
+      if (pattern_idx == 0) {
+        for (int i = 0; i < dim * dim; ++i) src[i] = rnd.Rand8();
+      } else {
+        for (int r = 0; r < dim; ++r) {
+          for (int c = 0; c < dim; ++c) {
+            src[r * dim + c] = (c & 2) ? 255 : 0;
+          }
+        }
+      }
+      x->plane[PLANE_TYPE_Y].src.buf = src.data();
+      x->plane[PLANE_TYPE_Y].src.stride = dim;
+      av1_lowbd_compute_gradient_info_sb(x.get(), sb_size, PLANE_TYPE_Y);
+      float hist_cached[HOG_BINS] = { 0.0f };
+      float hist_ref_cache[HOG_BINS] = { 0.0f };
+      EXPECT_TRUE(generate_hog_using_gradient_cache(x.get(), dim, dim, sb_size,
+                                                    PLANE_TYPE_Y, hist_cached));
+      compute_ref_cached_hog(dim, hist_ref_cache);
+      EXPECT_EQ(std::memcmp(hist_cached, hist_ref_cache, sizeof(hist_cached)),
+                0)
+          << "dim=" << dim << " pattern=" << pattern_idx;
+      for (int b = 0; b < HOG_BINS; ++b) {
+        EXPECT_EQ(hist_cached[b], hist_ref_cache[b])
+            << "dim=" << dim << " pattern=" << pattern_idx << " bin=" << b;
+      }
+    }
+  }
+
+  // Exercise the 8-bit LBD int_total >= 2^24 sequential fallback directly
+  // using max 8-bit Sobel gradient magnitudes (1530 / 1529 => total > 2^24).
+  {
+    const int dim = 128;
+    std::fill(grad_buf.begin(), grad_buf.end(),
+              PixelLevelGradientInfo{ 0, 0, 0 });
+    for (int r = 1; r < dim - 1; ++r) {
+      for (int c = 1; c < dim - 1; ++c) {
+        grad_buf[r * dim + c].abs_dx_abs_dy_sum =
+            static_cast<uint16_t>(1530 - ((r + c) & 1));
+        grad_buf[r * dim + c].hist_bin_idx =
+            static_cast<int8_t>((r * 7 + c) % (HOG_BINS + 1));
+      }
+    }
+    float hist_cached[HOG_BINS] = { 0.0f };
+    float hist_ref_cache[HOG_BINS] = { 0.0f };
+    EXPECT_TRUE(generate_hog_using_gradient_cache(
+        x.get(), dim, dim, BLOCK_128X128, PLANE_TYPE_Y, hist_cached));
+    compute_ref_cached_hog(dim, hist_ref_cache);
+    EXPECT_EQ(std::memcmp(hist_cached, hist_ref_cache, sizeof(hist_cached)), 0);
+    for (int b = 0; b < HOG_BINS; ++b) {
+      EXPECT_EQ(hist_cached[b], hist_ref_cache[b]) << "lbd_2p24 bin=" << b;
+    }
+
+    // All-zero gradients return false.
+    std::fill(grad_buf.begin(), grad_buf.end(),
+              PixelLevelGradientInfo{ 0, 0, 0 });
+    EXPECT_FALSE(generate_hog_using_gradient_cache(
+        x.get(), dim, dim, BLOCK_128X128, PLANE_TYPE_Y, hist_cached));
+  }
+
+#if CONFIG_AV1_HIGHBITDEPTH
+  // 10-bit 64x64 (< 2^24) and 128x128 / 12-bit high-gradient blocks (where
+  // int_total >= 2^24): cached path must match reference bit-for-bit.
+  for (const int bd : { 10, 12 }) {
+    for (const BLOCK_SIZE sb_size : { BLOCK_64X64, BLOCK_128X128 }) {
+      const int dim = block_size_wide[sb_size];
+      const uint16_t max_val = static_cast<uint16_t>((1 << bd) - 1);
+      std::vector<uint16_t> src(dim * dim);
+      for (int r = 0; r < dim; ++r) {
+        for (int c = 0; c < dim; ++c) {
+          if (sb_size == BLOCK_64X64) {
+            src[r * dim + c] = static_cast<uint16_t>(rnd.Rand16() & max_val);
+          } else {
+            // High-contrast vertical stripes + diagonal modulation so Sobel
+            // sums exceed 2^24 on both 10-bit and 12-bit 128x128 blocks.
+            src[r * dim + c] = static_cast<uint16_t>(
+                (((c >> 1) + (r >> 2)) & 1) ? max_val : 0);
+          }
+        }
+      }
+      yv12.flags = YV12_FLAG_HIGHBITDEPTH;
+      x->e_mbd.bd = bd;
+      x->plane[PLANE_TYPE_Y].src.buf = CONVERT_TO_BYTEPTR(src.data());
+      x->plane[PLANE_TYPE_Y].src.stride = dim;
+      av1_highbd_compute_gradient_info_sb(x.get(), sb_size, PLANE_TYPE_Y);
+      float hist_cached[HOG_BINS] = { 0.0f };
+      float hist_ref_cache[HOG_BINS] = { 0.0f };
+      EXPECT_TRUE(generate_hog_using_gradient_cache(x.get(), dim, dim, sb_size,
+                                                    PLANE_TYPE_Y, hist_cached));
+      compute_ref_cached_hog(dim, hist_ref_cache);
+      EXPECT_EQ(std::memcmp(hist_cached, hist_ref_cache, sizeof(hist_cached)),
+                0)
+          << "bd=" << bd << " dim=" << dim;
+      for (int b = 0; b < HOG_BINS; ++b) {
+        EXPECT_EQ(hist_cached[b], hist_ref_cache[b])
+            << "bd=" << bd << " dim=" << dim << " bin=" << b;
+      }
+    }
+  }
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+}
+
+TEST(IntraModeSearchHelpersTest, CountColorsWithThreshold) {
+  int num_colors = -1;
+  uint8_t dummy[1] = { 0 };
+  EXPECT_TRUE(av1_count_colors_with_threshold(dummy, 1, 0, 8, 0, &num_colors));
+  EXPECT_EQ(num_colors, 0);
+  EXPECT_TRUE(av1_count_colors_with_threshold(dummy, 1, 0, 8, -1, &num_colors));
+  EXPECT_EQ(num_colors, 0);
+  EXPECT_TRUE(av1_count_colors_with_threshold(dummy, 1, 8, 0, -1, &num_colors));
+  EXPECT_EQ(num_colors, 0);
+  EXPECT_FALSE(
+      av1_count_colors_with_threshold(dummy, 1, 1, 1, -1, &num_colors));
+  EXPECT_EQ(num_colors, 1);
+
+  // All 256 values across uint8_t has_color[256] with odd width and stride >
+  // cols, exercising threshold ==, threshold - 1, 256, and INT_MAX.
+  constexpr int kRows = 16;
+  constexpr int kCols = 17;
+  constexpr int kStride = 23;
+  std::vector<uint8_t> buf(kRows * kStride, 0);
+  int val = 0;
+  for (int r = 0; r < kRows; ++r) {
+    for (int c = 0; c < kCols; ++c) {
+      buf[r * kStride + c] = static_cast<uint8_t>(val & 255);
+      ++val;
+    }
+    for (int c = kCols; c < kStride; ++c) {
+      buf[r * kStride + c] = 0xAA;
+    }
+  }
+  EXPECT_TRUE(av1_count_colors_with_threshold(buf.data(), kStride, kRows, kCols,
+                                              256, &num_colors));
+  EXPECT_EQ(num_colors, 256);
+  EXPECT_TRUE(av1_count_colors_with_threshold(buf.data(), kStride, kRows, kCols,
+                                              INT_MAX, &num_colors));
+  EXPECT_EQ(num_colors, 256);
+  EXPECT_FALSE(av1_count_colors_with_threshold(buf.data(), kStride, kRows,
+                                               kCols, 255, &num_colors));
+  EXPECT_EQ(num_colors, 256);
+
+  // Subset with exact threshold boundary (5 distinct spread values: 0, 63,
+  // 64, 191, 255).
+  const uint8_t kFive[5] = { 0, 63, 64, 191, 255 };
+  for (int r = 0; r < 7; ++r) {
+    for (int c = 0; c < 9; ++c) {
+      buf[r * kStride + c] = kFive[(r * 3 + c) % 5];
+    }
+  }
+  EXPECT_TRUE(av1_count_colors_with_threshold(buf.data(), kStride, 7, 9, 5,
+                                              &num_colors));
+  EXPECT_EQ(num_colors, 5);
+  EXPECT_FALSE(av1_count_colors_with_threshold(buf.data(), kStride, 7, 9, 4,
+                                               &num_colors));
+  EXPECT_GT(num_colors, 4);
+}
+
+TEST(IntraModeSearchHelpersTest, BlockdCopyAndFillPow2) {
+  constexpr int kGuard = 16;
+  constexpr uint8_t kCanary = 0xA5;
+  for (int n = 1; n <= 1024; n <<= 1) {
+    std::vector<uint8_t> src(n);
+    for (int i = 0; i < n; ++i) src[i] = static_cast<uint8_t>((i * 37 + 13));
+    std::vector<uint8_t> dst_buf(2 * kGuard + n, kCanary);
+    av1_copy_tx_type_map(dst_buf.data() + kGuard, src.data(), n);
+    for (int g = 0; g < kGuard; ++g) {
+      ASSERT_EQ(dst_buf[g], kCanary) << "n=" << n << " lead g=" << g;
+      ASSERT_EQ(dst_buf[kGuard + n + g], kCanary)
+          << "n=" << n << " trail g=" << g;
+    }
+    for (int i = 0; i < n; ++i) {
+      ASSERT_EQ(dst_buf[kGuard + i], src[i]) << "n=" << n << " i=" << i;
+    }
+  }
+  for (int n = 1; n <= 32; n <<= 1) {
+    std::vector<ENTROPY_CONTEXT> dst_buf(2 * kGuard + n,
+                                         static_cast<ENTROPY_CONTEXT>(kCanary));
+    av1_fill_entropy_ctx_pow2(dst_buf.data() + kGuard, 0x3C, n);
+    for (int g = 0; g < kGuard; ++g) {
+      ASSERT_EQ(static_cast<uint8_t>(dst_buf[g]), kCanary)
+          << "n=" << n << " lead g=" << g;
+      ASSERT_EQ(static_cast<uint8_t>(dst_buf[kGuard + n + g]), kCanary)
+          << "n=" << n << " trail g=" << g;
+    }
+    for (int i = 0; i < n; ++i) {
+      ASSERT_EQ(static_cast<uint8_t>(dst_buf[kGuard + i]), 0x3C)
+          << "n=" << n << " i=" << i;
+    }
+  }
+}
 
 }  // namespace

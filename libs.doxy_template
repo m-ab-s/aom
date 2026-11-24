@@ -2036,7 +2036,7 @@ INCLUDE_FILE_PATTERNS  = *.h
 # In builds where CONFIG_REALTIME_ONLY is set some functions are #ifdefed out
 # which causes reference failures. Hence for doxygen we set it to 0 here.
 
-PREDEFINED             = CONFIG_REALTIME_ONLY=0
+PREDEFINED             = CONFIG_REALTIME_ONLY=0 AOM_NOINLINE:=
 
 # If the MACRO_EXPANSION and EXPAND_ONLY_PREDEF tags are set to YES then this
 # tag can be used to specify a list of macro names that should be expanded. The

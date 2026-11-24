@@ -224,6 +224,8 @@ void cfl_load_dc_pred(MACROBLOCKD *const xd, uint8_t *dst, int dst_stride,
     return sub_avg[tx_size % TX_SIZES_ALL];                               \
   }
 
+// All cfl_predict_lbd implementations read the uniform DC prediction value from
+// *dst (dst[0]) and overwrite the width x height block in-place.
 #define CFL_PREDICT_lbd(arch, width, height)                                   \
   void cfl_predict_lbd_##width##x##height##_##arch(                            \
       const int16_t *pred_buf_q3, uint8_t *dst, int dst_stride, int alpha_q3); \

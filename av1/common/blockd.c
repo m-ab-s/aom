@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <math.h>
 
 #include "av1/common/av1_common_int.h"
@@ -29,15 +30,21 @@ PREDICTION_MODE av1_above_block_mode(const MB_MODE_INFO *above_mi) {
 void av1_reset_entropy_context(MACROBLOCKD *xd, BLOCK_SIZE bsize,
                                const int num_planes) {
   assert(bsize < BLOCK_SIZES_ALL);
-  const int nplanes = 1 + (num_planes - 1) * xd->is_chroma_ref;
-  for (int i = 0; i < nplanes; i++) {
-    struct macroblockd_plane *const pd = &xd->plane[i];
+  assert(num_planes == 1 || num_planes == MAX_MB_PLANE);
+  av1_fill_entropy_ctx_pow2(xd->plane[0].above_entropy_context, 0,
+                            mi_size_wide[bsize]);
+  av1_fill_entropy_ctx_pow2(xd->plane[0].left_entropy_context, 0,
+                            mi_size_high[bsize]);
+  if (xd->is_chroma_ref && num_planes > 1) {
+    const struct macroblockd_plane *const pd1 = &xd->plane[1];
     const BLOCK_SIZE plane_bsize =
-        get_plane_block_size(bsize, pd->subsampling_x, pd->subsampling_y);
+        get_plane_block_size(bsize, pd1->subsampling_x, pd1->subsampling_y);
     const int txs_wide = mi_size_wide[plane_bsize];
     const int txs_high = mi_size_high[plane_bsize];
-    av1_fill_entropy_ctx_pow2(pd->above_entropy_context, 0, txs_wide);
-    av1_fill_entropy_ctx_pow2(pd->left_entropy_context, 0, txs_high);
+    av1_fill_entropy_ctx_pow2(pd1->above_entropy_context, 0, txs_wide);
+    av1_fill_entropy_ctx_pow2(xd->plane[2].above_entropy_context, 0, txs_wide);
+    av1_fill_entropy_ctx_pow2(pd1->left_entropy_context, 0, txs_high);
+    av1_fill_entropy_ctx_pow2(xd->plane[2].left_entropy_context, 0, txs_high);
   }
 }
 
