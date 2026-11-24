@@ -245,23 +245,6 @@ void av1_compute_prev_gop_arf_pyramid(AV1_COMP *cpi) {
       (int)cpi->common.current_frame.display_order_hint;
 }
 
-// Returns the index of the reference frame at the same temporal distance from
-// the current frame as ref_disp_order_idx, in the opposite direction, or -1 if
-// there is none.
-static inline int get_mirror_rf_idx(const int *const disp_order_idx,
-                                    int cur_disp_order_idx,
-                                    int ref_disp_order_idx) {
-  const int rel_dist =
-      av1_encoder_get_relative_dist(cur_disp_order_idx, ref_disp_order_idx);
-
-  for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
-    const int this_rel_dist = av1_encoder_get_relative_dist(
-        cur_disp_order_idx, disp_order_idx[rf_idx]);
-    if (this_rel_dist == -rel_dist) return rf_idx;
-  }
-  return -1;
-}
-
 // Clamps the search area of a block at pos, starting at pos + *origin and
 // *size positions long, along one axis: the area starts no more than pad
 // positions before the frame and no later than its last position, and ends
@@ -620,15 +603,6 @@ static inline PYRAMID_LEVEL get_last_pyr_level(
 static inline bool is_fwd_ref_frame(int cur_disp_order_idx,
                                     int ref_disp_order_idx) {
   return cur_disp_order_idx > ref_disp_order_idx;
-}
-
-// Returns whether to skip the reference frame: frames at layer depth 1 are
-// searched only against forward reference frames.
-static inline bool skip_ref_for_layer_depth(int layer_depth,
-                                            int cur_disp_order_idx,
-                                            int ref_disp_order_idx) {
-  return layer_depth == 1 &&
-         !is_fwd_ref_frame(cur_disp_order_idx, ref_disp_order_idx);
 }
 
 /*!\brief Searches every position of a search area for a block, and keeps the
@@ -1042,10 +1016,6 @@ static void calc_zero_mv_sad(
   PmeParams *const pme_data = &cpi->ppi->pme_data;
   const int max_layer_depth = cpi->ppi->gf_group.max_layer_depth;
   const int layer_depth = cpi->ppi->gf_group.layer_depth[pme_data->frame_idx];
-  const PmeFrameStats *const pme_frame =
-      &pme_data->frame_stats_ptr[pme_data->frame_idx];
-  const int *const ref_disp_order_idx = pme_data->ref_disp_order_idx;
-  const int cur_disp_order_idx = pme_frame->display_index;
   int best_sad = INT_MAX;
 
   const int zero_sad_thresh = cpi->sf.pme_sf.zero_mv_sad_thresh;
@@ -1064,10 +1034,6 @@ static void calc_zero_mv_sad(
     if (ref_frame <= GOLDEN_FRAME) has_fwd_ref = true;
     if (ref_frame >= BWDREF_FRAME && ref_frame <= ALTREF_FRAME)
       has_bwd_ref = true;
-
-    if (skip_ref_for_layer_depth(layer_depth, cur_disp_order_idx,
-                                 ref_disp_order_idx[rf_idx]))
-      continue;
 
     PyramidLayer *const ref_lyr = &ref_pyr[rf_idx]->layers[pyr_level];
     const uint8_t *ref_buf = &ref_lyr->buffer[pos_y * ref_lyr->stride + pos_x];
@@ -1128,9 +1094,7 @@ static void calc_zero_mv_sad(
 // Called before pyramid_me_level2() to catch large purely vertical or purely
 // horizontal motion. It searches two thin search zones centered at MV 0: a tall
 // and narrow zone, and a wide and short zone. The best of the two zones is used
-// by pyramid_me_level2() to replace its worst search zone. This stage also
-// copies the mirrored forward MVs to the backward reference frames at layer
-// depth <= 1.
+// by pyramid_me_level2() to replace its worst search zone.
 static void pre_pyramid_me(
     AV1_COMP *const cpi, ImagePyramid *cur_pyr,
     ImagePyramid *const ref_pyr[INTER_REFS_PER_FRAME],
@@ -1160,8 +1124,7 @@ static void pre_pyramid_me(
   const int aligned_bw = pme_data->aligned_bw >> pyr_level;
   const int aligned_bh = pme_data->aligned_bh >> pyr_level;
 
-  // Perform pre-pyramid motion estimation, except against the backward
-  // reference frames of the frames at layer depth 1.
+  // Perform pre-pyramid motion estimation.
   for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
     if (ref_pyr[rf_idx] == NULL) continue;
 
@@ -1170,9 +1133,6 @@ static void pre_pyramid_me(
       (*pre_pme_stats)[rf_idx][sz_idx].mv.as_int = 0;
       (*pre_pme_stats)[rf_idx][sz_idx].cost = INT_MAX;
     }
-    if (skip_ref_for_layer_depth(layer_depth, cur_disp_order_idx,
-                                 ref_disp_order_idx[rf_idx]))
-      continue;
 
     if ((*pme_sb_stats)[rf_idx].prune_ref) continue;
 
@@ -1199,28 +1159,6 @@ static void pre_pyramid_me(
       if (this_stats->cost < best_cost) {
         best_cost = this_stats->cost;
       }
-    }
-  }
-
-  // Perform pre-pyramid motion estimation for backward ref frames.
-  for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
-    if (ref_pyr[rf_idx] == NULL) continue;
-
-    if (layer_depth > 1 ||
-        is_fwd_ref_frame(cur_disp_order_idx, ref_disp_order_idx[rf_idx]))
-      continue;
-
-    // Copy motion data of forward ref frame to backward ref frame.
-    const int fwd_rf_idx = get_mirror_rf_idx(
-        ref_disp_order_idx, cur_disp_order_idx, ref_disp_order_idx[rf_idx]);
-    assert(fwd_rf_idx != -1);
-    for (int search_zone = 0; search_zone < PRE_PME_SEARCH_ZONES;
-         ++search_zone) {
-      (*pre_pme_stats)[rf_idx][search_zone] =
-          (*pre_pme_stats)[fwd_rf_idx][search_zone];
-      // Change sign of motion vector.
-      (*pre_pme_stats)[rf_idx][search_zone].mv.as_fullmv.col *= -1;
-      (*pre_pme_stats)[rf_idx][search_zone].mv.as_fullmv.row *= -1;
     }
   }
 
@@ -1251,11 +1189,6 @@ static void pyramid_me_level0(
     PmeSbStats (*const pme_sb_stats)[INTER_REFS_PER_FRAME], int pos_x,
     int pos_y, PmeMvCost *mv_cost) {
   PmeParams *const pme_data = &cpi->ppi->pme_data;
-  const int layer_depth = cpi->ppi->gf_group.layer_depth[pme_data->frame_idx];
-  const PmeFrameStats *const pme_frame =
-      &pme_data->frame_stats_ptr[pme_data->frame_idx];
-  const int *const ref_disp_order_idx = pme_data->ref_disp_order_idx;
-  const int cur_disp_order_idx = pme_frame->display_index;
 
   const PYRAMID_LEVEL pyr_level = PYR_LEVEL0;
   const BLOCK_SIZE bsize = BLOCK_64X64;
@@ -1272,10 +1205,6 @@ static void pyramid_me_level0(
 
   for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
     if (ref_pyr[rf_idx] == NULL) continue;
-
-    if (skip_ref_for_layer_depth(layer_depth, cur_disp_order_idx,
-                                 ref_disp_order_idx[rf_idx]))
-      continue;
 
     PmeSbStats *const this_sb_stats = &(*pme_sb_stats)[rf_idx];
     if (this_sb_stats->prune_ref) continue;
@@ -1306,11 +1235,6 @@ static void pyramid_me_level1(
     PmeSbStats (*const pme_sb_stats)[INTER_REFS_PER_FRAME], int pos_x,
     int pos_y, PmeMvCost *mv_cost) {
   PmeParams *const pme_data = &cpi->ppi->pme_data;
-  const int layer_depth = cpi->ppi->gf_group.layer_depth[pme_data->frame_idx];
-  const PmeFrameStats *const pme_frame =
-      &pme_data->frame_stats_ptr[pme_data->frame_idx];
-  const int *const ref_disp_order_idx = pme_data->ref_disp_order_idx;
-  const int cur_disp_order_idx = pme_frame->display_index;
 
   const PYRAMID_LEVEL pyr_level = PYR_LEVEL1;
   const BLOCK_SIZE bsize = BLOCK_32X32;
@@ -1328,10 +1252,6 @@ static void pyramid_me_level1(
 
   for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
     if (ref_pyr[rf_idx] == NULL) continue;
-
-    if (skip_ref_for_layer_depth(layer_depth, cur_disp_order_idx,
-                                 ref_disp_order_idx[rf_idx]))
-      continue;
 
     PmeSbStats *const this_sb_stats = &(*pme_sb_stats)[rf_idx];
     MvStats *const this_pme_stats = this_sb_stats->pme_stats[pyr_level];
@@ -1382,7 +1302,6 @@ static void pyramid_me_level2(
     int pos_y, const SearchWindowCfg *const lvl2_search_window,
     PmeMvCost *mv_cost) {
   PmeParams *const pme_data = &cpi->ppi->pme_data;
-  const int layer_depth = cpi->ppi->gf_group.layer_depth[pme_data->frame_idx];
   const PmeFrameStats *const pme_frame =
       &pme_data->frame_stats_ptr[pme_data->frame_idx];
   const int *const ref_disp_order_idx = pme_data->ref_disp_order_idx;
@@ -1422,10 +1341,6 @@ static void pyramid_me_level2(
             : 1;
     const int best_pre_pme_cost =
         (*pre_pme_stats)[rf_idx][best_pre_pme_sz].cost;
-
-    if (skip_ref_for_layer_depth(layer_depth, cur_disp_order_idx,
-                                 ref_disp_order_idx[rf_idx]))
-      continue;
 
     int search_window_w;
     int search_window_h;
@@ -1509,9 +1424,6 @@ static void post_pyramid_me(AV1_COMP *const cpi, ImagePyramid *cur_pyr,
 
     if (ref_pyr[rf_idx] == NULL) continue;
     if (this_sb_stats->prune_ref) continue;
-    if (skip_ref_for_layer_depth(layer_depth, cur_disp_order_idx,
-                                 ref_disp_order_idx[rf_idx]))
-      continue;
 
     // Prune references whose SAD is much worse than the best reference.
     if (prune_ref_sad_thresh != INT_MAX && ref_frame != LAST_FRAME &&
@@ -1624,13 +1536,6 @@ static void post_pyramid_me(AV1_COMP *const cpi, ImagePyramid *cur_pyr,
 static MvStats prepare_best_pme_stats(
     AV1_COMP *const cpi, ImagePyramid *ref_pyr[INTER_REFS_PER_FRAME],
     PmeSbStats (*pme_sb_stats)[INTER_REFS_PER_FRAME]) {
-  PmeParams *const pme_data = &cpi->ppi->pme_data;
-  const int layer_depth = cpi->ppi->gf_group.layer_depth[pme_data->frame_idx];
-  const PmeFrameStats *const pme_frame =
-      &pme_data->frame_stats_ptr[pme_data->frame_idx];
-  const int *const ref_disp_order_idx = pme_data->ref_disp_order_idx;
-  const int cur_disp_order_idx = pme_frame->display_index;
-
   const PYRAMID_LEVEL last_pyr_level =
       get_last_pyr_level(cpi->sf.pme_sf.enable_pyr_level);
   MvStats best_stats = { .cost = INT_MAX, .mv.as_int = 0 };
@@ -1643,10 +1548,6 @@ static MvStats prepare_best_pme_stats(
     best_zone_stats->cost = INT_MAX;
     best_zone_stats->mv.as_int = 0;
     if (this_sb_stats->prune_ref) continue;
-
-    if (skip_ref_for_layer_depth(layer_depth, cur_disp_order_idx,
-                                 ref_disp_order_idx[rf_idx]))
-      continue;
 
     for (int sz_idx = 0; sz_idx < PME_SEARCH_ZONES; ++sz_idx) {
       MvStats *const this_pme_stats =
