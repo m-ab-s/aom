@@ -4594,8 +4594,9 @@ void av1_twopass_postencode_update(AV1_COMP *cpi) {
     // Undershoot
     if ((rc_cfg->under_shoot_pct < 100) &&
         (p_rc->rolling_actual_bits < p_rc->rolling_target_bits)) {
-      int pct_error =
-          ((p_rc->rolling_target_bits - p_rc->rolling_actual_bits) * 100) /
+      const int64_t pct_error =
+          (((int64_t)p_rc->rolling_target_bits - p_rc->rolling_actual_bits) *
+           100) /
           p_rc->rolling_target_bits;
 
       if ((pct_error >= rc_cfg->under_shoot_pct) &&
@@ -4606,8 +4607,9 @@ void av1_twopass_postencode_update(AV1_COMP *cpi) {
       // Overshoot
     } else if ((rc_cfg->over_shoot_pct <= 100) &&
                (p_rc->rolling_actual_bits > p_rc->rolling_target_bits)) {
-      int pct_error =
-          ((p_rc->rolling_actual_bits - p_rc->rolling_target_bits) * 100) /
+      const int64_t pct_error =
+          (((int64_t)p_rc->rolling_actual_bits - p_rc->rolling_target_bits) *
+           100) /
           p_rc->rolling_target_bits;
 
       if ((pct_error >= rc_cfg->over_shoot_pct) &&
@@ -4619,8 +4621,8 @@ void av1_twopass_postencode_update(AV1_COMP *cpi) {
       // Adjustment for extreme local overshoot.
       // Only applies when normal adjustment above is not used (e.g.
       // when threshold is set to 100).
-      if (rc->projected_frame_size > (2 * rc->base_frame_target) &&
-          rc->projected_frame_size > (2 * rc->avg_frame_bandwidth))
+      if (rc->projected_frame_size > (2 * (int64_t)rc->base_frame_target) &&
+          rc->projected_frame_size > (2 * (int64_t)rc->avg_frame_bandwidth))
         ++twopass->extend_maxq;
       // Unwind extreme overshoot adjustment.
       else if (p_rc->rolling_target_bits > p_rc->rolling_actual_bits)
