@@ -4262,6 +4262,159 @@ TEST(EncodeAPI, Buganizer580372713) {
   aom_img_free(img_large);
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
+
+// Regression test for b/585490691: When opposite temporal motion vectors
+// project to a compound ref_mv_stack with |stack[0] - stack[1]| > MV_MAX and
+// ref_mv_count == 2 (ref_set == 1 for NEAR_NEWMV / NEW_NEARMV), bypassing
+// ref_mv_idx_early_breakout() entered handle_newmv() with single_newmv_valid
+// == 0 and build_cur_mv()'s off-by-one stack index caused av1_mv_bit_cost() to
+// read out of bounds past MvCosts::nmv_cost_hp_alloc.
+TEST(EncodeAPI, NearNewmvFarProjectedRefMv) {
+  constexpr int kWidth = 2304;
+  constexpr int kHeight = 24;
+  constexpr int kTexWidth = 1024;
+  constexpr int kGfLen = 28;
+  constexpr int kStripStart = 1024;
+  constexpr int kStripEnd = 1280;
+  constexpr int kShift = 42;
+
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_pass = AOM_RC_ONE_PASS;
+  cfg.rc_end_usage = AOM_Q;
+  cfg.g_lag_in_frames = 35;
+  cfg.g_threads = 1;
+  cfg.kf_min_dist = 100;
+  cfg.kf_max_dist = 100;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CQ_LEVEL, 24), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_SHARPNESS, 1), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_ENABLEAUTOALTREF, 1),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MIN_GF_INTERVAL, kGfLen),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MAX_GF_INTERVAL, kGfLen),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_GF_MAX_PYRAMID_HEIGHT, 1),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MIN_PARTITION_SIZE, 8),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MAX_PARTITION_SIZE, 8),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_TPL_MODEL, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_REF_FRAME_MVS, 1),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ALLOW_REF_FRAME_MVS, 1),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_ORDER_HINT, 1),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_GLOBAL_MOTION, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_WARPED_MOTION, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_OBMC, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_RESTORATION, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_CDEF, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_DIFF_WTD_COMP, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_DIST_WTD_COMP, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_INTERINTRA_COMP, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_ONESIDED_COMP, 1),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_DUAL_FILTER, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_TX64, 0), AOM_CODEC_OK);
+
+  std::vector<uint8_t> tex(kHeight * kTexWidth);
+  for (int y = 0; y < kHeight; ++y) {
+    for (int x = 0; x < kTexWidth; ++x) {
+      const double v = 128.0 + 30.0 * std::sin(x * 0.031 + y * 0.13) +
+                       16.0 * std::cos(x * 0.097 - y * 0.21) +
+                       10.0 * std::sin(x * 0.37 + y * 0.41);
+      tex[y * kTexWidth + x] = static_cast<uint8_t>(v);
+    }
+  }
+
+  auto copy_strip = [&](aom_image_t *img, int y0, int y1, int shift_x, int x0,
+                        int x1) {
+    for (int y = y0; y < y1; ++y) {
+      uint8_t *row = img->planes[AOM_PLANE_Y] + y * img->stride[AOM_PLANE_Y];
+      for (int x = x0; x < x1; ++x) {
+        int sx = (x - shift_x) % kTexWidth;
+        if (sx < 0) sx += kTexWidth;
+        row[x] = tex[y * kTexWidth + sx];
+      }
+    }
+  };
+
+#if CONFIG_AV1_DECODER
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), nullptr, 0),
+            AOM_CODEC_OK);
+#endif
+  auto drain = [&]() {
+    aom_codec_iter_t iter = nullptr;
+    const aom_codec_cx_pkt_t *pkt;
+    while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+#if CONFIG_AV1_DECODER
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        ASSERT_EQ(aom_codec_decode(
+                      &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                      pkt->data.frame.sz, nullptr),
+                  AOM_CODEC_OK);
+      }
+#endif
+    }
+  };
+
+  aom_image_t *img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 16);
+  ASSERT_NE(img, nullptr);
+
+  for (int f = 0; f <= kGfLen; ++f) {
+    FillImage(img, 128);
+    if (f == 1) {
+      copy_strip(img, 0, kHeight, 0, kStripStart - 64, kStripEnd + 64);
+    } else if (f == 2 || f == 3) {
+      // Opposite horizontal shifts in neighboring 8px bands so frame 3
+      // projects opposite high-magnitude MVs onto ALTREF (frame kGfLen).
+      copy_strip(img, 0, 8, kShift, kStripStart, kStripEnd);
+      copy_strip(img, 8, kHeight, -kShift, kStripStart, kStripEnd);
+    } else if (f == kGfLen) {
+      for (int y = 0; y < kHeight; ++y) {
+        memset(img->planes[AOM_PLANE_Y] + y * img->stride[AOM_PLANE_Y], 200,
+               kWidth);
+      }
+    }
+    ASSERT_EQ(aom_codec_encode(&enc, img, f, 1, 0), AOM_CODEC_OK);
+    ASSERT_NO_FATAL_FAILURE(drain());
+  }
+
+  // Flush through frame 3 (plus keyframe and ALTREF) to hit the projected
+  // compound ref_mv_stack on frame 3 without encoding all remaining flat
+  // frames.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(aom_codec_encode(&enc, nullptr, 0, 0, 0), AOM_CODEC_OK);
+    ASSERT_NO_FATAL_FAILURE(drain());
+  }
+
+  aom_img_free(img);
+#if CONFIG_AV1_DECODER
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+#endif
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
 #endif  // !CONFIG_REALTIME_ONLY
 
 // Regression test for b/568565869: Undefined left-shift overflow of

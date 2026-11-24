@@ -295,6 +295,8 @@ int av1_init_search_range(int size) {
 // vector.
 static inline int mv_cost(const MV *mv, const int *joint_cost,
                           const int *const comp_cost[2]) {
+  assert(abs(mv->row) <= MV_MAX);
+  assert(abs(mv->col) <= MV_MAX);
   return joint_cost[av1_get_mv_joint(mv)] + comp_cost[0][mv->row] +
          comp_cost[1][mv->col];
 }
@@ -306,6 +308,8 @@ static inline int mv_cost(const MV *mv, const int *joint_cost,
 // This is NOT used during motion compensation.
 int av1_mv_bit_cost(const MV *mv, const MV *ref_mv, const int *mvjcost,
                     int *const mvcost[2], int weight) {
+  assert(abs(mv->row - ref_mv->row) <= MV_MAX);
+  assert(abs(mv->col - ref_mv->col) <= MV_MAX);
   const MV diff = { mv->row - ref_mv->row, mv->col - ref_mv->col };
   return ROUND_POWER_OF_TWO(
       mv_cost(&diff, mvjcost, CONVERT_TO_CONST_MVCOST(mvcost)) * weight, 7);

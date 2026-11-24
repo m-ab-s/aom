@@ -2238,12 +2238,8 @@ static inline int build_cur_mv(int_mv *cur_mv, PREDICTION_MODE this_mode,
     if (!ret) return 0;
     const PREDICTION_MODE single_mode = get_single_mode(this_mode, i);
     if (single_mode == NEWMV) {
-      const uint8_t ref_frame_type = av1_ref_frame_type(mbmi->ref_frame);
-      cur_mv[i] =
-          (i == 0) ? x->mbmi_ext.ref_mv_stack[ref_frame_type][mbmi->ref_mv_idx]
-                         .this_mv
-                   : x->mbmi_ext.ref_mv_stack[ref_frame_type][mbmi->ref_mv_idx]
-                         .comp_mv;
+      assert(mbmi->mode == this_mode);
+      cur_mv[i] = av1_get_ref_mv(x, i);
     } else {
       ret &= clamp_and_check_mv(cur_mv + i, this_mv, cm, x);
     }
@@ -2473,9 +2469,6 @@ static int ref_mv_idx_to_search(AV1_COMP *const cpi, MACROBLOCK *x,
                                 HandleInterModeArgs *const args,
                                 int64_t ref_best_rd, BLOCK_SIZE bsize,
                                 const int ref_set) {
-  // If the number of ref mv count is equal to 1, do not prune the same. It
-  // is better to evaluate the same than to prune it.
-  if (ref_set == 1) return 1;
   AV1_COMMON *const cm = &cpi->common;
   const MACROBLOCKD *const xd = &x->e_mbd;
   const MB_MODE_INFO *const mbmi = xd->mi[0];
@@ -2490,6 +2483,10 @@ static int ref_mv_idx_to_search(AV1_COMP *const cpi, MACROBLOCK *x,
     }
     mask_set_bit(&good_indices, i);
   }
+
+  // If there is only 1 ref mv candidate, or if all candidates were pruned by
+  // ref_mv_idx_early_breakout(), skip the simple translation pruning below.
+  if (ref_set == 1 || good_indices == 0) return good_indices;
 
   // Only prune in NEARMV mode, if the speed feature is set, and the block size
   // is large enough. If these conditions are not met, return all good indices
