@@ -16,6 +16,7 @@
 
 #include "aom_dsp/entcode.h"
 #include "aom_dsp/prob.h"
+#include "aom_ports/mem.h"
 #include "aom/aom_integer.h"
 
 #ifdef __cplusplus
@@ -26,7 +27,7 @@ extern "C" {
 // COST_LUT_LOW * 2 B = 8 KB.
 #define COST_LUT_LOW 4096
 
-extern const uint16_t av1_prob_cost[129];
+DECLARE_ALIGNED(32, extern const uint16_t, av1_prob_cost[129]);
 extern uint16_t av1_cost_lut_low[COST_LUT_LOW];  // filled by av1_init_cost_luts
 
 // The factor to scale from cost in bits to cost in av1_prob_cost units.
@@ -92,6 +93,18 @@ static inline void av1_cost_tokens_from_cdf_4(int *costs,
 void av1_cost_tokens_from_cdf(int *costs, const aom_cdf_prob *cdf,
                               const int *inv_map);
 void av1_init_cost_luts(void);  // one-time fill of av1_cost_lut_low
+
+// Batch CDF cost helpers (av1_cost_tokens_from_cdf_{2,4}_batch,
+// av1_cost_tokens_from_cdf_batch, and av1_cost_tokens_from_cdf_inv_batch) are
+// declared via av1_rtcd_defs.pl in config/av1_rtcd.h.
+// Preconditions for all batch helpers:
+//   - n >= 0 (if n == 0, returns without reading cdf or writing costs)
+//   - nsyms >= 2, costs_stride >= nsyms, and cdf_stride >= nsyms when n > 1
+//   - For av1_cost_tokens_from_cdf_2_batch (and av1_cost_tokens_from_cdf_batch
+//     with nsyms == 2): each input CDF must end with cdf[k * cdf_stride + 1]
+//     == 0 (standard 2-symbol AV1 terminator).
+//   - For av1_cost_tokens_from_cdf_inv_batch: inv_map != NULL and every
+//     inv_map[i] for 0 <= i < nsyms satisfies 0 <= inv_map[i] < costs_stride.
 
 #ifdef __cplusplus
 }  // extern "C"
