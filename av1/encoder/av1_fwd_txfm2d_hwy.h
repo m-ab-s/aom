@@ -2496,6 +2496,7 @@ HWY_ATTR HWY_MAYBE_UNUSED void ForwardTransform2D(const int16_t *input,
   }
 }
 
+template <typename = void>
 HWY_MAYBE_UNUSED void LowBitdepthForwardTransform2D(const int16_t *src_diff,
                                                     tran_low_t *coeff,
                                                     int diff_stride,
@@ -2506,7 +2507,7 @@ HWY_MAYBE_UNUSED void LowBitdepthForwardTransform2D(const int16_t *src_diff,
     return;
   }
   using TransformFunction = decltype(&ForwardTransform2D<TX_4X4, int16_t>);
-  constexpr TransformFunction kTable[] = {
+  static constexpr TransformFunction kTable[] = {
 #define POINTER(w, h, _) &ForwardTransform2D<TX_##w##X##h, int16_t>,
     FOR_EACH_TXFM2D(POINTER, _)
 #undef POINTER

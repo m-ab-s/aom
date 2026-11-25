@@ -15,4 +15,3 @@
 #include "av1/encoder/av1_fwd_txfm2d_hwy.h"
 
 FOR_EACH_TXFM2D(MAKE_HIGHBD_TXFM2D, avx2)
-MAKE_LOWBD_TXFM2D_DISPATCH(avx2)
