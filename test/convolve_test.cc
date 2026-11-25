@@ -70,6 +70,12 @@ using ConvolveParam = std::tuple<int, int, const ConvolveFunctions *>;
   make_tuple(128, 64, &convolve_fn), make_tuple(64, 128, &convolve_fn), \
       make_tuple(128, 128, &convolve_fn), ALL_SIZES_64(convolve_fn)
 
+#define ODD_HEIGHT_SIZES(convolve_fn)                                     \
+  make_tuple(4, 11, &convolve_fn), make_tuple(8, 15, &convolve_fn),       \
+      make_tuple(12, 12, &convolve_fn), make_tuple(16, 23, &convolve_fn), \
+      make_tuple(32, 39, &convolve_fn), make_tuple(64, 71, &convolve_fn), \
+      make_tuple(128, 127, &convolve_fn)
+
 // Reference 8-tap subpixel filter, slightly modified to fit into this test.
 #define AV1_FILTER_WEIGHT 128
 #define AV1_FILTER_SHIFT 7
@@ -871,7 +877,12 @@ INSTANTIATE_TEST_SUITE_P(AVX2, HighbdConvolveTest,
 #endif
 const ConvolveFunctions convolve8_avx2(aom_convolve8_horiz_avx2,
                                        aom_convolve8_vert_avx2, 0);
-const ConvolveParam kArray_Convolve8_avx2[] = { ALL_SIZES(convolve8_avx2) };
+const ConvolveParam kArray_Convolve8_avx2[] = {
+  ALL_SIZES(convolve8_avx2),
+#if CONFIG_HIGHWAY
+  ODD_HEIGHT_SIZES(convolve8_avx2),
+#endif
+};
 
 INSTANTIATE_TEST_SUITE_P(AVX2, LowbdConvolveTest,
                          ::testing::ValuesIn(kArray_Convolve8_avx2));
@@ -891,7 +902,9 @@ extern "C" void aom_convolve8_vert_avx512(
 
 const ConvolveFunctions convolve8_avx512(aom_convolve8_horiz_avx512,
                                          aom_convolve8_vert_avx512, 0);
-const ConvolveParam kArray_Convolve8_avx512[] = { ALL_SIZES(convolve8_avx512) };
+const ConvolveParam kArray_Convolve8_avx512[] = {
+  ALL_SIZES(convolve8_avx512), ODD_HEIGHT_SIZES(convolve8_avx512)
+};
 
 INSTANTIATE_TEST_SUITE_P(AVX512, LowbdConvolveTest,
                          ::testing::ValuesIn(kArray_Convolve8_avx512));
