@@ -11,7 +11,9 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <stddef.h>
 
+#include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
 #include "av1/common/cfl.h"
@@ -123,6 +125,31 @@ static inline void fetch_mb_rd_info(int n4, const MB_RD_INFO *const mb_rd_info,
   av1_copy(mbmi->inter_tx_size, mb_rd_info->inter_tx_size);
   av1_copy_array(xd->tx_type_map, mb_rd_info->tx_type_map, n4);
   *rd_stats = mb_rd_info->rd_stats;
+}
+
+uint64_t av1_sub_sum_sse_lbd_c(const uint8_t *src, int src_stride,
+                               const uint8_t *dst, int dst_stride,
+                               int16_t *diff, int diff_stride, int width,
+                               int height, int *sum) {
+  assert(width == 4 || width == 8 || width == 16 || width == 32);
+  assert(height == 4 || height == 8 || height == 16 || height == 32);
+  assert(diff_stride >= width);
+  assert(sum != NULL);
+  int32_t acc_sum = 0;
+  uint64_t sse = 0;
+  for (int r = 0; r < height; ++r) {
+    const uint8_t *const sr = src + (ptrdiff_t)r * src_stride;
+    const uint8_t *const dr = dst + (ptrdiff_t)r * dst_stride;
+    int16_t *const fr = diff + (ptrdiff_t)r * diff_stride;
+    for (int c = 0; c < width; ++c) {
+      const int d = (int)sr[c] - (int)dr[c];
+      fr[c] = (int16_t)d;
+      acc_sum += d;
+      sse += (uint64_t)(d * d);
+    }
+  }
+  *sum = acc_sum;
+  return sse;
 }
 
 int64_t av1_pixel_diff_dist(const MACROBLOCK *x, int plane, int blk_row,
@@ -2029,23 +2056,18 @@ static int skip_trellis_opt_based_on_satd(MACROBLOCK *x,
   return skip_block_trellis;
 }
 
-// Predict DC only blocks if the residual variance is below a qstep based
-// threshold.For such blocks, transform type search is bypassed.
-static inline void predict_dc_only_block(
+// Shared DC-only / skip decision helper given precomputed block variance and
+// signed per-pixel mean (Q7), updating best_rd_stats (if skipped) or
+// *dc_only_blk.
+static inline void predict_dc_only_from_stats(
     MACROBLOCK *x, int plane, BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
-    int block, int blk_row, int blk_col, RD_STATS *best_rd_stats,
-    int64_t *block_sse, unsigned int *block_mse_q8, int64_t *per_px_mean,
-    int *dc_only_blk) {
+    int block, uint64_t block_var, int64_t per_px_mean, RD_STATS *best_rd_stats,
+    int64_t *block_sse, int *dc_only_blk) {
   MACROBLOCKD *xd = &x->e_mbd;
   MB_MODE_INFO *mbmi = xd->mi[0];
   const int dequant_shift = (is_cur_buf_hbd(xd)) ? xd->bd - 5 : 3;
   const int qstep = x->plane[plane].dequant_QTX[1] >> dequant_shift;
-  uint64_t block_var = UINT64_MAX;
   const int dc_qstep = x->plane[plane].dequant_QTX[0] >> 3;
-  *block_sse = pixel_diff_stats(x, plane, blk_row, blk_col, plane_bsize,
-                                txsize_to_bsize[tx_size], block_mse_q8,
-                                per_px_mean, &block_var);
-  assert((*block_mse_q8) != UINT_MAX);
   uint64_t var_threshold = (uint64_t)(1.8 * qstep * qstep);
   if (is_cur_buf_hbd(xd))
     block_var = ROUND_POWER_OF_TWO(block_var, (xd->bd - 8) * 2);
@@ -2056,7 +2078,7 @@ static inline void predict_dc_only_block(
 
   // Prediction of skip block if residual mean and variance are less
   // than qstep based threshold
-  if ((llabs(*per_px_mean) * dc_coeff_scale[tx_size]) < (dc_qstep << 12)) {
+  if ((llabs(per_px_mean) * dc_coeff_scale[tx_size]) < (dc_qstep << 12)) {
     // If the normalized mean of residual block is less than the dc qstep and
     // the  normalized block variance is less than ac qstep, then the block is
     // assumed to be a skip block and its rdcost is updated accordingly.
@@ -2108,11 +2130,15 @@ static inline bool palette_tries_idtx(const AV1_COMP *cpi, const MACROBLOCK *x,
 
 // Search for the best transform type for a given transform block.
 // This function can be used for both inter and intra, both luma and chroma.
+// When precalc_sse >= 0, precalc_sse and precalc_sum hold the SSE and
+// residual sum from av1_sub_sum_sse_lbd() for a fully visible 8-bit intra block
+// (txw, txh <= 32, !cpi->do_border_pad), avoiding a second pass over src_diff.
 static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
                            int block, int blk_row, int blk_col,
                            BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
                            const TXB_CTX *const txb_ctx,
                            FAST_TX_SEARCH_MODE ftxs_mode, int64_t ref_best_rd,
+                           int64_t precalc_sse, int precalc_sum,
                            RD_STATS *best_rd_stats) {
   const AV1_COMMON *cm = &cpi->common;
   MACROBLOCKD *xd = &x->e_mbd;
@@ -2149,30 +2175,52 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
   const bool predict_dc_block =
       txfm_params->predict_dc_level >= 1 && txw != 64 && txh != 64;
   int64_t per_px_mean = INT64_MAX;
+  uint64_t block_var = UINT64_MAX;
 
   int is_border_block = 0;
-  if (cpi->do_border_pad) {
-    is_border_block =
-        get_visible_dimensions(x, plane, plane_bsize, blk_col, blk_row, txw,
-                               txh, /*clip_dims=*/true, NULL, NULL);
-    if (is_border_block)
-      av1_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
-                       best_tx_type, cpi->do_border_pad);
+  if (precalc_sse >= 0) {
+    assert(!is_cur_buf_hbd(xd) && !cpi->do_border_pad);
+    const uint64_t raw_sse = (uint64_t)precalc_sse;
+    const int log2_n = num_pels_log2_lookup[txsize_to_bsize[tx_size]];
+    block_sse = precalc_sse;
+    block_mse_q8 = (unsigned int)((raw_sse << 8) >> log2_n);
+    if (predict_dc_block) {
+      block_var = raw_sse -
+                  (((uint64_t)((int64_t)precalc_sum * precalc_sum)) >> log2_n);
+      const int64_t abs_mean = (int64_t)(abs(precalc_sum) >> log2_n) << 7;
+      per_px_mean = (precalc_sum > 0) ? abs_mean : -abs_mean;
+    }
+  } else {
+    if (cpi->do_border_pad) {
+      is_border_block =
+          get_visible_dimensions(x, plane, plane_bsize, blk_col, blk_row, txw,
+                                 txh, /*clip_dims=*/true, NULL, NULL);
+      if (is_border_block)
+        av1_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
+                         best_tx_type, cpi->do_border_pad);
+    }
+
+    if (predict_dc_block) {
+      block_sse = pixel_diff_stats(x, plane, blk_row, blk_col, plane_bsize,
+                                   txsize_to_bsize[tx_size], &block_mse_q8,
+                                   &per_px_mean, &block_var);
+      assert(block_mse_q8 != UINT_MAX);
+    } else {
+      block_sse = av1_pixel_diff_dist(x, plane, blk_row, blk_col, plane_bsize,
+                                      txsize_to_bsize[tx_size], &block_mse_q8);
+      assert(block_mse_q8 != UINT_MAX);
+    }
   }
 
   if (predict_dc_block) {
-    predict_dc_only_block(x, plane, plane_bsize, tx_size, block, blk_row,
-                          blk_col, best_rd_stats, &block_sse, &block_mse_q8,
-                          &per_px_mean, &dc_only_blk);
+    predict_dc_only_from_stats(x, plane, plane_bsize, tx_size, block, block_var,
+                               per_px_mean, best_rd_stats, &block_sse,
+                               &dc_only_blk);
     if (best_rd_stats->skip_txfm == 1) {
       const TX_TYPE tx_type = DCT_DCT;
       if (plane == 0) xd->tx_type_map[tx_type_map_idx] = tx_type;
       return;
     }
-  } else {
-    block_sse = av1_pixel_diff_dist(x, plane, blk_row, blk_col, plane_bsize,
-                                    txsize_to_bsize[tx_size], &block_mse_q8);
-    assert(block_mse_q8 != UINT_MAX);
   }
 
   // Bit mask to indicate which transform types are allowed in the RD search.
@@ -2512,7 +2560,8 @@ static inline void tx_type_rd(const AV1_COMP *cpi, MACROBLOCK *x,
   assert(is_inter_block(x->e_mbd.mi[0]));
   RD_STATS this_rd_stats;
   search_tx_type(cpi, x, 0, block, blk_row, blk_col, plane_bsize, tx_size,
-                 txb_ctx, ftxs_mode, ref_rdcost, &this_rd_stats);
+                 txb_ctx, ftxs_mode, ref_rdcost, /*precalc_sse=*/-1,
+                 /*precalc_sum=*/0, &this_rd_stats);
 
   av1_merge_rd_stats(rd_stats, &this_rd_stats);
 }
@@ -3209,10 +3258,34 @@ static inline void block_rd_txfm(int plane, int block, int blk_row, int blk_col,
   RD_STATS this_rd_stats;
   av1_init_rd_stats(&this_rd_stats);
 
+  int64_t precalc_sse = -1;
+  int precalc_sum = 0;
   if (!is_inter) {
     av1_predict_intra_block_facade(cm, xd, plane, blk_col, blk_row, tx_size);
-    av1_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size, DCT_DCT,
-                     false);
+#if HAVE_SSE2
+    // Only x86 has SIMD av1_sub_sum_sse_lbd(); elsewhere the C version is
+    // slower than aom_subtract_block() + aom_sum_sse_2d_i16().
+    const int txw = tx_size_wide[tx_size];
+    const int txh = tx_size_high[tx_size];
+    if (!is_cur_buf_hbd(xd) && x->pix_to_bottom_edge >= 0 &&
+        x->pix_to_right_edge >= 0 && ((txw | txh) & 64) == 0 &&
+        !cpi->do_border_pad) {
+      struct macroblock_plane *const p = &x->plane[plane];
+      const struct macroblockd_plane *const pd = &xd->plane[plane];
+      const int diff_stride = block_size_wide[plane_bsize];
+      precalc_sse = (int64_t)av1_sub_sum_sse_lbd(
+          &p->src.buf[(blk_row * p->src.stride + blk_col) << MI_SIZE_LOG2],
+          p->src.stride,
+          &pd->dst.buf[(blk_row * pd->dst.stride + blk_col) << MI_SIZE_LOG2],
+          pd->dst.stride,
+          &p->src_diff[(blk_row * diff_stride + blk_col) << MI_SIZE_LOG2],
+          diff_stride, txw, txh, &precalc_sum);
+    } else
+#endif  // HAVE_SSE2
+    {
+      av1_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
+                       DCT_DCT, false);
+    }
 #if !CONFIG_REALTIME_ONLY
     const TxfmSearchParams *const txfm_params = &x->txfm_search_params;
     if (txfm_params->enable_nn_prune_intra_tx_depths) {
@@ -3231,7 +3304,7 @@ static inline void block_rd_txfm(int plane, int block, int blk_row, int blk_col,
   get_txb_ctx(plane_bsize, tx_size, plane, a, l, &txb_ctx);
   search_tx_type(cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size,
                  &txb_ctx, args->ftxs_mode, args->best_rd - args->current_rd,
-                 &this_rd_stats);
+                 precalc_sse, precalc_sum, &this_rd_stats);
 
 #if !CONFIG_REALTIME_ONLY
   if (plane == AOM_PLANE_Y && xd->cfl.store_y) {

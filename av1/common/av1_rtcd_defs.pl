@@ -307,6 +307,9 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   add_proto qw/int64_t av1_block_error_lp/, "const int16_t *coeff, const int16_t *dqcoeff, intptr_t block_size";
   specialize qw/av1_block_error_lp sse2 avx2 neon sve/;
 
+  add_proto qw/uint64_t av1_sub_sum_sse_lbd/, "const uint8_t *src, int src_stride, const uint8_t *dst, int dst_stride, int16_t *diff, int diff_stride, int width, int height, int *sum";
+  specialize qw/av1_sub_sum_sse_lbd sse2 avx2/;
+
   add_proto qw/void av1_cost_tokens_from_cdf_2_batch/, "int *costs, int costs_stride, const uint16_t *cdf, int cdf_stride, int n";
   specialize qw/av1_cost_tokens_from_cdf_2_batch avx2/;
 
