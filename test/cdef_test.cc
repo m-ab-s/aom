@@ -12,16 +12,21 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "config/aom_config.h"
+#include "config/aom_dsp_rtcd.h"
 #include "config/av1_rtcd.h"
 
 #include "aom_mem/aom_mem.h"
@@ -1102,5 +1107,566 @@ INSTANTIATE_TEST_SUITE_P(RVV, CDEFFindDirSpeedTest,
                          ::testing::Values(make_tuple(&cdef_find_dir_rvv,
                                                       &cdef_find_dir_c)));
 #endif
+
+#if CONFIG_AV1_ENCODER
+using cdef_mse_lvl4_fn_t = void (*)(
+    const uint16_t *in, const uint8_t *ref_buffer, int ref_stride, int row,
+    int col, const cdef_list *dlist, int cdef_count,
+    int dir[CDEF_NBLOCKS][CDEF_NBLOCKS], int var[CDEF_NBLOCKS][CDEF_NBLOCKS],
+    int damping, int pli, int xdec, uint64_t mse[4]);
+
+void FillCdefLvl4Input(uint16_t *inbuf, int pattern, int grid, int xdec,
+                       unsigned int seed) {
+  ACMRandom rnd(seed);
+  for (int i = 0; i < CDEF_INBUF_SIZE; ++i) {
+    if (pattern == 0) {
+      inbuf[i] = rnd.Rand8();
+    } else if (pattern == 1) {
+      // Uniform value exercises t == 0, (d & 3) == 0 path.
+      inbuf[i] = 128;
+    } else if (pattern == 2) {
+      // High-contrast striped pattern exercises directional edges.
+      const int r = i / CDEF_BSTRIDE;
+      const int c = i % CDEF_BSTRIDE;
+      inbuf[i] = (((r + c) & 3) < 2) ? 16 : 240;
+    } else {
+      // Low-amplitude (+-1..2) step pattern forcing var == 0 (t == 0) with
+      // non-axis direction ((d & 3) != 0).
+      const int r = i / CDEF_BSTRIDE - CDEF_VBORDER;
+      const int c = i % CDEF_BSTRIDE - CDEF_HBORDER;
+      const int br = r & 7;
+      const int bc = c & 7;
+      const int blk_parity = ((r >> 3) ^ (c >> 3)) & 1;
+      int delta = 0;
+      if (blk_parity == 0) {
+        if (br == 3 && (bc == 2 || bc == 3))
+          delta = 2;
+        else if (br == 3 && (bc == 5 || bc == 6))
+          delta = -2;
+      } else {
+        if (br == 3 && (bc == 2 || bc == 3))
+          delta = 1;
+        else if (br == 5 && (bc == 4 || bc == 5))
+          delta = -1;
+      }
+      inbuf[i] = static_cast<uint16_t>(128 + delta);
+    }
+  }
+  // Add CDEF_VERY_LARGE borders on all 4 sides around the active grid on
+  // patterns 0, 2, and 3 to test boundary clipping across even t, large t, and
+  // t == 0 with (d & 3) != 0 for both 8x8 and 4x4 chroma blocks.
+  if (pattern == 0 || pattern == 2 || pattern == 3) {
+    const int active = grid * (8 >> xdec);
+    for (int r = 0; r < CDEF_VBORDER; ++r) {
+      for (int c = 0; c < CDEF_BSTRIDE; ++c) {
+        inbuf[r * CDEF_BSTRIDE + c] = CDEF_VERY_LARGE;
+        inbuf[(CDEF_VBORDER + active + r) * CDEF_BSTRIDE + c] = CDEF_VERY_LARGE;
+      }
+    }
+    for (int r = 0; r < active + 2 * CDEF_VBORDER; ++r) {
+      for (int c = 0; c < CDEF_HBORDER; ++c) {
+        inbuf[r * CDEF_BSTRIDE + c] = CDEF_VERY_LARGE;
+        inbuf[r * CDEF_BSTRIDE + CDEF_HBORDER + active + c] = CDEF_VERY_LARGE;
+      }
+    }
+  }
+}
+
+void BuildCdefTestList(int grid, int cdef_count, cdef_list *dlist) {
+  const int max_blks = grid * grid;
+  int idx = 0;
+  for (int by = 0; by < grid && idx < cdef_count; ++by) {
+    for (int bx = 0; bx < grid && idx < cdef_count; ++bx) {
+      if (cdef_count == max_blks || ((by * 7 + bx * 3) % 2 == 0) ||
+          idx + (max_blks - (by * grid + bx)) <= cdef_count) {
+        dlist[idx].by = static_cast<uint8_t>(by);
+        dlist[idx].bx = static_cast<uint8_t>(bx);
+        ++idx;
+      }
+    }
+  }
+}
+
+void ComputeFilterFbOracle(const uint16_t *in, const uint8_t *ref_buf,
+                           int ref_stride, int row, int col, cdef_list *dlist,
+                           int cdef_count, int dir[CDEF_NBLOCKS][CDEF_NBLOCKS],
+                           int var[CDEF_NBLOCKS][CDEF_NBLOCKS], int damping,
+                           int pli, int xdec, uint64_t mse[4]) {
+  constexpr int kTmpStride = 1 << MAX_SB_SIZE_LOG2;
+  DECLARE_ALIGNED(32, uint8_t, tmp_dst8[(kTmpStride + 1) * kTmpStride]);
+  const int shift = 3 - xdec;
+  const int blk_size = 1 << shift;
+  static constexpr int kLevels[4] = { 0, 0, 11, 11 };
+  static constexpr int kSecs[4] = { 0, 2, 0, 2 };
+  uint64_t s[4] = { 0, 0, 0, 0 };
+  for (int gi = 0; gi < 4; ++gi) {
+    av1_cdef_filter_fb(tmp_dst8, nullptr, kTmpStride, in, xdec, xdec, dir,
+                       nullptr, var, pli, dlist, cdef_count, kLevels[gi],
+                       kSecs[gi], damping, 0);
+    for (int bi = 0; bi < cdef_count; ++bi) {
+      const int by = dlist[bi].by;
+      const int bx = dlist[bi].bx;
+      const int y = by << shift;
+      const int x = bx << shift;
+      const uint8_t *const ref_blk =
+          &ref_buf[static_cast<ptrdiff_t>(row + y) * ref_stride + (col + x)];
+      const uint8_t *const tmp_blk = &tmp_dst8[y * kTmpStride + x];
+      // aom_sse SIMD kernels left-shift signed stride; use aom_sse_c for < 0.
+      s[gi] += (ref_stride >= 0) ? aom_sse(ref_blk, ref_stride, tmp_blk,
+                                           kTmpStride, blk_size, blk_size)
+                                 : aom_sse_c(ref_blk, ref_stride, tmp_blk,
+                                             kTmpStride, blk_size, blk_size);
+    }
+  }
+  for (int gi = 0; gi < 4; ++gi) {
+    if (pli < 2) {
+      mse[gi] = s[gi];
+    } else {
+      mse[gi] += s[gi];
+    }
+  }
+}
+
+class CDEFMseCalcBlockLvl4OracleTest
+    : public ::testing::TestWithParam<cdef_mse_lvl4_fn_t> {
+ public:
+  ~CDEFMseCalcBlockLvl4OracleTest() override = default;
+  void SetUp() override { fn_ = GetParam(); }
+
+ protected:
+  cdef_mse_lvl4_fn_t fn_;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(CDEFMseCalcBlockLvl4OracleTest);
+
+TEST_P(CDEFMseCalcBlockLvl4OracleTest, MatchesFilterFbOracle) {
+  constexpr uint64_t kGuardBefore = 0xDEADBEEFCAFEBABEULL;
+  constexpr uint64_t kGuardAfter = 0x0123456789ABCDEFULL;
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(32, uint16_t, inbuf[CDEF_INBUF_SIZE]);
+  uint16_t *const in = inbuf + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
+  constexpr int kAbsRefStride = 149;
+  constexpr int kRefRows = 144;
+  std::vector<uint8_t> ref_buf(kAbsRefStride * kRefRows);
+
+  const int counts[] = { 0, 1, 2, 3, 7, 16, 64, 256 };
+  for (int pattern = 0; pattern < 4; ++pattern) {
+    for (size_t i = 0; i < ref_buf.size(); ++i) {
+      ref_buf[i] = rnd.Rand8();
+    }
+    for (int cdef_count : counts) {
+      const int grid = (cdef_count > 64) ? CDEF_NBLOCKS : 8;
+      cdef_list dlist[CDEF_NBLOCKS * CDEF_NBLOCKS];
+      BuildCdefTestList(grid, cdef_count, dlist);
+      const unsigned int in_seed =
+          ACMRandom::DeterministicSeed() +
+          static_cast<unsigned int>(pattern * 1024 + cdef_count);
+
+      for (int damping = 0; damping <= 6; ++damping) {
+        for (const int ref_stride : { kAbsRefStride, -kAbsRefStride }) {
+          const uint8_t *const ref_base =
+              (ref_stride >= 0)
+                  ? ref_buf.data()
+                  : ref_buf.data() +
+                        static_cast<ptrdiff_t>(kRefRows - 1) * kAbsRefStride;
+          const int row = 3;
+          const int col = 5;
+          int oracle_dir[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          int oracle_var[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          int tst_dir[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          int tst_var[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          for (int r = 0; r < CDEF_NBLOCKS; ++r) {
+            for (int c = 0; c < CDEF_NBLOCKS; ++c) {
+              const int dir_sentinel = 100 + r * CDEF_NBLOCKS + c;
+              const int var_sentinel = 10000 + r * CDEF_NBLOCKS + c;
+              oracle_dir[r][c] = dir_sentinel;
+              tst_dir[r][c] = dir_sentinel;
+              oracle_var[r][c] = var_sentinel;
+              tst_var[r][c] = var_sentinel;
+            }
+          }
+
+          FillCdefLvl4Input(inbuf, pattern, grid, 0, in_seed);
+          uint64_t oracle_mse[4] = { 11, 22, 33, 44 };
+          uint64_t tst_mse_buf[6] = {
+            kGuardBefore, 11, 22, 33, 44, kGuardAfter
+          };
+          uint64_t *const tst_mse = tst_mse_buf + 1;
+          ComputeFilterFbOracle(in, ref_base, ref_stride, row, col, dlist,
+                                cdef_count, oracle_dir, oracle_var, damping, 0,
+                                0, oracle_mse);
+          API_REGISTER_STATE_CHECK(fn_(in, ref_base, ref_stride, row, col,
+                                       dlist, cdef_count, tst_dir, tst_var,
+                                       damping, 0, 0, tst_mse));
+          ASSERT_EQ(tst_mse_buf[0], kGuardBefore);
+          ASSERT_EQ(tst_mse_buf[5], kGuardAfter);
+          for (int g = 0; g < 4; ++g) {
+            ASSERT_EQ(oracle_mse[g], tst_mse[g])
+                << "oracle luma mismatch g=" << g << " pattern=" << pattern
+                << " count=" << cdef_count << " damping=" << damping
+                << " ref_stride=" << ref_stride;
+          }
+          for (int r = 0; r < CDEF_NBLOCKS; ++r) {
+            for (int c = 0; c < CDEF_NBLOCKS; ++c) {
+              ASSERT_EQ(oracle_dir[r][c], tst_dir[r][c]);
+              ASSERT_EQ(oracle_var[r][c], tst_var[r][c]);
+            }
+          }
+          for (int bi = 0; bi < cdef_count; ++bi) {
+            const int by = dlist[bi].by;
+            const int bx = dlist[bi].bx;
+            if (pattern == 3) {
+              ASSERT_EQ(tst_var[by][bx], 0);
+              ASSERT_NE(tst_dir[by][bx] & 3, 0);
+            }
+          }
+
+          for (int xdec = 0; xdec <= 1; ++xdec) {
+            FillCdefLvl4Input(inbuf, pattern, grid, xdec, in_seed);
+            for (int pli = 1; pli <= 2; ++pli) {
+              uint64_t o_mse[4] = { 101, 202, 303, 404 };
+              uint64_t t_mse_buf[6] = { kGuardBefore, 101, 202,
+                                        303,          404, kGuardAfter };
+              uint64_t *const t_mse = t_mse_buf + 1;
+              ComputeFilterFbOracle(in, ref_base, ref_stride, row, col, dlist,
+                                    cdef_count, oracle_dir, oracle_var, damping,
+                                    pli, xdec, o_mse);
+              API_REGISTER_STATE_CHECK(fn_(in, ref_base, ref_stride, row, col,
+                                           dlist, cdef_count, tst_dir, tst_var,
+                                           damping, pli, xdec, t_mse));
+              ASSERT_EQ(t_mse_buf[0], kGuardBefore);
+              ASSERT_EQ(t_mse_buf[5], kGuardAfter);
+              for (int g = 0; g < 4; ++g) {
+                ASSERT_EQ(o_mse[g], t_mse[g])
+                    << "oracle chroma mismatch pli=" << pli << " xdec=" << xdec
+                    << " g=" << g << " pattern=" << pattern
+                    << " count=" << cdef_count << " damping=" << damping
+                    << " ref_stride=" << ref_stride;
+              }
+              for (int r = 0; r < CDEF_NBLOCKS; ++r) {
+                for (int c = 0; c < CDEF_NBLOCKS; ++c) {
+                  ASSERT_EQ(oracle_dir[r][c], tst_dir[r][c]);
+                  ASSERT_EQ(oracle_var[r][c], tst_var[r][c]);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(C, CDEFMseCalcBlockLvl4OracleTest,
+                         ::testing::Values(&av1_cdef_mse_calc_block_lvl4_c));
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(AVX2, CDEFMseCalcBlockLvl4OracleTest,
+                         ::testing::Values(&av1_cdef_mse_calc_block_lvl4_avx2));
+#endif  // HAVE_AVX2
+
+using cdef_mse_lvl4_param_t =
+    std::tuple<cdef_mse_lvl4_fn_t, cdef_mse_lvl4_fn_t>;
+
+class CDEFMseCalcBlockLvl4Test
+    : public ::testing::TestWithParam<cdef_mse_lvl4_param_t> {
+ public:
+  ~CDEFMseCalcBlockLvl4Test() override = default;
+  void SetUp() override {
+    fn_ = GET_PARAM(0);
+    ref_fn_ = GET_PARAM(1);
+  }
+
+ protected:
+  cdef_mse_lvl4_fn_t fn_;
+  cdef_mse_lvl4_fn_t ref_fn_;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(CDEFMseCalcBlockLvl4Test);
+
+TEST_P(CDEFMseCalcBlockLvl4Test, MatchC) {
+  constexpr uint64_t kGuardBefore = 0xDEADBEEFCAFEBABEULL;
+  constexpr uint64_t kGuardAfter = 0x0123456789ABCDEFULL;
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(32, uint16_t, inbuf[CDEF_INBUF_SIZE]);
+  uint16_t *const in = inbuf + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
+  // Use an unaligned stride (both positive and negative) and non-zero row/col
+  // to exercise unaligned loads across up to 128x128 (CDEF_NBLOCKS=16,
+  // cdef_count=256) blocks.
+  constexpr int kAbsRefStride = 149;
+  constexpr int kRefRows = 144;
+  std::vector<uint8_t> ref_buf(kAbsRefStride * kRefRows);
+
+  const int counts[] = { 0, 1, 2, 3, 7, 16, 64, 256 };
+  for (int pattern = 0; pattern < 4; ++pattern) {
+    for (size_t i = 0; i < ref_buf.size(); ++i) {
+      ref_buf[i] = rnd.Rand8();
+    }
+
+    for (int cdef_count : counts) {
+      const int grid = (cdef_count > 64) ? CDEF_NBLOCKS : 8;
+      cdef_list dlist[CDEF_NBLOCKS * CDEF_NBLOCKS];
+      BuildCdefTestList(grid, cdef_count, dlist);
+      const unsigned int in_seed =
+          ACMRandom::DeterministicSeed() +
+          static_cast<unsigned int>(pattern * 1024 + cdef_count);
+
+      for (int damping = 0; damping <= 6; ++damping) {
+        for (const int ref_stride : { kAbsRefStride, -kAbsRefStride }) {
+          const uint8_t *const ref_base =
+              (ref_stride >= 0)
+                  ? ref_buf.data()
+                  : ref_buf.data() +
+                        static_cast<ptrdiff_t>(kRefRows - 1) * kAbsRefStride;
+          const int row = 3;
+          const int col = 5;
+          int ref_dir[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          int ref_var[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          int tst_dir[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          int tst_var[CDEF_NBLOCKS][CDEF_NBLOCKS];
+          for (int r = 0; r < CDEF_NBLOCKS; ++r) {
+            for (int c = 0; c < CDEF_NBLOCKS; ++c) {
+              const int dir_sentinel = 100 + r * CDEF_NBLOCKS + c;
+              const int var_sentinel = 10000 + r * CDEF_NBLOCKS + c;
+              ref_dir[r][c] = dir_sentinel;
+              tst_dir[r][c] = dir_sentinel;
+              ref_var[r][c] = var_sentinel;
+              tst_var[r][c] = var_sentinel;
+            }
+          }
+
+          FillCdefLvl4Input(inbuf, pattern, grid, 0, in_seed);
+          // Test luma (pli = 0, xdec = 0).
+          uint64_t ref_mse_buf[6] = {
+            kGuardBefore, 11, 22, 33, 44, kGuardAfter
+          };
+          uint64_t tst_mse_buf[6] = {
+            kGuardBefore, 11, 22, 33, 44, kGuardAfter
+          };
+          uint64_t *const ref_mse = ref_mse_buf + 1;
+          uint64_t *const tst_mse = tst_mse_buf + 1;
+          ref_fn_(in, ref_base, ref_stride, row, col, dlist, cdef_count,
+                  ref_dir, ref_var, damping, 0, 0, ref_mse);
+          API_REGISTER_STATE_CHECK(fn_(in, ref_base, ref_stride, row, col,
+                                       dlist, cdef_count, tst_dir, tst_var,
+                                       damping, 0, 0, tst_mse));
+          ASSERT_EQ(ref_mse_buf[0], kGuardBefore);
+          ASSERT_EQ(ref_mse_buf[5], kGuardAfter);
+          ASSERT_EQ(tst_mse_buf[0], kGuardBefore);
+          ASSERT_EQ(tst_mse_buf[5], kGuardAfter);
+          for (int g = 0; g < 4; ++g) {
+            ASSERT_EQ(ref_mse[g], tst_mse[g])
+                << "luma mismatch g=" << g << " pattern=" << pattern
+                << " count=" << cdef_count << " damping=" << damping
+                << " ref_stride=" << ref_stride;
+          }
+          for (int r = 0; r < CDEF_NBLOCKS; ++r) {
+            for (int c = 0; c < CDEF_NBLOCKS; ++c) {
+              ASSERT_EQ(ref_dir[r][c], tst_dir[r][c]);
+              ASSERT_EQ(ref_var[r][c], tst_var[r][c]);
+            }
+          }
+
+          // Test chroma U (pli = 1, overwrite) and V (pli = 2, accumulate) for
+          // both 4:2:0 (xdec = 1) and 4:4:4 (xdec = 0).
+          for (int xdec = 0; xdec <= 1; ++xdec) {
+            FillCdefLvl4Input(inbuf, pattern, grid, xdec, in_seed);
+            for (int pli = 1; pli <= 2; ++pli) {
+              uint64_t r_mse_buf[6] = { kGuardBefore, 101, 202,
+                                        303,          404, kGuardAfter };
+              uint64_t t_mse_buf[6] = { kGuardBefore, 101, 202,
+                                        303,          404, kGuardAfter };
+              uint64_t *const r_mse = r_mse_buf + 1;
+              uint64_t *const t_mse = t_mse_buf + 1;
+              ref_fn_(in, ref_base, ref_stride, row, col, dlist, cdef_count,
+                      ref_dir, ref_var, damping, pli, xdec, r_mse);
+              API_REGISTER_STATE_CHECK(fn_(in, ref_base, ref_stride, row, col,
+                                           dlist, cdef_count, tst_dir, tst_var,
+                                           damping, pli, xdec, t_mse));
+              ASSERT_EQ(r_mse_buf[0], kGuardBefore);
+              ASSERT_EQ(r_mse_buf[5], kGuardAfter);
+              ASSERT_EQ(t_mse_buf[0], kGuardBefore);
+              ASSERT_EQ(t_mse_buf[5], kGuardAfter);
+              for (int g = 0; g < 4; ++g) {
+                ASSERT_EQ(r_mse[g], t_mse[g])
+                    << "chroma mismatch pli=" << pli << " xdec=" << xdec
+                    << " g=" << g << " pattern=" << pattern
+                    << " count=" << cdef_count << " damping=" << damping
+                    << " ref_stride=" << ref_stride;
+              }
+              for (int r = 0; r < CDEF_NBLOCKS; ++r) {
+                for (int c = 0; c < CDEF_NBLOCKS; ++c) {
+                  ASSERT_EQ(ref_dir[r][c], tst_dir[r][c]);
+                  ASSERT_EQ(ref_var[r][c], tst_var[r][c]);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_P(CDEFMseCalcBlockLvl4Test, DISABLED_Speed) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  constexpr int kNumTiles = 8;
+  constexpr int kWarmupIters = 64;
+  constexpr int kScheduleSize = 4096;
+  const int ref_stride = 144;
+  std::vector<uint8_t> ref_buf(ref_stride * 144);
+  for (auto &px : ref_buf) px = rnd.Rand8();
+
+  // Build mixed tiles combining flat (t == 0), low-amplitude non-axis,
+  // high-contrast directional, and textured random blocks across 128x128.
+  struct alignas(32) AlignedInBuf {
+    uint16_t data[CDEF_INBUF_SIZE];
+  };
+  std::vector<AlignedInBuf> in_pool(kNumTiles);
+  struct TileDirVar {
+    int dir[CDEF_NBLOCKS][CDEF_NBLOCKS];
+    int var[CDEF_NBLOCKS][CDEF_NBLOCKS];
+  };
+  std::vector<TileDirVar> dv_pool(kNumTiles);
+  cdef_list dlist_64[64];
+  cdef_list dlist_256[CDEF_NBLOCKS * CDEF_NBLOCKS];
+  BuildCdefTestList(8, 64, dlist_64);
+  BuildCdefTestList(CDEF_NBLOCKS, 256, dlist_256);
+
+  uint64_t tmp_mse[4] = { 0 };
+  for (int t = 0; t < kNumTiles; ++t) {
+    uint16_t *const tile = in_pool[t].data;
+    FillCdefLvl4Input(
+        tile, t & 3, CDEF_NBLOCKS, 0,
+        ACMRandom::DeterministicSeed() + static_cast<unsigned>(t));
+    // Assign a PRNG-shuffled per-block archetype table across the 256 8x8
+    // blocks so every tile mixes all 4 patterns without period-4 regularity.
+    int archetypes[CDEF_NBLOCKS * CDEF_NBLOCKS];
+    for (int i = 0; i < CDEF_NBLOCKS * CDEF_NBLOCKS; ++i) {
+      archetypes[i] = i & 3;
+    }
+    for (int i = CDEF_NBLOCKS * CDEF_NBLOCKS - 1; i > 0; --i) {
+      const int j = static_cast<int>((static_cast<uint32_t>(rnd.Rand16()) *
+                                      static_cast<uint32_t>(i + 1)) >>
+                                     16);
+      std::swap(archetypes[i], archetypes[j]);
+    }
+    for (int by = 0; by < CDEF_NBLOCKS; ++by) {
+      for (int bx = 0; bx < CDEF_NBLOCKS; ++bx) {
+        const int arch = archetypes[by * CDEF_NBLOCKS + bx];
+        for (int br = 0; br < 8; ++br) {
+          for (int bc = 0; bc < 8; ++bc) {
+            const int r = CDEF_VBORDER + by * 8 + br;
+            const int c = CDEF_HBORDER + bx * 8 + bc;
+            if (arch == 0) {
+              tile[r * CDEF_BSTRIDE + c] = rnd.Rand8();
+            } else if (arch == 1) {
+              tile[r * CDEF_BSTRIDE + c] = 128;
+            } else if (arch == 2) {
+              tile[r * CDEF_BSTRIDE + c] = (((r + c) & 3) < 2) ? 16 : 240;
+            } else {
+              const int parity = (by ^ bx) & 1;
+              int delta = 0;
+              if (parity == 0) {
+                if (br == 3 && (bc == 2 || bc == 3))
+                  delta = 2;
+                else if (br == 3 && (bc == 5 || bc == 6))
+                  delta = -2;
+              } else {
+                if (br == 3 && (bc == 2 || bc == 3))
+                  delta = 1;
+                else if (br == 5 && (bc == 4 || bc == 5))
+                  delta = -1;
+              }
+              tile[r * CDEF_BSTRIDE + c] = static_cast<uint16_t>(128 + delta);
+            }
+          }
+        }
+      }
+    }
+    const uint16_t *const in =
+        tile + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
+    ref_fn_(in, ref_buf.data(), ref_stride, 0, 0, dlist_256, 256,
+            dv_pool[t].dir, dv_pool[t].var, 4, 0, 0, tmp_mse);
+  }
+
+  std::vector<int> schedule(kScheduleSize);
+  for (int i = 0; i < kScheduleSize; ++i) schedule[i] = i % kNumTiles;
+  for (int i = kScheduleSize - 1; i > 0; --i) {
+    const int j = static_cast<int>(
+        (static_cast<uint32_t>(rnd.Rand16()) * static_cast<uint32_t>(i + 1)) >>
+        16);
+    std::swap(schedule[i], schedule[j]);
+  }
+
+  struct SpeedCase {
+    int pli;
+    int xdec;
+    int cdef_count;
+    const char *label;
+  };
+  static constexpr SpeedCase kCases[] = {
+    { 0, 0, 64, "8x8_luma_64" },
+    { 0, 0, 256, "8x8_luma_256" },
+    { 1, 1, 64, "420_chroma_64" },
+    { 1, 0, 64, "444_chroma_64" },
+  };
+  for (const auto &sc : kCases) {
+    const cdef_list *const sc_dlist =
+        (sc.cdef_count == 64) ? dlist_64 : dlist_256;
+    uint64_t ref_mse[4] = { 0 };
+    uint64_t opt_mse[4] = { 0 };
+    uint64_t ref_sink = 0;
+    uint64_t opt_sink = 0;
+
+    for (int i = 0; i < kWarmupIters; ++i) {
+      const int tid = schedule[i];
+      const uint16_t *const in =
+          in_pool[tid].data + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
+      ref_fn_(in, ref_buf.data(), ref_stride, 0, 0, sc_dlist, sc.cdef_count,
+              dv_pool[tid].dir, dv_pool[tid].var, 4, sc.pli, sc.xdec, ref_mse);
+      fn_(in, ref_buf.data(), ref_stride, 0, 0, sc_dlist, sc.cdef_count,
+          dv_pool[tid].dir, dv_pool[tid].var, 4, sc.pli, sc.xdec, opt_mse);
+    }
+
+    aom_usec_timer timer;
+    aom_usec_timer_start(&timer);
+    for (int i = 0; i < kScheduleSize; ++i) {
+      const int tid = schedule[i];
+      const uint16_t *const in =
+          in_pool[tid].data + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
+      ref_fn_(in, ref_buf.data(), ref_stride, 0, 0, sc_dlist, sc.cdef_count,
+              dv_pool[tid].dir, dv_pool[tid].var, 4, sc.pli, sc.xdec, ref_mse);
+      ref_sink += ref_mse[0] + ref_mse[1] + ref_mse[2] + ref_mse[3];
+    }
+    aom_usec_timer_mark(&timer);
+    const double c_us = static_cast<double>(aom_usec_timer_elapsed(&timer));
+
+    aom_usec_timer_start(&timer);
+    for (int i = 0; i < kScheduleSize; ++i) {
+      const int tid = schedule[i];
+      const uint16_t *const in =
+          in_pool[tid].data + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
+      fn_(in, ref_buf.data(), ref_stride, 0, 0, sc_dlist, sc.cdef_count,
+          dv_pool[tid].dir, dv_pool[tid].var, 4, sc.pli, sc.xdec, opt_mse);
+      opt_sink += opt_mse[0] + opt_mse[1] + opt_mse[2] + opt_mse[3];
+    }
+    aom_usec_timer_mark(&timer);
+    const double opt_us = static_cast<double>(aom_usec_timer_elapsed(&timer));
+    ASSERT_EQ(ref_sink, opt_sink);
+    const double speedup = opt_us > 0.0 ? c_us / opt_us : 0.0;
+    printf(
+        "CDEFMseLvl4 %s (pli=%d xdec=%d cnt=%d x %d): C=%.1f us opt=%.1f us "
+        "(%.2fx)\n",
+        sc.label, sc.pli, sc.xdec, sc.cdef_count, kScheduleSize, c_us, opt_us,
+        speedup);
+    EXPECT_GT(c_us, opt_us);
+  }
+}
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, CDEFMseCalcBlockLvl4Test,
+    ::testing::Values(make_tuple(&av1_cdef_mse_calc_block_lvl4_avx2,
+                                 &av1_cdef_mse_calc_block_lvl4_c)));
+#endif  // HAVE_AVX2
+#endif  // CONFIG_AV1_ENCODER
 
 }  // namespace

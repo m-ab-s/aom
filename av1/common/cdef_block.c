@@ -280,18 +280,6 @@ void cdef_filter_16_3_c(void *dst16, int dstride, const uint16_t *in,
                              /*enable_primary=*/0, /*enable_secondary=*/0);
 }
 
-/* Compute the primary filter strength for an 8x8 block based on the
-   directional variance difference. A high variance difference means
-   that we have a highly directional pattern (e.g. a high contrast
-   edge), so we can apply more deringing. A low variance means that we
-   either have a low contrast edge, or a non-directional texture, so
-   we want to be careful not to blur. */
-static inline int adjust_strength(int strength, int32_t var) {
-  const int i = var >> 6 ? AOMMIN(get_msb(var >> 6), 12) : 0;
-  /* We use the variance of 8x8 blocks to adjust the strength. */
-  return var ? (strength * (4 + i) + 8) >> 4 : 0;
-}
-
 static inline void aom_cdef_find_dir(const uint16_t *in, cdef_list *dlist,
                                      int var[CDEF_NBLOCKS][CDEF_NBLOCKS],
                                      int cdef_count, int coeff_shift,
@@ -384,8 +372,8 @@ void av1_cdef_filter_fb(uint8_t *dst8, uint16_t *dst16, int dstride,
     for (bi = 0; bi < cdef_count; bi++) {
       by = dlist[bi].by;
       bx = dlist[bi].bx;
-      const int t =
-          (pli ? pri_strength : adjust_strength(pri_strength, var[by][bx]));
+      const int t = (pli ? pri_strength
+                         : cdef_adjust_strength(pri_strength, var[by][bx]));
       const int strength_index = (sec_strength == 0) | ((t == 0) << 1);
 
       cdef_filter_fn[strength_index](
@@ -410,8 +398,8 @@ void av1_cdef_filter_fb(uint8_t *dst8, uint16_t *dst16, int dstride,
     for (bi = 0; bi < cdef_count; bi++) {
       by = dlist[bi].by;
       bx = dlist[bi].bx;
-      const int t =
-          (pli ? pri_strength : adjust_strength(pri_strength, var[by][bx]));
+      const int t = (pli ? pri_strength
+                         : cdef_adjust_strength(pri_strength, var[by][bx]));
       const int strength_index = (sec_strength == 0) | ((t == 0) << 1);
 
       cdef_filter_fn[strength_index](

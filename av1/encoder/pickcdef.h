@@ -170,6 +170,10 @@ typedef struct {
    * is > 8-bit
    */
   bool use_highbitdepth;
+  /*!
+   * Indicates if AVX2 lvl4 CDEF MSE fast path can be used for this frame
+   */
+  bool use_lvl4_avx2;
 } CdefSearchCtx;
 
 static inline int sb_all_skip(const CommonModeInfoParams *const mi_params,

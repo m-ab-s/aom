@@ -12,7 +12,12 @@
 #ifndef AOM_AV1_COMMON_CDEF_BLOCK_H_
 #define AOM_AV1_COMMON_CDEF_BLOCK_H_
 
+#include <stdint.h>
+
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/odintrin.h"
+#include "aom_ports/bitops.h"
+#include "av1/common/enums.h"
 
 #define CDEF_BLOCKSIZE 64
 #define CDEF_BLOCKSIZE_LOG2 6
@@ -48,6 +53,10 @@ typedef void (*cdef_filter_block_func)(void *dest, int dstride,
 #pragma GCC visibility push(hidden)
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern const int cdef_pri_taps[2][2];
 extern const int cdef_sec_taps[2];
 extern const int (*const cdef_directions)[2];
@@ -58,6 +67,10 @@ void av1_cdef_filter_fb(uint8_t *dst8, uint16_t *dst16, int dstride,
                         int var[CDEF_NBLOCKS][CDEF_NBLOCKS], int pli,
                         cdef_list *dlist, int cdef_count, int level,
                         int sec_strength, int damping, int coeff_shift);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 #if defined(AOM_INTERNAL_HIDDEN_VISIBILITY) && defined(__ELF__) && \
     (defined(__GNUC__) || defined(__clang__))
@@ -71,5 +84,17 @@ static inline void fill_rect(uint16_t *dst, int dstride, int v, int h,
       dst[i * dstride + j] = x;
     }
   }
+}
+
+/* Compute the primary filter strength for an 8x8 block based on the
+   directional variance difference. A high variance difference means
+   that we have a highly directional pattern (e.g. a high contrast
+   edge), so we can apply more deringing. A low variance means that we
+   either have a low contrast edge, or a non-directional texture, so
+   we want to be careful not to blur. */
+static inline int cdef_adjust_strength(int strength, int32_t var) {
+  const int i = var >> 6 ? AOMMIN(get_msb(var >> 6), 12) : 0;
+  /* We use the variance of 8x8 blocks to adjust the strength. */
+  return var ? (strength * (4 + i) + 8) >> 4 : 0;
 }
 #endif  // AOM_AV1_COMMON_CDEF_BLOCK_H_
