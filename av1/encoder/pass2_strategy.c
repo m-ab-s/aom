@@ -906,8 +906,8 @@ static int calculate_boost_bits(int frame_count, int boost,
   }
 
   // Calculate the number of extra bits for use in the boosted frame or frames.
-  return AOMMAX((int)(((int64_t)boost * total_group_bits) / allocation_chunks),
-                0);
+  return (int)clamp64(((int64_t)boost * total_group_bits) / allocation_chunks,
+                      0, INT_MAX);
 }
 
 // Calculate the boost factor based on the number of bits assigned, i.e. the
@@ -999,7 +999,7 @@ static void allocate_gf_group_bits(GF_GROUP *gf_group,
 
   int num_frames =
       AOMMAX(1, p_rc->baseline_gf_interval - (rc->frames_since_key == 0));
-  base_frame_bits = (int)(total_group_bits / num_frames);
+  base_frame_bits = (int)clamp64(total_group_bits / num_frames, 0, INT_MAX);
 
   // Check the number of frames in each layer in case we have a
   // non standard group length.
