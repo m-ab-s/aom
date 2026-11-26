@@ -3442,42 +3442,59 @@ static inline void cdef_reset_job_info(AV1CdefSync *cdef_sync) {
   cdef_sync->cdef_mt_exit = false;
 }
 
-// Checks if a job is available. If job is available,
-// populates next job information and returns 1, else returns 0.
-static inline int cdef_get_next_job(AV1CdefSync *cdef_sync,
-                                    CdefSearchCtx *cdef_search_ctx,
-                                    volatile int *cur_fbr,
-                                    volatile int *cur_fbc,
-                                    volatile int *sb_count) {
+// Fetches up to max_jobs non-skipped blocks under a single mutex
+// acquisition, dynamically bounding the batch size by the remaining effective
+// superblocks and num_workers (shrinking to 1 on small frames and near the
+// frame tail). Returns the number of jobs written to cur_fbr, cur_fbc, and
+// sb_count (0 at end of frame or after an error exit).
+static inline int cdef_get_next_jobs(AV1CdefSync *cdef_sync,
+                                     CdefSearchCtx *cdef_search_ctx,
+                                     int *cur_fbr, int *cur_fbc, int *sb_count,
+                                     int max_jobs, int num_workers,
+                                     BLOCK_SIZE sb_size) {
+  assert(max_jobs > 0);
+  assert(num_workers > 0);
+  assert(sb_size == BLOCK_64X64 || sb_size == BLOCK_128X128);
 #if CONFIG_MULTITHREAD
   pthread_mutex_lock(cdef_sync->mutex_);
 #endif  // CONFIG_MULTITHREAD
-  int do_next_block = 0;
+  int n = 0;
   const int nvfb = cdef_search_ctx->nvfb;
   const int nhfb = cdef_search_ctx->nhfb;
 
-  // If a block is skip, do not process the block and
-  // check the skip condition for the next block.
-  while (!cdef_sync->cdef_mt_exit && !cdef_sync->end_of_frame &&
-         cdef_sb_skip(cdef_search_ctx->mi_params, cdef_sync->fbr,
-                      cdef_sync->fbc)) {
-    update_next_job_info(cdef_sync, nvfb, nhfb);
-  }
+  if (!cdef_sync->cdef_mt_exit) {
+    const int sb_shift = (sb_size == BLOCK_128X128) ? 2 : 0;
+    const int sb_round = (1 << sb_shift) - 1;
+    const int two_workers = 2 * num_workers;
+    while (n < max_jobs && !cdef_sync->end_of_frame) {
+      if (n > 0) {
+        const int remaining = (nvfb - cdef_sync->fbr) * nhfb - cdef_sync->fbc;
+        const int eff_remaining = (remaining + sb_round) >> sb_shift;
+        if (eff_remaining < (n + 1) * two_workers) break;
+      }
 
-  // Populates information needed for current job and update the row,
-  // column indices of the next block to be processed.
-  if (!cdef_sync->cdef_mt_exit && cdef_sync->end_of_frame == 0) {
-    do_next_block = 1;
-    *cur_fbr = cdef_sync->fbr;
-    *cur_fbc = cdef_sync->fbc;
-    *sb_count = cdef_search_ctx->sb_count;
-    cdef_search_ctx->sb_count++;
-    update_next_job_info(cdef_sync, nvfb, nhfb);
+      // If a block is skip, do not process the block and
+      // check the skip condition for the next block.
+      if (cdef_sb_skip(cdef_search_ctx->mi_params, cdef_sync->fbr,
+                       cdef_sync->fbc)) {
+        update_next_job_info(cdef_sync, nvfb, nhfb);
+        continue;
+      }
+
+      // Populates information needed for current job and update the row,
+      // column indices of the next block to be processed.
+      cur_fbr[n] = cdef_sync->fbr;
+      cur_fbc[n] = cdef_sync->fbc;
+      sb_count[n] = cdef_search_ctx->sb_count;
+      cdef_search_ctx->sb_count++;
+      n++;
+      update_next_job_info(cdef_sync, nvfb, nhfb);
+    }
   }
 #if CONFIG_MULTITHREAD
   pthread_mutex_unlock(cdef_sync->mutex_);
 #endif  // CONFIG_MULTITHREAD
-  return do_next_block;
+  return n;
 }
 
 // Hook function for each thread in CDEF search multi-threading.
@@ -3505,12 +3522,24 @@ static int cdef_filter_block_worker_hook(void *arg1, void *arg2) {
   }
   error_info->setjmp = 1;
 
-  volatile int cur_fbr, cur_fbc, sb_count;
-  while (cdef_get_next_job(cdef_sync, cdef_search_ctx, &cur_fbr, &cur_fbc,
-                           &sb_count)) {
-    av1_cdef_mse_calc_block(cdef_search_ctx, error_info, cur_fbr, cur_fbc,
-                            sb_count,
-                            thread_data->cpi->sf.lpf_sf.adaptive_cdef_mode);
+  // These locals are not read after longjmp() (the setjmp() branch above
+  // returns immediately), so they need not be volatile.
+  enum { kCdefBatchSize = 4 };
+  int cur_fbr[kCdefBatchSize];
+  int cur_fbc[kCdefBatchSize];
+  int sb_count[kCdefBatchSize];
+  const int adaptive_cdef_mode = thread_data->cpi->sf.lpf_sf.adaptive_cdef_mode;
+  const int num_workers =
+      thread_data->cpi->mt_info.num_mod_workers[MOD_CDEF_SEARCH];
+  const BLOCK_SIZE sb_size = thread_data->cpi->common.seq_params->sb_size;
+  int n;
+  while ((n = cdef_get_next_jobs(cdef_sync, cdef_search_ctx, cur_fbr, cur_fbc,
+                                 sb_count, kCdefBatchSize, num_workers,
+                                 sb_size)) > 0) {
+    for (int i = 0; i < n; ++i) {
+      av1_cdef_mse_calc_block(cdef_search_ctx, error_info, cur_fbr[i],
+                              cur_fbc[i], sb_count[i], adaptive_cdef_mode);
+    }
   }
   error_info->setjmp = 0;
   return 1;
