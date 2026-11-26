@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_TRANSFORM_SEARCH_H_
 #define AOM_AV1_ENCODER_TRANSFORM_SEARCH_H_
 
+#include "config/aom_config.h"
+
 #include "av1/common/pred_common.h"
 #include "av1/encoder/encoder.h"
 
@@ -199,6 +201,16 @@ int av1_txfm_search(const AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
 
 /*!\brief Precomputes cpi->tx_type_prune_mask[] for the current frame. */
 void av1_init_tx_type_prune_mask(AV1_COMP *cpi);
+
+#if !CONFIG_REALTIME_ONLY
+/*!\cond */
+// Completes luma reconstruction (the skipped last-txb IDCT add) from
+// WINNER_MODE_EVAL before CfL subsampling.
+void av1_sby_cfl_finish_recon(MACROBLOCK *x, int reduced_tx_set_used);
+// Rewrites tx_type_map entries for eob == 0 luma blocks from WINNER_MODE_EVAL.
+void av1_sby_cfl_rewrite_txk(MACROBLOCK *x);
+/*!\endcond */
+#endif  // !CONFIG_REALTIME_ONLY
 
 #if defined(AOM_INTERNAL_HIDDEN_VISIBILITY) && defined(__ELF__) && \
     (defined(__GNUC__) || defined(__clang__))

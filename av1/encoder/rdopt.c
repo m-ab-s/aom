@@ -3804,6 +3804,12 @@ void av1_rd_pick_intra_mode_sb(const struct AV1_COMP *cpi, struct macroblock *x,
   } else {
     rd_cost->rate = INT_MAX;
   }
+#if !CONFIG_REALTIME_ONLY
+  // Ensure deferred sby state never survives past intra mode selection (e.g.
+  // when num_planes == 1 or intra_yrd >= best_rd skips
+  // av1_rd_pick_intra_sbuv_mode).
+  x->sby_cfl.valid = 0;
+#endif  // !CONFIG_REALTIME_ONLY
 
   if (rd_cost->rate != INT_MAX && rd_cost->rdcost < best_rd)
     best_rd = rd_cost->rdcost;

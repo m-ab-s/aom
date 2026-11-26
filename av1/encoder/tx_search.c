@@ -11,10 +11,14 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
+
+#include "aom_dsp/aom_dsp_common.h"
 
 #include "av1/common/cfl.h"
 #include "av1/common/reconintra.h"
@@ -961,6 +965,12 @@ static inline void inverse_transform_block_facade(MACROBLOCK *const x,
                               dst_stride, eob, reduced_tx_set);
 }
 
+static inline bool is_non_last_txb(int blk_row, int blk_col,
+                                   BLOCK_SIZE plane_bsize, TX_SIZE tx_size) {
+  return blk_row + tx_size_high_unit[tx_size] < mi_size_high[plane_bsize] ||
+         blk_col + tx_size_wide_unit[tx_size] < mi_size_wide[plane_bsize];
+}
+
 static inline void recon_intra(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
                                int block, int blk_row, int blk_col,
                                BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
@@ -972,8 +982,7 @@ static inline void recon_intra(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
   MB_MODE_INFO *mbmi = xd->mi[0];
   const int is_inter = is_inter_block(mbmi);
   if (!is_inter && best_eob &&
-      (blk_row + tx_size_high_unit[tx_size] < mi_size_high[plane_bsize] ||
-       blk_col + tx_size_wide_unit[tx_size] < mi_size_wide[plane_bsize])) {
+      is_non_last_txb(blk_row, blk_col, plane_bsize, tx_size)) {
     // if the quantized coefficients are stored in the dqcoeff buffer, we don't
     // need to do transform and quantization again.
     if (do_quant) {
@@ -2128,6 +2137,39 @@ static inline bool palette_tries_idtx(const AV1_COMP *cpi, const MACROBLOCK *x,
          !txfm_cfg->use_intra_dct_only;
 }
 
+#if !CONFIG_REALTIME_ONLY
+// Capture the final winning luma txb state for deferred CfL reconstruction;
+// kept AOM_NOINLINE so cold memcpy/bookkeeping stays out of search_tx_type().
+static AOM_NOINLINE void sby_cfl_txb_finish(MACROBLOCK *x, int block,
+                                            int blk_row, int blk_col,
+                                            TX_SIZE tx_size, TX_TYPE tx_type,
+                                            uint16_t eob,
+                                            const tran_low_t *dqcoeff_src) {
+  assert(x != NULL);
+  assert((unsigned)tx_size < TX_SIZES_ALL);
+  assert((unsigned)tx_type < TX_TYPES);
+  assert(eob > 0);
+  struct macroblock_plane *const p = &x->plane[0];
+  const int block_offset = BLOCK_OFFSET(block);
+  const int n_coeffs = av1_get_max_eob(tx_size);
+  assert(block_offset >= 0 && block_offset + n_coeffs <= CFL_BUF_SQUARE);
+  assert((unsigned)blk_row < (CFL_BUF_LINE >> MI_SIZE_LOG2) &&
+         (unsigned)blk_col < (CFL_BUF_LINE >> MI_SIZE_LOG2));
+  assert(eob <= n_coeffs);
+  if (dqcoeff_src != NULL) {
+    assert(p->dqcoeff != dqcoeff_src);
+    memcpy(p->dqcoeff + block_offset, dqcoeff_src + block_offset,
+           (size_t)n_coeffs * sizeof(tran_low_t));
+  }
+  x->sby_cfl.last_tx_type = (uint8_t)tx_type;
+  x->sby_cfl.last_tx_size = (uint8_t)tx_size;
+  x->sby_cfl.last_blk_row = (uint8_t)blk_row;
+  x->sby_cfl.last_blk_col = (uint8_t)blk_col;
+  x->sby_cfl.last_eob = eob;
+  x->sby_cfl.last_block_offset = (uint16_t)block_offset;
+}
+#endif  // !CONFIG_REALTIME_ONLY
+
 // Search for the best transform type for a given transform block.
 // This function can be used for both inter and intra, both luma and chroma.
 // When precalc_sse >= 0, precalc_sse and precalc_sum hold the SSE and
@@ -2151,6 +2193,10 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
   struct macroblock_plane *const p = &x->plane[plane];
   tran_low_t *orig_dqcoeff = p->dqcoeff;
   tran_low_t *best_dqcoeff = x->dqcoeff_buf;
+#if !CONFIG_REALTIME_ONLY && !defined(NDEBUG)
+  assert(!(plane == 0 && !is_inter_block(mbmi) && x->sby_cfl.track) ||
+         BLOCK_OFFSET(block) + av1_get_max_eob(tx_size) <= CFL_BUF_SQUARE);
+#endif  // !CONFIG_REALTIME_ONLY && !defined(NDEBUG)
   const int tx_type_map_idx =
       plane ? 0 : blk_row * xd->tx_type_map_stride + blk_col;
   av1_invalid_rd_stats(best_rd_stats);
@@ -2219,6 +2265,9 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
     if (best_rd_stats->skip_txfm == 1) {
       const TX_TYPE tx_type = DCT_DCT;
       if (plane == 0) xd->tx_type_map[tx_type_map_idx] = tx_type;
+#if !CONFIG_REALTIME_ONLY && !defined(NDEBUG)
+      assert(!(plane == 0 && !is_inter_block(mbmi) && x->sby_cfl.track));
+#endif  // !CONFIG_REALTIME_ONLY && !defined(NDEBUG)
       return;
     }
   }
@@ -2548,6 +2597,22 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
   recon_intra(cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size,
               txb_ctx, skip_trellis, best_tx_type, 0, &rate_cost, best_eob);
   p->dqcoeff = orig_dqcoeff;
+#if !CONFIG_REALTIME_ONLY
+  if (plane == 0 && !is_inter_block(mbmi) && x->sby_cfl.track) {
+    if (best_eob == 0 && best_tx_type != DCT_DCT) {
+      x->sby_cfl.rewrote_txk = 1;
+    }
+    if (!is_non_last_txb(blk_row, blk_col, plane_bsize, tx_size)) {
+      if (best_eob > 0) {
+        sby_cfl_txb_finish(
+            x, block, blk_row, blk_col, tx_size, best_tx_type, best_eob,
+            (best_dqcoeff == x->dqcoeff_buf) ? best_dqcoeff : NULL);
+      } else {
+        x->sby_cfl.last_eob = 0;
+      }
+    }
+  }
+#endif  // !CONFIG_REALTIME_ONLY
 }
 
 // Pick transform type for a luma transform block of tx_size. Note this function
@@ -3096,7 +3161,12 @@ static int64_t uniform_txfm_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
   av1_txfm_rd_in_plane(x, cpi, rd_stats, ref_best_rd,
                        AOMMIN(no_this_rd, skip_txfm_rd), AOM_PLANE_Y, bs,
                        tx_size, ftxs_mode);
-  if (rd_stats->rate == INT_MAX) return INT64_MAX;
+  if (rd_stats->rate == INT_MAX) {
+#if !CONFIG_REALTIME_ONLY
+    if (x->sby_cfl.track) x->sby_cfl.valid = 0;
+#endif  // !CONFIG_REALTIME_ONLY
+    return INT64_MAX;
+  }
 
   int64_t rd;
   // rdstats->rate should include all the rate except skip/non-skip cost as the
@@ -3183,6 +3253,9 @@ static inline void choose_tx_size_type_from_rd(const AV1_COMP *const cpi,
   uint8_t best_txk_type_map[MAX_MIB_SIZE * MAX_MIB_SIZE];
   TX_SIZE best_tx_size = max_rect_tx_size;
   int64_t best_rd = INT64_MAX;
+#if !CONFIG_REALTIME_ONLY
+  bool best_in_xd = false;
+#endif  // !CONFIG_REALTIME_ONLY
   const int num_blks = bsize_to_num_blk(bs);
   x->rd_model = FULL_TXFM_RD;
   int64_t rd[MAX_TX_DEPTH + 1] = { INT64_MAX, INT64_MAX, INT64_MAX };
@@ -3220,6 +3293,11 @@ static inline void choose_tx_size_type_from_rd(const AV1_COMP *const cpi,
       best_tx_size = tx_size;
       best_rd = rd[depth];
       *rd_stats = this_rd_stats;
+#if !CONFIG_REALTIME_ONLY
+      best_in_xd = true;
+    } else {
+      best_in_xd = false;
+#endif  // !CONFIG_REALTIME_ONLY
     }
     if (tx_size == TX_4X4) break;
     // If we are searching three depths, prune the smallest size depending
@@ -3232,7 +3310,16 @@ static inline void choose_tx_size_type_from_rd(const AV1_COMP *const cpi,
 
   if (rd_stats->rate != INT_MAX) {
     mbmi->tx_size = best_tx_size;
+#if !CONFIG_REALTIME_ONLY
+    if (!best_in_xd) {
+      av1_copy_array(xd->tx_type_map, best_txk_type_map, num_blks);
+      x->sby_cfl.valid = 0;
+    }
+  } else {
+    x->sby_cfl.valid = 0;
+#else
     av1_copy_array(xd->tx_type_map, best_txk_type_map, num_blks);
+#endif  // !CONFIG_REALTIME_ONLY
   }
 
 #if !CONFIG_REALTIME_ONLY
@@ -3893,6 +3980,11 @@ void av1_pick_uniform_tx_size_type_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
   } else {
     choose_tx_size_type_from_rd(cpi, x, rd_stats, ref_best_rd, bs);
   }
+#if !CONFIG_REALTIME_ONLY
+  if (x->sby_cfl.track && rd_stats->rate == INT_MAX) {
+    x->sby_cfl.valid = 0;
+  }
+#endif  // !CONFIG_REALTIME_ONLY
 
   // Save the RD search results into mb_rd_record for possible reuse in future.
   if (mb_rd_record) {
@@ -3961,6 +4053,14 @@ void av1_txfm_rd_in_plane(MACROBLOCK *x, const AV1_COMP *cpi,
                           TX_SIZE tx_size, FAST_TX_SEARCH_MODE ftxs_mode) {
   assert(IMPLIES(plane == 0, x->e_mbd.mi[0]->tx_size == tx_size));
 
+#if !CONFIG_REALTIME_ONLY
+  if (x->sby_cfl.track) {
+    x->sby_cfl.valid = 0;
+    x->sby_cfl.rewrote_txk = 0;
+    x->sby_cfl.last_eob = 0;
+  }
+#endif  // !CONFIG_REALTIME_ONLY
+
   if (!cpi->oxcf.txfm_cfg.enable_tx64 &&
       txsize_sqr_up_map[tx_size] == TX_64X64) {
     av1_invalid_rd_stats(rd_stats);
@@ -3971,6 +4071,20 @@ void av1_txfm_rd_in_plane(MACROBLOCK *x, const AV1_COMP *cpi,
     av1_invalid_rd_stats(rd_stats);
     return;
   }
+
+#if !CONFIG_REALTIME_ONLY
+  if (x->sby_cfl.track) {
+#ifndef NDEBUG
+    MACROBLOCKD *const xd_cfl = &x->e_mbd;
+    const MB_MODE_INFO *const mbmi_cfl = xd_cfl->mi[0];
+    assert(plane == 0 && !is_inter_block(mbmi_cfl));
+    assert(mi_size_wide[mbmi_cfl->bsize] <= (CFL_BUF_LINE >> MI_SIZE_LOG2) &&
+           mi_size_high[mbmi_cfl->bsize] <= (CFL_BUF_LINE >> MI_SIZE_LOG2));
+    assert(xd_cfl->mb_to_right_edge >= 0 && xd_cfl->mb_to_bottom_edge >= 0);
+#endif  // NDEBUG
+    if (x->rd_model != LOW_TXFM_RD) x->sby_cfl.valid = 1;
+  }
+#endif  // !CONFIG_REALTIME_ONLY
 
   MACROBLOCKD *const xd = &x->e_mbd;
   const struct macroblockd_plane *const pd = &xd->plane[plane];
@@ -4036,6 +4150,9 @@ void av1_txfm_rd_in_plane(MACROBLOCK *x, const AV1_COMP *cpi,
 
   if (invalid_rd) {
     av1_invalid_rd_stats(rd_stats);
+#if !CONFIG_REALTIME_ONLY
+    if (x->sby_cfl.track) x->sby_cfl.valid = 0;
+#endif  // !CONFIG_REALTIME_ONLY
   } else {
     *rd_stats = args.rd_stats;
   }
@@ -4154,3 +4271,73 @@ int av1_txfm_search(const AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
 
   return 1;
 }
+
+#if !CONFIG_REALTIME_ONLY
+void av1_sby_cfl_rewrite_txk(MACROBLOCK *x) {
+  assert(x != NULL);
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const MB_MODE_INFO *const mbmi = xd->mi[0];
+  const TX_SIZE tx_size = mbmi->tx_size;
+  const BLOCK_SIZE bsize = mbmi->bsize;
+  assert((unsigned)tx_size < TX_SIZES_ALL);
+  assert((unsigned)bsize < BLOCK_SIZES_ALL);
+  const int bw = mi_size_wide[bsize];
+  const int bh = mi_size_high[bsize];
+  const int txw_unit = tx_size_wide_unit[tx_size];
+  const int txh_unit = tx_size_high_unit[tx_size];
+  assert(bw <= (CFL_BUF_LINE >> MI_SIZE_LOG2) &&
+         bh <= (CFL_BUF_LINE >> MI_SIZE_LOG2));
+  assert(xd->mb_to_right_edge >= 0 && xd->mb_to_bottom_edge >= 0);
+  assert(txw_unit > 0 && txh_unit > 0 && (bw % txw_unit) == 0 &&
+         (bh % txh_unit) == 0);
+  const int step = txw_unit * txh_unit;
+  const uint16_t *const eobs = x->plane[0].eobs;
+  int block = 0;
+  for (int blk_row = 0; blk_row < bh; blk_row += txh_unit) {
+    for (int blk_col = 0; blk_col < bw; blk_col += txw_unit) {
+      if (eobs[block] == 0) {
+        update_txk_array(xd, blk_row, blk_col, tx_size, DCT_DCT);
+      }
+      block += step;
+    }
+  }
+}
+
+void av1_sby_cfl_finish_recon(MACROBLOCK *x, int reduced_tx_set_used) {
+  assert(x != NULL);
+  if (x->sby_cfl.last_eob > 0) {
+    MACROBLOCKD *const xd = &x->e_mbd;
+    const struct macroblockd_plane *const pd = &xd->plane[0];
+    assert(x->sby_cfl.last_tx_size < TX_SIZES_ALL);
+    assert(x->sby_cfl.last_tx_type < TX_TYPES);
+    assert(x->sby_cfl.last_block_offset +
+               av1_get_max_eob((TX_SIZE)x->sby_cfl.last_tx_size) <=
+           CFL_BUF_SQUARE);
+    const int dst_stride = pd->dst.stride;
+    const int blk_row = x->sby_cfl.last_blk_row;
+    const int blk_col = x->sby_cfl.last_blk_col;
+    assert(blk_row >= 0 && blk_row < (CFL_BUF_LINE >> MI_SIZE_LOG2));
+    assert(blk_col >= 0 && blk_col < (CFL_BUF_LINE >> MI_SIZE_LOG2));
+    uint8_t *const dst =
+        &pd->dst.buf[(blk_row * dst_stride + blk_col) << MI_SIZE_LOG2];
+    TxfmParam param;
+    param.tx_type = (TX_TYPE)x->sby_cfl.last_tx_type;
+    param.tx_size = (TX_SIZE)x->sby_cfl.last_tx_size;
+    param.eob = x->sby_cfl.last_eob;
+    x->sby_cfl.last_eob = 0;
+    param.lossless = 0;
+    param.bd = 8;
+    param.is_hbd = 0;
+#if !defined(NDEBUG)
+    param.tx_set_type =
+        av1_get_ext_tx_set_type(param.tx_size, 0, reduced_tx_set_used);
+    assert(av1_ext_tx_used[param.tx_set_type][param.tx_type]);
+#else
+    (void)reduced_tx_set_used;
+    param.tx_set_type = EXT_TX_SET_ALL16;
+#endif
+    av1_inv_txfm_add(x->plane[0].dqcoeff + x->sby_cfl.last_block_offset, dst,
+                     dst_stride, &param);
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY

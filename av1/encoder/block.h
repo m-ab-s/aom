@@ -881,6 +881,30 @@ typedef struct SetOffsetsLoc {
 
 /*!\endcond */
 
+#if !CONFIG_REALTIME_ONLY
+/*!\brief Luma state captured during WINNER_MODE_EVAL for CfL reuse. */
+typedef struct SbyCflState {
+  //! Non-zero while search_tx_type() is tracking the winner luma candidate.
+  uint8_t track;
+  //! Non-zero when captured last-txb state can be materialized in sbuv.
+  uint8_t valid;
+  //! Non-zero if any transformed block had eob == 0 and non-DCT tx_type.
+  uint8_t rewrote_txk;
+  //! Final luma txb transform type saved for deferred IDCT.
+  uint8_t last_tx_type;
+  //! Final luma txb transform size saved for deferred IDCT.
+  uint8_t last_tx_size;
+  //! Final luma txb MI row offset within the block.
+  uint8_t last_blk_row;
+  //! Final luma txb MI column offset within the block.
+  uint8_t last_blk_col;
+  //! Final luma txb end-of-block count saved for deferred IDCT.
+  uint16_t last_eob;
+  //! Final luma txb coefficient offset inside p->dqcoeff.
+  uint16_t last_block_offset;
+} SbyCflState;
+#endif  // !CONFIG_REALTIME_ONLY
+
 //! Maximum number of estimated RD Cost records for compound average.
 #define TOP_COMP_AVG_EST_RD_COUNT 5
 
@@ -1519,6 +1543,10 @@ typedef struct macroblock {
    *  right edge of the frame.
    */
   int pix_to_right_edge;
+#if !CONFIG_REALTIME_ONLY
+  /*! \brief State captured from WINNER_MODE_EVAL for CfL luma reuse. */
+  SbyCflState sby_cfl;
+#endif  // !CONFIG_REALTIME_ONLY
 } MACROBLOCK;
 #undef SINGLE_REF_MODES
 
