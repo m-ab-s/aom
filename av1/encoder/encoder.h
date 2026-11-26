@@ -1423,6 +1423,14 @@ typedef struct {
    * encoding in the ith superblock row.
    */
   int *num_finished_cols;
+#if AOM_HAVE_ATOMIC_SYNC
+  /*!
+   * Number of worker threads currently waiting on each superblock row's
+   * condvar. Points into the tail of num_finished_cols; do not free
+   * separately.
+   */
+  int *waiters;
+#endif
   /*!
    * Denotes the superblock interval at which conditional signalling should
    * happen. Also denotes the minimum number of extra superblocks of the top row

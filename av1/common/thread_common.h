@@ -23,6 +23,14 @@
 extern "C" {
 #endif
 
+#if CONFIG_MULTITHREAD && defined(__GCC_ATOMIC_BOOL_LOCK_FREE) &&              \
+    __GCC_ATOMIC_BOOL_LOCK_FREE == 2 && defined(__GCC_ATOMIC_INT_LOCK_FREE) && \
+    __GCC_ATOMIC_INT_LOCK_FREE == 2
+#define AOM_HAVE_ATOMIC_SYNC 1
+#else
+#define AOM_HAVE_ATOMIC_SYNC 0
+#endif
+
 struct AV1Common;
 
 typedef struct AV1LfMTInfo {
@@ -40,6 +48,11 @@ typedef struct AV1LfSyncData {
 #endif
   // Allocate memory to store the loop-filtered superblock index in each row.
   int *cur_sb_col[MAX_MB_PLANE];
+#if AOM_HAVE_ATOMIC_SYNC
+  // Active waiter count per (plane, row) for waiter-gated wakeup. Points into
+  // the tail of cur_sb_col[plane]; do not free separately.
+  int *waiters[MAX_MB_PLANE];
+#endif
   // The optimal sync_range for different resolution and platform should be
   // determined by testing. Currently, it is chosen to be a power-of-2 number.
   int sync_range;
@@ -277,10 +290,13 @@ static inline void loop_filter_frame_mt_init(
   }
   lf_sync->lf_mt_exit = false;
 
-  // Initialize cur_sb_col to -1 for all SB rows.
+  // Initialize cur_sb_col to -1 and waiters to 0 for all SB rows.
   for (int i = 0; i < MAX_MB_PLANE; i++) {
     memset(lf_sync->cur_sb_col[i], -1,
            sizeof(*(lf_sync->cur_sb_col[i])) * sb_rows);
+#if AOM_HAVE_ATOMIC_SYNC
+    memset(lf_sync->waiters[i], 0, sizeof(*(lf_sync->waiters[i])) * sb_rows);
+#endif
   }
 
   enqueue_lf_jobs(lf_sync, start_mi_row, end_mi_row, planes_to_lf,
