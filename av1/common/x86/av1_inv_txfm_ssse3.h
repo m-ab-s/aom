@@ -237,20 +237,16 @@ void av1_lowbd_inv_txfm2d_add_v_identity_ssse3(const int32_t *input,
 static inline void idct8_low1_ssse3_inline(const __m128i *input,
                                            __m128i *output) {
   const int32_t *cospi = cospi_arr(INV_COS_BIT);
+  const __m128i x0 = _mm_mulhrs_epi16(input[0], _mm_set1_epi16(cospi[32] * 8));
 
-  __m128i x[2];
-  x[0] = input[0];
-
-  btf_16_ssse3(cospi[32], cospi[32], x[0], x[0], x[1]);
-
-  output[0] = x[0];
-  output[7] = x[0];
-  output[1] = x[1];
-  output[6] = x[1];
-  output[2] = x[1];
-  output[5] = x[1];
-  output[3] = x[0];
-  output[4] = x[0];
+  output[0] = x0;
+  output[7] = x0;
+  output[1] = x0;
+  output[6] = x0;
+  output[2] = x0;
+  output[5] = x0;
+  output[3] = x0;
+  output[4] = x0;
 }
 
 static inline void idct8_sse2_inline(const __m128i *input, __m128i *output) {
