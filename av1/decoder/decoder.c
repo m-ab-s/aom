@@ -135,7 +135,8 @@ AV1Decoder *av1_decoder_create(BufferPool *const pool) {
 
   av1_loop_filter_init(cm);
 
-  av1_qm_init(&cm->quant_params, av1_num_planes(cm));
+  const int num_planes = av1_num_planes(cm);
+  av1_qm_init(&cm->quant_params, num_planes);
   av1_loop_restoration_precal();
 
 #if CONFIG_ACCOUNTING
@@ -510,10 +511,10 @@ int av1_receive_compressed_data(AV1Decoder *pbi, size_t size,
 
   if (!cm->show_existing_frame) {
     if (cm->seg.enabled) {
-      if (cm->prev_frame &&
-          (cm->mi_params.mi_rows == cm->prev_frame->mi_rows) &&
-          (cm->mi_params.mi_cols == cm->prev_frame->mi_cols)) {
-        cm->last_frame_seg_map = cm->prev_frame->seg_map;
+      const RefCntBuffer *const prev_frame = cm->prev_frame;
+      if (prev_frame && (cm->mi_params.mi_rows == prev_frame->mi_rows) &&
+          (cm->mi_params.mi_cols == prev_frame->mi_cols)) {
+        cm->last_frame_seg_map = prev_frame->seg_map;
       } else {
         cm->last_frame_seg_map = NULL;
       }

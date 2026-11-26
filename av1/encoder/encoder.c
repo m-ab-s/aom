@@ -1588,7 +1588,8 @@ AV1_COMP *av1_create_compressor(AV1_PRIMARY *ppi, const AV1EncoderConfig *oxcf,
     cpi->oxcf.gf_cfg.lag_in_frames = lap_lag_in_frames;
   }
 
-  av1_rc_init(&cpi->oxcf, &cpi->rc);
+  RATE_CONTROL *const rc = &cpi->rc;
+  av1_rc_init(&cpi->oxcf, rc);
 
   init_frame_info(&cpi->frame_info, cm);
   init_frame_index_set(&cpi->frame_index_set);
@@ -1626,12 +1627,10 @@ AV1_COMP *av1_create_compressor(AV1_PRIMARY *ppi, const AV1EncoderConfig *oxcf,
     if (!cpi->ppi->lap_enabled) {
       /*Re-initialize to stats buffer, populated by application in the case of
        * two pass*/
-      cpi->ppi->twopass.stats_buf_ctx->stats_in_start =
-          oxcf->twopass_stats_in.buf;
-      cpi->twopass_frame.stats_in =
-          cpi->ppi->twopass.stats_buf_ctx->stats_in_start;
-      cpi->ppi->twopass.stats_buf_ctx->stats_in_end =
-          &cpi->ppi->twopass.stats_buf_ctx->stats_in_start[packets - 1];
+      STATS_BUFFER_CTX *const stats_buf_ctx = cpi->ppi->twopass.stats_buf_ctx;
+      stats_buf_ctx->stats_in_start = oxcf->twopass_stats_in.buf;
+      cpi->twopass_frame.stats_in = stats_buf_ctx->stats_in_start;
+      stats_buf_ctx->stats_in_end = &stats_buf_ctx->stats_in_start[packets - 1];
 
       // The buffer size is packets - 1 because the last packet is total_stats.
       av1_firstpass_info_init(&cpi->ppi->twopass.firstpass_info,
@@ -1724,9 +1723,12 @@ AV1_COMP *av1_create_compressor(AV1_PRIMARY *ppi, const AV1EncoderConfig *oxcf,
   prev_deltaq_params->u_ac_delta_q = INT_MAX;
   prev_deltaq_params->v_ac_delta_q = INT_MAX;
 
+  const aom_bit_depth_t bit_depth = cm->seq_params->bit_depth;
+  const int sharpness = cpi->oxcf.algo_cfg.sharpness;
   av1_init_quantizer(&cpi->enc_quant_dequant_params, &cm->quant_params,
-                     cm->seq_params->bit_depth, cpi->oxcf.algo_cfg.sharpness);
-  av1_qm_init(&cm->quant_params, av1_num_planes(cm));
+                     bit_depth, sharpness);
+  const int num_planes = av1_num_planes(cm);
+  av1_qm_init(&cm->quant_params, num_planes);
 
   av1_loop_filter_init(cm);
   cm->superres_scale_denominator = SCALE_NUMERATOR;
