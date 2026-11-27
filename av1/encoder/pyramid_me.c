@@ -127,6 +127,15 @@ bool av1_is_pme_allowed(const AV1_COMP *cpi) {
 
 void av1_init_pme_stats(PmeParams *pme_data) {
   pme_data->pme_stats_ready = false;
+  for (int i = 0; i < MAX_LENGTH_PME_FRAME_STATS; ++i)
+    pme_data->pme_frame[i].is_valid = false;
+}
+
+bool av1_pme_stats_ready(const PmeParams *pme_data, int gf_frame_index) {
+  if (!pme_data->pme_stats_ready) return false;
+  // Out of range of the PME buffers.
+  if (gf_frame_index < 0 || gf_frame_index >= MAX_PME_FRAME_IDX) return false;
+  return pme_data->frame_stats_ptr[gf_frame_index].is_valid;
 }
 
 void av1_alloc_pme_buffers(AV1_COMP *cpi) {
@@ -2106,15 +2115,14 @@ static int init_frame_for_pme(AV1_COMP *cpi, int frame_idx) {
 // - sets up the sub-GOP frames, their reference frames and source pyramids,
 // - sets up the MV cost context, once for the sub-GOP,
 // - runs pyramid_me() on each frame that is not skipped, filling its PME stats.
-// pme_stats_ready is set only if the stats of all those frames are filled;
-// otherwise, e.g. when PME is not allowed, the sub-GOP is too long or a pyramid
-// is missing, the stats must not be used.
+// pme_stats_ready is not set when PME is not allowed or the sub-GOP does not
+// fit in the PME buffers. is_valid is not set for a frame that is skipped or
+// whose pyramid is missing.
 void av1_pyramid_me_setup(AV1_COMP *cpi,
                           const EncodeFrameParams *const frame_params) {
   assert(cpi->gf_frame_index == 0);
   AV1_COMMON *const cm = &cpi->common;
   PmeParams *const pme_data = &cpi->ppi->pme_data;
-  av1_init_pme_stats(pme_data);
   if (!av1_is_pme_allowed(cpi)) return;
   // The PME buffers are sized for at most MAX_LENGTH_PME_FRAME_STATS frames.
   if (cpi->ppi->gf_group.size > MAX_LENGTH_PME_FRAME_STATS) return;
@@ -2134,23 +2142,19 @@ void av1_pyramid_me_setup(AV1_COMP *cpi,
   }
   init_pme_mv_cost(cpi);
 
-  bool stats_ready = true;
   for (int frame_idx = 0; frame_idx < pme_data->num_frames; ++frame_idx) {
     if (skip_frame_for_pme(cpi, frame_params, frame_idx)) continue;
-    const PmeFrameStats *const frame_stats =
-        &pme_data->frame_stats_ptr[frame_idx];
+    PmeFrameStats *const frame_stats = &pme_data->frame_stats_ptr[frame_idx];
     // No pyramid if the frame size differs from the allocated one; the PME
-    // stats of the sub-GOP are then not used.
-    if (frame_stats->src_pyr == NULL) {
-      stats_ready = false;
-      break;
-    }
+    // stats of this frame are then not used.
+    if (frame_stats->src_pyr == NULL) continue;
     const int qindex = init_frame_for_pme(cpi, frame_idx);
     // TODO(apurve.pandey): Implement multithread support for pyramid_me()
     pyramid_me(cpi, cm, frame_stats->src_pyr, pme_data->ref_src_pyr,
                frame_stats->stats, qindex);
+    frame_stats->is_valid = true;
   }
-  pme_data->pme_stats_ready = stats_ready;
+  pme_data->pme_stats_ready = true;
 
   // The q index estimate above changes the frame type and show flag.
   cm->current_frame.frame_type = frame_params->frame_type;

@@ -157,6 +157,9 @@ typedef struct {
   int ref_map_index[INTER_REFS_PER_FRAME];
   // Display order index of the frame.
   uint32_t display_index;
+  // Whether the PME stats of the frame are filled for the frame. A block may
+  // still have no valid reference, with its costs set to INT_MAX.
+  bool is_valid;
 } PmeFrameStats;
 
 // Buffers and state of the pyramid motion estimation.
@@ -214,8 +217,8 @@ typedef struct PmeParams {
   // Whether the frame being processed is used as a reference frame.
   bool is_frame_used_as_ref;
 
-  // Whether the PME stats of the current sub-GOP have been filled by
-  // av1_pyramid_me_setup(). They are valid only when set.
+  // Whether av1_pyramid_me_setup() has run for the current sub-GOP. See
+  // av1_pme_stats_ready().
   bool pme_stats_ready;
 
   // Frame size the buffers are allocated for.
@@ -269,9 +272,13 @@ bool av1_is_pme_allowed(const struct AV1_COMP *cpi);
 // they disable pyramid motion estimation.
 void av1_alloc_pme_buffers(struct AV1_COMP *cpi);
 
-// Marks the pyramid motion estimation stats as not ready, so that they are
-// not used until av1_pyramid_me_setup() fills them for a sub-GOP.
+// Marks the PME stats of the sub-GOP and of each frame as not ready.
 void av1_init_pme_stats(PmeParams *pme_data);
+
+// Returns true if the PME stats of the frame at gf_frame_index in the sub-GOP
+// can be used: av1_pyramid_me_setup() has run for the sub-GOP and has filled
+// the stats of this frame.
+bool av1_pme_stats_ready(const PmeParams *pme_data, int gf_frame_index);
 
 // Frees the pyramid motion estimation buffers.
 void av1_free_pme_buffers(PmeParams *pme_data);
@@ -289,8 +296,8 @@ void av1_compute_prev_gop_arf_pyramid(struct AV1_COMP *cpi);
  *
  * Called once at the start of each sub-GOP. Sets up the frames of the sub-GOP,
  * their source pyramids and the MV cost context, and fills the PME stats of
- * each frame that is searched. pme_data.pme_stats_ready tells whether the stats
- * can be used.
+ * each frame that is searched. av1_pme_stats_ready() tells whether the stats
+ * of a frame can be used.
  *
  * \param[in]    cpi             Top - level encoder instance structure
  * \param[in]    frame_params    Per frame encoding parameters

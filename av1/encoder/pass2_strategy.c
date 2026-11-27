@@ -4035,6 +4035,11 @@ void av1_get_second_pass_params(AV1_COMP *cpi,
           gf_group->update_type[cpi->gf_frame_index] == INTNL_ARF_UPDATE);
     if (cpi->gf_frame_index == 0) {
       av1_tf_info_reset(&cpi->ppi->tf_info);
+#if CONFIG_PYRAMID_ME
+      // The PME stats belong to the previous sub-GOP. This path returns before
+      // the reset date done when a new GF group is defined below.
+      av1_init_pme_stats(&cpi->ppi->pme_data);
+#endif  // CONFIG_PYRAMID_ME
       av1_tf_info_filtering(&cpi->ppi->tf_info, cpi, gf_group);
     }
     return;
@@ -4130,6 +4135,12 @@ void av1_get_second_pass_params(AV1_COMP *cpi,
   // Define a new GF/ARF group. (Should always enter here for key frames).
   if (cpi->gf_frame_index == gf_group->size) {
     av1_tf_info_reset(&cpi->ppi->tf_info);
+#if CONFIG_PYRAMID_ME
+    // The PME stats belong to the previous sub-GOP. Mark them as not ready
+    // before the sub-GOP length decision, which runs before
+    // av1_pyramid_me_setup().
+    av1_init_pme_stats(&cpi->ppi->pme_data);
+#endif  // CONFIG_PYRAMID_ME
 #if CONFIG_BITRATE_ACCURACY && !CONFIG_THREE_PASS
     vbr_rc_reset_gop_data(&cpi->vbr_rc_info);
 #endif  // CONFIG_BITRATE_ACCURACY
