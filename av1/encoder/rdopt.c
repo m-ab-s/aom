@@ -10,6 +10,7 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -772,6 +773,11 @@ static int get_sub_block_energy_diff(const AV1_COMP *cpi, const MACROBLOCK *x,
 
 static void adjust_rdcost(const AV1_COMP *cpi, const MACROBLOCK *x,
                           RD_STATS *rd_cost, bool is_inter_pred) {
+  if (rd_cost->rate == INT_MAX || rd_cost->dist == INT64_MAX ||
+      rd_cost->rdcost == INT64_MAX) {
+    return;
+  }
+
   if ((cpi->oxcf.tune_cfg.tuning == AOM_TUNE_IQ ||
        cpi->oxcf.tune_cfg.tuning == AOM_TUNE_SSIMULACRA2) &&
       is_inter_pred) {
@@ -2016,9 +2022,8 @@ static int64_t motion_mode_rd(
       adjust_cost(cpi, x, &this_yrd, /*is_inter_pred=*/true);
     }
     adjust_rdcost(cpi, x, rd_stats, /*is_inter_pred=*/true);
-    // Bug 494653438: If do_tx_search is 0, rd_stats_y is uninitialized, so
-    // valgrind will warn if we use rd_stats_y->rdcost in a conditional.
-    if (!do_tx_search || rd_stats_y->rdcost < INT64_MAX) {
+    // If do_tx_search is 0, rd_stats_y does not hold valid luma-only RD stats.
+    if (do_tx_search) {
       adjust_rdcost(cpi, x, rd_stats_y, /*is_inter_pred=*/true);
     }
 
@@ -6520,6 +6525,8 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
     const int64_t ref_best_rd = search_state.best_rd;
     RD_STATS rd_stats, rd_stats_y, rd_stats_uv;
     av1_init_rd_stats(&rd_stats);
+    av1_init_rd_stats(&rd_stats_y);
+    av1_init_rd_stats(&rd_stats_uv);
 
     const int ref_frame_cost = comp_pred
                                    ? ref_costs_comp[ref_frame][second_ref_frame]

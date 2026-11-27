@@ -9,10 +9,16 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <cstdint>
 #include <unordered_map>
 
 #include "gtest/gtest.h"
 
+#include "aom/aom_codec.h"
+#include "aom/aom_encoder.h"
+#include "aom/aom_image.h"
+#include "aom/aomcx.h"
+#include "config/aom_config.h"
 #include "test/codec_factory.h"
 #include "test/encode_test_driver.h"
 #include "test/util.h"
@@ -140,4 +146,147 @@ AV1_INSTANTIATE_TEST_SUITE(SharpnessAllIntraTestLarge,
                            ::testing::Values(::libaom_test::kAllIntra),
                            ::testing::Values(3, 6, 9),  // cpu_used
                            ::testing::Values(2, 5));    // sharpness level
+
+struct ScopedImage {
+  ScopedImage() = default;
+  ScopedImage(const ScopedImage &) = delete;
+  ScopedImage &operator=(const ScopedImage &) = delete;
+  aom_image_t img;
+  bool allocated = false;
+  ~ScopedImage() {
+    if (allocated) aom_img_free(&img);
+  }
+};
+
+struct ScopedCodec {
+  ScopedCodec() = default;
+  ScopedCodec(const ScopedCodec &) = delete;
+  ScopedCodec &operator=(const ScopedCodec &) = delete;
+  aom_codec_ctx_t ctx;
+  bool initialized = false;
+  ~ScopedCodec() {
+    if (initialized) aom_codec_destroy(&ctx);
+  }
+};
+
+void FillTestFrame(aom_image_t *img, int bit_depth, int frame_idx) {
+  const unsigned int mask = (1u << bit_depth) - 1u;
+  for (int plane = 0; plane < 3; ++plane) {
+    const int w = img->d_w >> (plane == 0 ? 0 : img->x_chroma_shift);
+    const int h = img->d_h >> (plane == 0 ? 0 : img->y_chroma_shift);
+    for (int y = 0; y < h; ++y) {
+      if (bit_depth > 8) {
+        uint16_t *row = reinterpret_cast<uint16_t *>(img->planes[plane] +
+                                                     y * img->stride[plane]);
+        for (int x = 0; x < w; ++x) {
+          row[x] = static_cast<uint16_t>(
+              ((x * 7 + y * 13 + frame_idx * 17) << 2) & mask);
+        }
+      } else {
+        uint8_t *row = img->planes[plane] + y * img->stride[plane];
+        for (int x = 0; x < w; ++x) {
+          row[x] =
+              static_cast<uint8_t>((x * 7 + y * 13 + frame_idx * 17) & mask);
+        }
+      }
+    }
+  }
+}
+
+void RunInterAdjustRdcostTest(unsigned int usage, aom_bit_depth_t bit_depth,
+                              bool is_444, int cpu_used, int sharpness,
+                              aom_tune_metric tuning) {
+  SCOPED_TRACE(::testing::Message()
+               << "usage=" << usage << " bit_depth=" << bit_depth
+               << " is_444=" << is_444 << " cpu_used=" << cpu_used
+               << " sharpness=" << sharpness << " tuning=" << tuning);
+  constexpr int kWidth = 192;
+  constexpr int kHeight = 96;
+  constexpr int kNumFrames = 3;
+
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(AOM_CODEC_OK, aom_codec_enc_config_default(iface, &cfg, usage));
+  cfg.g_profile = is_444 ? 1 : 0;
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_threads = 2;
+  cfg.g_bit_depth = bit_depth;
+  cfg.g_input_bit_depth = bit_depth;
+  cfg.g_lag_in_frames = 0;
+  cfg.rc_end_usage = AOM_Q;
+  cfg.rc_min_quantizer = 52;
+  cfg.rc_max_quantizer = 52;
+
+  ScopedCodec codec;
+  ASSERT_EQ(AOM_CODEC_OK,
+            aom_codec_enc_init(
+                &codec.ctx, iface, &cfg,
+                bit_depth > AOM_BITS_8 ? AOM_CODEC_USE_HIGHBITDEPTH : 0));
+  codec.initialized = true;
+  ASSERT_EQ(AOM_CODEC_OK, aom_codec_control(&codec.ctx, AOME_SET_CQ_LEVEL, 52));
+  ASSERT_EQ(AOM_CODEC_OK,
+            aom_codec_control(&codec.ctx, AOME_SET_CPUUSED, cpu_used));
+  ASSERT_EQ(AOM_CODEC_OK,
+            aom_codec_control(&codec.ctx, AOME_SET_SHARPNESS, sharpness));
+  ASSERT_EQ(AOM_CODEC_OK,
+            aom_codec_control(&codec.ctx, AOME_SET_TUNING, tuning));
+  ASSERT_EQ(AOM_CODEC_OK, aom_codec_control(&codec.ctx, AV1E_SET_ROW_MT, 1));
+
+  const aom_img_fmt_t fmt =
+      is_444 ? (bit_depth > AOM_BITS_8 ? AOM_IMG_FMT_I44416 : AOM_IMG_FMT_I444)
+             : (bit_depth > AOM_BITS_8 ? AOM_IMG_FMT_I42016 : AOM_IMG_FMT_I420);
+  ScopedImage frame;
+  ASSERT_NE(nullptr, aom_img_alloc(&frame.img, fmt, kWidth, kHeight, 16));
+  frame.allocated = true;
+
+  int encoded_frames = 0;
+  int inter_frames = 0;
+  auto drain_packets = [&]() {
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt =
+               aom_codec_get_cx_data(&codec.ctx, &iter)) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        ++encoded_frames;
+        if ((pkt->data.frame.flags & AOM_FRAME_IS_KEY) == 0) {
+          ++inter_frames;
+        }
+      }
+    }
+  };
+  for (int i = 0; i < kNumFrames; ++i) {
+    FillTestFrame(&frame.img, bit_depth, i);
+    ASSERT_EQ(AOM_CODEC_OK, aom_codec_encode(&codec.ctx, &frame.img, i, 1, 0));
+    drain_packets();
+  }
+  ASSERT_EQ(AOM_CODEC_OK, aom_codec_encode(&codec.ctx, nullptr, 0, 0, 0));
+  drain_packets();
+  EXPECT_EQ(encoded_frames, kNumFrames);
+  EXPECT_GT(inter_frames, 0);
+}
+
+TEST(SharpnessInterRegressionTest, AdjustRdcostInterSanitizerClean) {
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_GOOD_QUALITY, AOM_BITS_8, false, 3, 3, AOM_TUNE_PSNR));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_GOOD_QUALITY, AOM_BITS_8, false, 4, 0, AOM_TUNE_PSNR));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_REALTIME, AOM_BITS_8, true, 6, 3, AOM_TUNE_PSNR));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_REALTIME, AOM_BITS_8, true, 6, 0, AOM_TUNE_IQ));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_GOOD_QUALITY, AOM_BITS_8, false, 6, 0, AOM_TUNE_IQ));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_GOOD_QUALITY, AOM_BITS_8, false, 3, 0, AOM_TUNE_SSIMULACRA2));
+#if CONFIG_AV1_HIGHBITDEPTH
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_GOOD_QUALITY, AOM_BITS_10, false, 3, 3, AOM_TUNE_PSNR));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_REALTIME, AOM_BITS_10, true, 6, 3, AOM_TUNE_PSNR));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_REALTIME, AOM_BITS_10, true, 6, 0, AOM_TUNE_SSIMULACRA2));
+  ASSERT_NO_FATAL_FAILURE(RunInterAdjustRdcostTest(
+      AOM_USAGE_GOOD_QUALITY, AOM_BITS_10, false, 6, 0, AOM_TUNE_IQ));
+#endif
+}
 }  // namespace
