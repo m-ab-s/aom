@@ -245,10 +245,13 @@ using lowbd_fwd_txfm_func = void (*)(const int16_t *src_diff, tran_low_t *coeff,
 
 void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
   const int bd = 8;
+  const int max_val = (1 << bd) - 1;
   TxfmParam param;
   memset(&param, 0, sizeof(param));
   const int rows = tx_size_high[tx_size];
   const int cols = tx_size_wide[tx_size];
+  const int strides[2] = { 64, cols };
+  const int num_strides = (cols == 64) ? 1 : 2;
   for (int tx_type = 0; tx_type < TX_TYPES; ++tx_type) {
     if (libaom_test::IsTxSizeTypeValid(
             tx_size, static_cast<TX_TYPE>(tx_type)) == false) {
@@ -257,40 +260,76 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
 
     FwdTxfm2dFunc ref_func = libaom_test::fwd_txfm_func_ls[tx_size];
     if (ref_func != nullptr) {
-      DECLARE_ALIGNED(32, int16_t, input[64 * 64]) = { 0 };
+      DECLARE_ALIGNED(32, int16_t, input[64 * 64]);
       DECLARE_ALIGNED(32, int32_t, output[64 * 64]);
       DECLARE_ALIGNED(32, int32_t, ref_output[64 * 64]);
-      int input_stride = 64;
       ACMRandom rnd(ACMRandom::DeterministicSeed());
-      for (int cnt = 0; cnt < 500; ++cnt) {
-        if (cnt == 0) {
-          for (int c = 0; c < cols; ++c) {
-            for (int r = 0; r < rows; ++r) {
-              input[r * input_stride + c] = (1 << bd) - 1;
-            }
-          }
-        } else {
-          for (int r = 0; r < rows; ++r) {
+      for (int s_idx = 0; s_idx < num_strides; ++s_idx) {
+        const int input_stride = strides[s_idx];
+        memset(input, 0x5a, sizeof(input));
+        for (int cnt = 0; cnt < 500; ++cnt) {
+          if (cnt == 0) {
             for (int c = 0; c < cols; ++c) {
-              input[r * input_stride + c] = rnd.Rand16() % (1 << bd);
+              for (int r = 0; r < rows; ++r) {
+                input[r * input_stride + c] = max_val;
+              }
+            }
+          } else if (cnt == 1) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = -max_val;
+              }
+            }
+          } else if (cnt == 2) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] =
+                    ((r ^ c) & 1) ? -max_val : max_val;
+              }
+            }
+          } else if (cnt == 3) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = (r & 1) ? -max_val : max_val;
+              }
+            }
+          } else if (cnt == 4) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = (c & 1) ? -max_val : max_val;
+              }
+            }
+          } else if (cnt & 1) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = rnd.Rand16() % (1 << bd);
+              }
+            }
+          } else {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = static_cast<int16_t>(
+                    (rnd.Rand16() % (2 * max_val + 1)) - max_val);
+              }
             }
           }
-        }
-        param.tx_type = (TX_TYPE)tx_type;
-        param.tx_size = (TX_SIZE)tx_size;
-        param.tx_set_type = EXT_TX_SET_ALL16;
-        param.bd = bd;
-        ref_func(input, ref_output, input_stride, (TX_TYPE)tx_type, bd);
-        target_func(input, output, input_stride, &param);
-        const int check_cols = AOMMIN(32, cols);
-        const int check_rows = AOMMIN(32, rows * cols / check_cols);
-        for (int r = 0; r < check_rows; ++r) {
-          for (int c = 0; c < check_cols; ++c) {
-            ASSERT_EQ(ref_output[r * check_cols + c],
-                      output[r * check_cols + c])
-                << "[" << r << "," << c << "] cnt:" << cnt
-                << " tx_size: " << cols << "x" << rows
-                << " tx_type: " << tx_type_name[tx_type];
+          param.tx_type = (TX_TYPE)tx_type;
+          param.tx_size = (TX_SIZE)tx_size;
+          param.tx_set_type = EXT_TX_SET_ALL16;
+          param.bd = bd;
+          const int check_cols = AOMMIN(32, cols);
+          const int check_rows = AOMMIN(32, rows * cols / check_cols);
+          memset(output, 0x5a, sizeof(output[0]) * check_rows * check_cols);
+          ref_func(input, ref_output, input_stride, (TX_TYPE)tx_type, bd);
+          target_func(input, output, input_stride, &param);
+          for (int r = 0; r < check_rows; ++r) {
+            for (int c = 0; c < check_cols; ++c) {
+              ASSERT_EQ(ref_output[r * check_cols + c],
+                        output[r * check_cols + c])
+                  << "[" << r << "," << c << "] cnt:" << cnt
+                  << " stride: " << input_stride << " tx_size: " << cols << "x"
+                  << rows << " tx_type: " << tx_type_name[tx_type];
+            }
           }
         }
       }
