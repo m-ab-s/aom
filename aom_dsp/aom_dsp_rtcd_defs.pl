@@ -1017,7 +1017,7 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
     specialize qw/aom_highbd_sad16x16   avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad16x8    avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad8x16 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_sad8x8 neon/, "$sse2_asm";
+    specialize qw/aom_highbd_sad8x8  avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad8x4 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad4x8 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad4x4 neon/, "$sse2_asm";
@@ -1269,10 +1269,10 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
     specialize qw/aom_highbd_sad16x16x4d avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad16x8x4d avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad8x16x4d      neon/, "$sse2_asm";
-    specialize qw/aom_highbd_sad8x8x4d      neon/, "$sse2_asm";
+    specialize qw/aom_highbd_sad8x8x4d  avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad8x4x4d      neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad4x8x4d      neon/, "$sse2_asm";
-    specialize qw/aom_highbd_sad4x4x4d      neon/, "$sse2_asm";
+    specialize qw/aom_highbd_sad4x4x4d  avx2 neon/, "$sse2_asm";
 
     specialize qw/aom_highbd_sad4x16x4d neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad16x4x4d    avx2 neon/, "$sse2_asm";
@@ -1291,10 +1291,10 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
     specialize qw/aom_highbd_sad_skip_32x16x4d   avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad_skip_16x32x4d   avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad_skip_16x16x4d   avx2 neon/, "$sse2_asm";
-    specialize qw/aom_highbd_sad_skip_8x16x4d neon/, "$sse2_asm";
+    specialize qw/aom_highbd_sad_skip_8x16x4d  avx2 neon/, "$sse2_asm";
 
     specialize qw/aom_highbd_sad_skip_4x16x4d neon/, "$sse2_asm";
-    specialize qw/aom_highbd_sad_skip_8x32x4d neon/, "$sse2_asm";
+    specialize qw/aom_highbd_sad_skip_8x32x4d  avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad_skip_16x64x4d   avx2 neon/, "$sse2_asm";
     specialize qw/aom_highbd_sad_skip_64x16x4d   avx2 neon/, "$sse2_asm";
 

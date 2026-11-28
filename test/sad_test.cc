@@ -2583,6 +2583,9 @@ const SadMxNParam avx2_tests[] = {
   make_tuple(16, 8, &aom_highbd_sad16x8_avx2, 8),
   make_tuple(16, 8, &aom_highbd_sad16x8_avx2, 10),
   make_tuple(16, 8, &aom_highbd_sad16x8_avx2, 12),
+  make_tuple(8, 8, &aom_highbd_sad8x8_avx2, 8),
+  make_tuple(8, 8, &aom_highbd_sad8x8_avx2, 10),
+  make_tuple(8, 8, &aom_highbd_sad8x8_avx2, 12),
 
 #if !CONFIG_REALTIME_ONLY
   make_tuple(64, 16, &aom_highbd_sad64x16_avx2, 8),
@@ -2737,6 +2740,7 @@ const SadSkipMxNx4Param skip_x4d_avx2_tests[] = {
   make_tuple(32, 16, &aom_highbd_sad_skip_32x16x4d_avx2, 8),
   make_tuple(16, 32, &aom_highbd_sad_skip_16x32x4d_avx2, 8),
   make_tuple(16, 16, &aom_highbd_sad_skip_16x16x4d_avx2, 8),
+  make_tuple(8, 16, &aom_highbd_sad_skip_8x16x4d_avx2, 8),
 
   make_tuple(128, 128, &aom_highbd_sad_skip_128x128x4d_avx2, 10),
   make_tuple(128, 64, &aom_highbd_sad_skip_128x64x4d_avx2, 10),
@@ -2748,6 +2752,7 @@ const SadSkipMxNx4Param skip_x4d_avx2_tests[] = {
   make_tuple(32, 16, &aom_highbd_sad_skip_32x16x4d_avx2, 10),
   make_tuple(16, 32, &aom_highbd_sad_skip_16x32x4d_avx2, 10),
   make_tuple(16, 16, &aom_highbd_sad_skip_16x16x4d_avx2, 10),
+  make_tuple(8, 16, &aom_highbd_sad_skip_8x16x4d_avx2, 10),
 
   make_tuple(128, 128, &aom_highbd_sad_skip_128x128x4d_avx2, 12),
   make_tuple(128, 64, &aom_highbd_sad_skip_128x64x4d_avx2, 12),
@@ -2759,16 +2764,20 @@ const SadSkipMxNx4Param skip_x4d_avx2_tests[] = {
   make_tuple(32, 16, &aom_highbd_sad_skip_32x16x4d_avx2, 12),
   make_tuple(16, 32, &aom_highbd_sad_skip_16x32x4d_avx2, 12),
   make_tuple(16, 16, &aom_highbd_sad_skip_16x16x4d_avx2, 12),
+  make_tuple(8, 16, &aom_highbd_sad_skip_8x16x4d_avx2, 12),
 
 #if !CONFIG_REALTIME_ONLY
   make_tuple(64, 16, &aom_highbd_sad_skip_64x16x4d_avx2, 8),
   make_tuple(16, 64, &aom_highbd_sad_skip_16x64x4d_avx2, 8),
+  make_tuple(8, 32, &aom_highbd_sad_skip_8x32x4d_avx2, 8),
 
   make_tuple(64, 16, &aom_highbd_sad_skip_64x16x4d_avx2, 10),
   make_tuple(16, 64, &aom_highbd_sad_skip_16x64x4d_avx2, 10),
+  make_tuple(8, 32, &aom_highbd_sad_skip_8x32x4d_avx2, 10),
 
   make_tuple(64, 16, &aom_highbd_sad_skip_64x16x4d_avx2, 12),
   make_tuple(16, 64, &aom_highbd_sad_skip_16x64x4d_avx2, 12),
+  make_tuple(8, 32, &aom_highbd_sad_skip_8x32x4d_avx2, 12),
 #endif
 #endif
 
@@ -2836,6 +2845,12 @@ const SadMxNx4Param x4d_avx2_tests[] = {
   make_tuple(16, 8, &aom_highbd_sad16x8x4d_avx2, 8),
   make_tuple(16, 8, &aom_highbd_sad16x8x4d_avx2, 10),
   make_tuple(16, 8, &aom_highbd_sad16x8x4d_avx2, 12),
+  make_tuple(8, 8, &aom_highbd_sad8x8x4d_avx2, 8),
+  make_tuple(8, 8, &aom_highbd_sad8x8x4d_avx2, 10),
+  make_tuple(8, 8, &aom_highbd_sad8x8x4d_avx2, 12),
+  make_tuple(4, 4, &aom_highbd_sad4x4x4d_avx2, 8),
+  make_tuple(4, 4, &aom_highbd_sad4x4x4d_avx2, 10),
+  make_tuple(4, 4, &aom_highbd_sad4x4x4d_avx2, 12),
 
 #if !CONFIG_REALTIME_ONLY
   make_tuple(16, 64, &aom_highbd_sad16x64x4d_avx2, 8),
