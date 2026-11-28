@@ -178,6 +178,50 @@ static AOM_FORCE_INLINE void butterfly_s16_s32_x8_1223_neon(
   butterfly_s16_s32_x8_neon(w0101, 1, 2, 2, 3, in0, in1, out0, out1);
 }
 
+static AOM_FORCE_INLINE int16_t cospi32_x4_val(int cos_bit) {
+  assert(cos_bit >= 10 && cos_bit <= TXFM_COS_BIT_MAX);
+  const int16_t w4 =
+      (int16_t)(cos_bit == TXFM_COS_BIT_MAX ? 5793 * 4 : 5792 * 4);
+  assert(w4 == (int16_t)(cospi_arr_q13(cos_bit)[0] * 4));
+  return w4;
+}
+
+// vqrdmulh(x, +/-4 * c) == vrshrn(x * (+/-c), 13) for every int16_t x, matching
+// butterfly_s16_s32_*_{0112,0332} provided (in0 +/- in1) does not wrap int16_t.
+// Inputs are 8-bit residuals (|x| <= 255); the tightest safe site is
+// fdct8x32 column DC: 32 * (255 << 2) = 32640 <= INT16_MAX.
+static AOM_FORCE_INLINE void butterfly_cospi32_x4_0112_neon(const int16x4_t vw4,
+                                                            const int16x4_t in0,
+                                                            const int16x4_t in1,
+                                                            int16x4_t *out0,
+                                                            int16x4_t *out1) {
+  *out0 = vqrdmulh_s16(vadd_s16(in0, in1), vw4);
+  *out1 = vqrdmulh_s16(vsub_s16(in0, in1), vw4);
+}
+
+static AOM_FORCE_INLINE void butterfly_cospi32_x4_0332_neon(
+    const int16x4_t vw4, const int16x4_t vnw4, const int16x4_t in0,
+    const int16x4_t in1, int16x4_t *out0, int16x4_t *out1) {
+  *out0 = vqrdmulh_s16(vsub_s16(in0, in1), vw4);
+  *out1 = vqrdmulh_s16(vadd_s16(in0, in1), vnw4);
+}
+
+static AOM_FORCE_INLINE void butterfly_cospi32_x8_0112_neon(const int16x8_t vw4,
+                                                            const int16x8_t in0,
+                                                            const int16x8_t in1,
+                                                            int16x8_t *out0,
+                                                            int16x8_t *out1) {
+  *out0 = vqrdmulhq_s16(vaddq_s16(in0, in1), vw4);
+  *out1 = vqrdmulhq_s16(vsubq_s16(in0, in1), vw4);
+}
+
+static AOM_FORCE_INLINE void butterfly_cospi32_x8_0332_neon(
+    const int16x8_t vw4, const int16x8_t vnw4, const int16x8_t in0,
+    const int16x8_t in1, int16x8_t *out0, int16x8_t *out1) {
+  *out0 = vqrdmulhq_s16(vsubq_s16(in0, in1), vw4);
+  *out1 = vqrdmulhq_s16(vaddq_s16(in0, in1), vnw4);
+}
+
 static AOM_FORCE_INLINE void flip_buf_4_neon(const int16x4_t *in,
                                              int16x4_t *out, int size) {
   for (int i = 0; i < size; ++i) {
@@ -369,22 +413,14 @@ static AOM_FORCE_INLINE void fadst4x4_neon(const int16x4_t *input,
 static AOM_FORCE_INLINE void fadst4x8_neon(const int16x4_t *input,
                                            int16x4_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
-  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
-  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
-  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
-  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
+  const int16_t w4 = cospi32_x4_val(cos_bit);
+  const int16x4_t vw4 = vdup_n_s16(w4);
+  const int16x4_t vnw4 = vdup_n_s16((int16_t)-w4);
 
   // stage 1-2
   int16x4_t x2[8];
-  butterfly_s16_s32_x4_0332_neon(cospi32, input[4], input[3], &x2[2], &x2[3]);
-  butterfly_s16_s32_x4_0112_neon(cospi32, input[2], input[5], &x2[7], &x2[6]);
+  butterfly_cospi32_x4_0332_neon(vw4, vnw4, input[4], input[3], &x2[2], &x2[3]);
+  butterfly_cospi32_x4_0112_neon(vw4, input[2], input[5], &x2[7], &x2[6]);
 
   // stage 3
   int16x4_t x3[8];
@@ -398,6 +434,7 @@ static AOM_FORCE_INLINE void fadst4x8_neon(const int16x4_t *input,
   x3[7] = vqsub_s16(input[6], x2[7]);
 
   // stage 4
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   int16x4_t x4[8];
   butterfly_s16_s32_x4_0112_neon(cospi16, x3[4], x3[5], &x4[4], &x4[5]);
   butterfly_s16_s32_x4_0112_neon(cospi16, x3[7], x3[6], &x4[6], &x4[7]);
@@ -414,6 +451,12 @@ static AOM_FORCE_INLINE void fadst4x8_neon(const int16x4_t *input,
   x5[7] = vqadd_s16(x3[3], x4[7]);
 
   // stage 6-7
+  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
+  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
+  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
+  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
+  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
+  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
   butterfly_s16_s32_x4_0112_neon(cospi4, x5[0], x5[1], &output[7], &output[0]);
   butterfly_s16_s32_x4_0112_neon(cospi20, x5[2], x5[3], &output[5], &output[2]);
   butterfly_s16_s32_x4_1003_neon(cospi28, x5[4], x5[5], &output[3], &output[4]);
@@ -477,27 +520,21 @@ static AOM_FORCE_INLINE void fdct4x4_neon(const int16x4_t *input,
                                           int16x4_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
   const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
+  const int16x4_t vw4 = vdup_n_s16(cospi32_x4_val(cos_bit));
 
   int16x4_t in12a = vadd_s16(input[1], input[2]);
   int16x4_t in12s = vsub_s16(input[1], input[2]);
   int16x4_t in03a = vadd_s16(input[0], input[3]);
   int16x4_t in03s = vsub_s16(input[0], input[3]);
 
-  int32x4_t u0ad1 = vmull_n_s16(in12a, cospi[4 * 0]);
-  int32x4_t u0ad2 = vmull_n_s16(in03a, cospi[4 * 0]);
+  int32x4_t u2 = vmull_lane_s16(in12s, cospi16, 1);
+  u2 = vmlal_lane_s16(u2, in03s, cospi16, 0);
+  int32x4_t u3 = vmull_lane_s16(in03s, cospi16, 1);
+  u3 = vmlsl_lane_s16(u3, in12s, cospi16, 0);
 
-  int32x4_t u[4];
-  u[0] = vaddq_s32(u0ad1, u0ad2);
-  u[1] = vsubq_s32(u0ad2, u0ad1);
-  u[2] = vmull_lane_s16(in12s, cospi16, 1);
-  u[2] = vmlal_lane_s16(u[2], in03s, cospi16, 0);
-  u[3] = vmull_lane_s16(in03s, cospi16, 1);
-  u[3] = vmlsl_lane_s16(u[3], in12s, cospi16, 0);
-
-  output[0] = vrshrn_n_s32(u[0], TXFM_COS_BIT_MAX);
-  output[1] = vrshrn_n_s32(u[2], TXFM_COS_BIT_MAX);
-  output[2] = vrshrn_n_s32(u[1], TXFM_COS_BIT_MAX);
-  output[3] = vrshrn_n_s32(u[3], TXFM_COS_BIT_MAX);
+  butterfly_cospi32_x4_0112_neon(vw4, in03a, in12a, &output[0], &output[2]);
+  output[1] = vrshrn_n_s32(u2, TXFM_COS_BIT_MAX);
+  output[3] = vrshrn_n_s32(u3, TXFM_COS_BIT_MAX);
 }
 
 // Butterfly pre-processing:
@@ -611,11 +648,8 @@ static AOM_FORCE_INLINE void butterfly_dct_post_s32_x4(const int32x4_t *in0,
 static AOM_FORCE_INLINE void fdct8x4_neon(const int16x8_t *input,
                                           int16x8_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
+  const int16x8_t vw4 = vdupq_n_s16(cospi32_x4_val(cos_bit));
 
   // stage 1
   int16x8_t x1[4];
@@ -623,7 +657,7 @@ static AOM_FORCE_INLINE void fdct8x4_neon(const int16x8_t *input,
 
   // stage 2
   int16x8_t x2[4];
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[0], x1[1], &x2[0], &x2[1]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[0], x1[1], &x2[0], &x2[1]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x1[3], x1[2], &x2[2], &x2[3]);
 
   // stage 3
@@ -636,14 +670,7 @@ static AOM_FORCE_INLINE void fdct8x4_neon(const int16x8_t *input,
 static AOM_FORCE_INLINE void fdct4x8_neon(const int16x4_t *input,
                                           int16x4_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
-  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
+  const int16x4_t vw4 = vdup_n_s16(cospi32_x4_val(cos_bit));
 
   // stage 1
   int16x4_t x1[8];
@@ -652,30 +679,28 @@ static AOM_FORCE_INLINE void fdct4x8_neon(const int16x4_t *input,
   // stage 2
   int16x4_t x2[8];
   butterfly_dct_pre_s16_x4(x1, x2, 4);
-  butterfly_s16_s32_x4_0112_neon(cospi32, x1[6], x1[5], &x2[6], &x2[5]);
+  butterfly_cospi32_x4_0112_neon(vw4, x1[6], x1[5], &x2[6], &x2[5]);
 
   // stage 3
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   int16x4_t x3[8];
-  butterfly_s16_s32_x4_0112_neon(cospi32, x2[0], x2[1], &output[0], &output[4]);
+  butterfly_cospi32_x4_0112_neon(vw4, x2[0], x2[1], &output[0], &output[4]);
   butterfly_s16_s32_x4_0112_neon(cospi16, x2[3], x2[2], &output[2], &output[6]);
   butterfly_dct_post_s16_x4(x1 + 4, x2 + 4, x3 + 4, 4);
 
   // stage 4-5
+  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
+  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
+  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   butterfly_s16_s32_x4_0112_neon(cospi8, x3[7], x3[4], &output[1], &output[7]);
   butterfly_s16_s32_x4_1003_neon(cospi24, x3[6], x3[5], &output[5], &output[3]);
 }
 
-static AOM_FORCE_INLINE void fdct8x8_neon(const int16x8_t *input,
-                                          int16x8_t *output, int cos_bit) {
+static AOM_FORCE_INLINE void fdct8x8_impl_neon(const int16x8_t *input,
+                                               int16x8_t *output, int cos_bit,
+                                               int safe_s3_cospi32) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
-  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
+  const int16x8_t vw4 = vdupq_n_s16(cospi32_x4_val(cos_bit));
 
   // stage 1
   int16x8_t x1[8];
@@ -684,36 +709,46 @@ static AOM_FORCE_INLINE void fdct8x8_neon(const int16x8_t *input,
   // stage 2
   int16x8_t x2[8];
   butterfly_dct_pre_s16_x8(x1, x2, 4);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[6], x1[5], &x2[6], &x2[5]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[6], x1[5], &x2[6], &x2[5]);
 
   // stage 3
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   int16x8_t x3[8];
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[0], x2[1], &output[0], &output[4]);
+  if (safe_s3_cospi32) {
+    butterfly_cospi32_x8_0112_neon(vw4, x2[0], x2[1], &output[0], &output[4]);
+  } else {
+    const int16x4_t cospi32 = vld1_s16(&cospi[4 * 0]);
+    butterfly_s16_s32_x8_0112_neon(cospi32, x2[0], x2[1], &output[0],
+                                   &output[4]);
+  }
   butterfly_s16_s32_x8_0112_neon(cospi16, x2[3], x2[2], &output[2], &output[6]);
   butterfly_dct_post_s16_x8(x1 + 4, x2 + 4, x3 + 4, 4);
 
   // stage 4-5
+  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
+  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
+  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   butterfly_s16_s32_x8_0112_neon(cospi8, x3[7], x3[4], &output[1], &output[7]);
   butterfly_s16_s32_x8_1003_neon(cospi24, x3[6], x3[5], &output[5], &output[3]);
+}
+
+static AOM_FORCE_INLINE void fdct8x8_neon(const int16x8_t *input,
+                                          int16x8_t *output, int cos_bit) {
+  fdct8x8_impl_neon(input, output, cos_bit, 0);
+}
+
+// Callers must satisfy 8 * max|input| <= INT16_MAX (e.g., |input| <= 1020
+// on col passes and <= 2885 on TX_8X16 row rect after right-shift by 2).
+static AOM_FORCE_INLINE void fdct8x8_safe_s16_neon(const int16x8_t *input,
+                                                   int16x8_t *output,
+                                                   int cos_bit) {
+  fdct8x8_impl_neon(input, output, cos_bit, 1);
 }
 
 static AOM_FORCE_INLINE void fdct4x16_neon(const int16x4_t *input,
                                            int16x4_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
-  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
-  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
-  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
-  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
-  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
-  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
-  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
+  const int16x4_t vw4 = vdup_n_s16(cospi32_x4_val(cos_bit));
 
   // stage 1
   int16x4_t x1[16];
@@ -722,18 +757,19 @@ static AOM_FORCE_INLINE void fdct4x16_neon(const int16x4_t *input,
   // stage 2
   int16x4_t x2[16];
   butterfly_dct_pre_s16_x4(x1, x2, 8);
-  butterfly_s16_s32_x4_0112_neon(cospi32, x1[13], x1[10], &x2[13], &x2[10]);
-  butterfly_s16_s32_x4_0112_neon(cospi32, x1[12], x1[11], &x2[12], &x2[11]);
+  butterfly_cospi32_x4_0112_neon(vw4, x1[13], x1[10], &x2[13], &x2[10]);
+  butterfly_cospi32_x4_0112_neon(vw4, x1[12], x1[11], &x2[12], &x2[11]);
 
   // stage 3
   int16x4_t x3[16];
   butterfly_dct_pre_s16_x4(x2, x3, 4);
-  butterfly_s16_s32_x4_0112_neon(cospi32, x2[6], x2[5], &x3[6], &x3[5]);
+  butterfly_cospi32_x4_0112_neon(vw4, x2[6], x2[5], &x3[6], &x3[5]);
   butterfly_dct_post_s16_x4(x1 + 8, x2 + 8, x3 + 8, 8);
 
   // stage 4
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   int16x4_t x4[16];
-  butterfly_s16_s32_x4_0112_neon(cospi32, x3[0], x3[1], &output[0], &output[8]);
+  butterfly_cospi32_x4_0112_neon(vw4, x3[0], x3[1], &output[0], &output[8]);
   butterfly_s16_s32_x4_0112_neon(cospi16, x3[3], x3[2], &output[4],
                                  &output[12]);
   butterfly_dct_post_s16_x4(x2 + 4, x3 + 4, x4 + 4, 4);
@@ -741,6 +777,9 @@ static AOM_FORCE_INLINE void fdct4x16_neon(const int16x4_t *input,
   butterfly_s16_s32_x4_1223_neon(cospi16, x3[13], x3[10], &x4[13], &x4[10]);
 
   // stage 5
+  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
+  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
+  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   int16x4_t x5[16];
   butterfly_s16_s32_x4_0112_neon(cospi8, x4[7], x4[4], &output[2], &output[14]);
   butterfly_s16_s32_x4_1003_neon(cospi24, x4[6], x4[5], &output[10],
@@ -749,6 +788,12 @@ static AOM_FORCE_INLINE void fdct4x16_neon(const int16x4_t *input,
   butterfly_dct_post_s16_x4(x3 + 12, x4 + 12, x5 + 12, 4);
 
   // stage 6-7
+  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
+  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
+  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
+  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
+  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
+  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
   butterfly_s16_s32_x4_0112_neon(cospi4, x5[15], x5[8], &output[1],
                                  &output[15]);
   butterfly_s16_s32_x4_1003_neon(cospi28, x5[14], x5[9], &output[9],
@@ -759,43 +804,38 @@ static AOM_FORCE_INLINE void fdct4x16_neon(const int16x4_t *input,
                                  &output[3]);
 }
 
-static AOM_FORCE_INLINE void fdct8x16_neon(const int16x8_t *input,
-                                           int16x8_t *output, int cos_bit) {
+static AOM_FORCE_INLINE void fdct8x16_impl_neon(const int16x8_t *input,
+                                                int16x8_t *output, int cos_bit,
+                                                int safe_s4_cospi32) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
-  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
-  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
-  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
-  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
-  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
-  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
-  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
 
   // stage 1
   int16x8_t x1[16];
   butterfly_dct_pre_s16_x8(input, x1, 16);
 
   // stage 2
+  const int16x8_t vw4 = vdupq_n_s16(cospi32_x4_val(cos_bit));
   int16x8_t x2[16];
   butterfly_dct_pre_s16_x8(x1, x2, 8);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[13], x1[10], &x2[13], &x2[10]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[12], x1[11], &x2[12], &x2[11]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[13], x1[10], &x2[13], &x2[10]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[12], x1[11], &x2[12], &x2[11]);
 
   // stage 3
   int16x8_t x3[16];
   butterfly_dct_pre_s16_x8(x2, x3, 4);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[6], x2[5], &x3[6], &x3[5]);
+  butterfly_cospi32_x8_0112_neon(vw4, x2[6], x2[5], &x3[6], &x3[5]);
   butterfly_dct_post_s16_x8(x1 + 8, x2 + 8, x3 + 8, 8);
 
   // stage 4
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   int16x8_t x4[16];
-  butterfly_s16_s32_x8_0112_neon(cospi32, x3[0], x3[1], &output[0], &output[8]);
+  if (safe_s4_cospi32) {
+    butterfly_cospi32_x8_0112_neon(vw4, x3[0], x3[1], &output[0], &output[8]);
+  } else {
+    const int16x4_t cospi32 = vld1_s16(&cospi[4 * 0]);
+    butterfly_s16_s32_x8_0112_neon(cospi32, x3[0], x3[1], &output[0],
+                                   &output[8]);
+  }
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[3], x3[2], &output[4],
                                  &output[12]);
   butterfly_dct_post_s16_x8(x2 + 4, x3 + 4, x4 + 4, 4);
@@ -803,6 +843,9 @@ static AOM_FORCE_INLINE void fdct8x16_neon(const int16x8_t *input,
   butterfly_s16_s32_x8_1223_neon(cospi16, x3[13], x3[10], &x4[13], &x4[10]);
 
   // stage 5
+  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
+  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
+  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   int16x8_t x5[16];
   butterfly_s16_s32_x8_0112_neon(cospi8, x4[7], x4[4], &output[2], &output[14]);
   butterfly_s16_s32_x8_1003_neon(cospi24, x4[6], x4[5], &output[10],
@@ -811,6 +854,12 @@ static AOM_FORCE_INLINE void fdct8x16_neon(const int16x8_t *input,
   butterfly_dct_post_s16_x8(x3 + 12, x4 + 12, x5 + 12, 4);
 
   // stage 6-7
+  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
+  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
+  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
+  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
+  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
+  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
   butterfly_s16_s32_x8_0112_neon(cospi4, x5[15], x5[8], &output[1],
                                  &output[15]);
   butterfly_s16_s32_x8_1003_neon(cospi28, x5[14], x5[9], &output[9],
@@ -821,59 +870,47 @@ static AOM_FORCE_INLINE void fdct8x16_neon(const int16x8_t *input,
                                  &output[3]);
 }
 
-static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
+static AOM_FORCE_INLINE void fdct8x16_neon(const int16x8_t *input,
                                            int16x8_t *output, int cos_bit) {
+  fdct8x16_impl_neon(input, output, cos_bit, 0);
+}
+
+static AOM_FORCE_INLINE void fdct8x16_safe_s16_neon(const int16x8_t *input,
+                                                    int16x8_t *output,
+                                                    int cos_bit) {
+  fdct8x16_impl_neon(input, output, cos_bit, 1);
+}
+
+static AOM_FORCE_INLINE void fdct8x32_impl_neon(const int16x8_t *input,
+                                                int16x8_t *output, int cos_bit,
+                                                int safe_s5_cospi32) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
-  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
-  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
-  const int16x8_t cospi2_6 = vld1q_s16(&cospi[4 * 8]);
-  const int16x8_t cospi10_14 = vld1q_s16(&cospi[4 * 10]);
-  const int16x8_t cospi18_22 = vld1q_s16(&cospi[4 * 12]);
-  const int16x8_t cospi26_30 = vld1q_s16(&cospi[4 * 14]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
-  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
-  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
-  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
-  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
-  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
-  const int16x4_t cospi2 = vget_low_s16(cospi2_6);
-  const int16x4_t cospi6 = vget_high_s16(cospi2_6);
-  const int16x4_t cospi10 = vget_low_s16(cospi10_14);
-  const int16x4_t cospi14 = vget_high_s16(cospi10_14);
-  const int16x4_t cospi18 = vget_low_s16(cospi18_22);
-  const int16x4_t cospi22 = vget_high_s16(cospi18_22);
-  const int16x4_t cospi26 = vget_low_s16(cospi26_30);
-  const int16x4_t cospi30 = vget_high_s16(cospi26_30);
 
   // stage 1
   int16x8_t x1[32];
   butterfly_dct_pre_s16_x8(input, x1, 32);
 
   // stage 2
+  const int16x8_t vw4 = vdupq_n_s16(cospi32_x4_val(cos_bit));
   int16x8_t x2[32];
   butterfly_dct_pre_s16_x8(x1, x2, 16);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[27], x1[20], &x2[27], &x2[20]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[26], x1[21], &x2[26], &x2[21]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[25], x1[22], &x2[25], &x2[22]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[24], x1[23], &x2[24], &x2[23]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[27], x1[20], &x2[27], &x2[20]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[26], x1[21], &x2[26], &x2[21]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[25], x1[22], &x2[25], &x2[22]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[24], x1[23], &x2[24], &x2[23]);
 
   // stage 3
   int16x8_t x3[32];
   butterfly_dct_pre_s16_x8(x2, x3, 8);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[13], x2[10], &x3[13], &x3[10]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[12], x2[11], &x3[12], &x3[11]);
+  butterfly_cospi32_x8_0112_neon(vw4, x2[13], x2[10], &x3[13], &x3[10]);
+  butterfly_cospi32_x8_0112_neon(vw4, x2[12], x2[11], &x3[12], &x3[11]);
   butterfly_dct_post_s16_x8(x1 + 16, x2 + 16, x3 + 16, 16);
 
   // stage 4
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   int16x8_t x4[32];
   butterfly_dct_pre_s16_x8(x3, x4, 4);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x3[6], x3[5], &x4[6], &x4[5]);
+  butterfly_cospi32_x8_0112_neon(vw4, x3[6], x3[5], &x4[6], &x4[5]);
   butterfly_dct_post_s16_x8(x2 + 8, x3 + 8, x4 + 8, 8);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[29], x3[18], &x4[29], &x4[18]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[28], x3[19], &x4[28], &x4[19]);
@@ -882,8 +919,13 @@ static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
 
   // stage 5
   int16x8_t x5[32];
-  butterfly_s16_s32_x8_0112_neon(cospi32, x4[0], x4[1], &output[0],
-                                 &output[16]);
+  if (safe_s5_cospi32) {
+    butterfly_cospi32_x8_0112_neon(vw4, x4[0], x4[1], &output[0], &output[16]);
+  } else {
+    const int16x4_t cospi32 = vld1_s16(&cospi[4 * 0]);
+    butterfly_s16_s32_x8_0112_neon(cospi32, x4[0], x4[1], &output[0],
+                                   &output[16]);
+  }
   butterfly_s16_s32_x8_0112_neon(cospi16, x4[3], x4[2], &output[8],
                                  &output[24]);
   butterfly_dct_post_s16_x8(x3 + 4, x4 + 4, x5 + 4, 4);
@@ -893,6 +935,9 @@ static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
   butterfly_dct_post_s16_x8(x3 + 24, x4 + 24, x5 + 24, 8);
 
   // stage 6
+  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
+  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
+  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   int16x8_t x6[32];
   butterfly_s16_s32_x8_0112_neon(cospi8, x5[7], x5[4], &output[4], &output[28]);
   butterfly_s16_s32_x8_1003_neon(cospi24, x5[6], x5[5], &output[20],
@@ -905,6 +950,12 @@ static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
   butterfly_s16_s32_x8_0332_neon(cospi24, x5[25], x5[22], &x6[25], &x6[22]);
 
   // stage 7
+  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
+  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
+  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
+  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
+  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
+  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
   int16x8_t x7[32];
   butterfly_s16_s32_x8_0112_neon(cospi4, x6[15], x6[8], &output[2],
                                  &output[30]);
@@ -919,6 +970,18 @@ static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
   butterfly_dct_post_s16_x8(x5 + 24, x6 + 24, x7 + 24, 4);
   butterfly_dct_post_s16_x8(x5 + 28, x6 + 28, x7 + 28, 4);
 
+  const int16x8_t cospi2_6 = vld1q_s16(&cospi[4 * 8]);
+  const int16x8_t cospi10_14 = vld1q_s16(&cospi[4 * 10]);
+  const int16x8_t cospi18_22 = vld1q_s16(&cospi[4 * 12]);
+  const int16x8_t cospi26_30 = vld1q_s16(&cospi[4 * 14]);
+  const int16x4_t cospi2 = vget_low_s16(cospi2_6);
+  const int16x4_t cospi6 = vget_high_s16(cospi2_6);
+  const int16x4_t cospi10 = vget_low_s16(cospi10_14);
+  const int16x4_t cospi14 = vget_high_s16(cospi10_14);
+  const int16x4_t cospi18 = vget_low_s16(cospi18_22);
+  const int16x4_t cospi22 = vget_high_s16(cospi18_22);
+  const int16x4_t cospi26 = vget_low_s16(cospi26_30);
+  const int16x4_t cospi30 = vget_high_s16(cospi26_30);
   butterfly_s16_s32_x8_0112_neon(cospi2, x7[31], x7[16], &output[1],
                                  &output[31]);
   butterfly_s16_s32_x8_1003_neon(cospi30, x7[30], x7[17], &output[17],
@@ -937,75 +1000,38 @@ static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
                                  &output[3]);
 }
 
-static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
+static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
                                            int16x8_t *output, int cos_bit) {
+  fdct8x32_impl_neon(input, output, cos_bit, 0);
+}
+
+static AOM_FORCE_INLINE void fdct8x32_safe_s16_neon(const int16x8_t *input,
+                                                    int16x8_t *output,
+                                                    int cos_bit) {
+  fdct8x32_impl_neon(input, output, cos_bit, 1);
+}
+
+static AOM_FORCE_INLINE void fdct8x64_impl_neon(const int16x8_t *input,
+                                                int16x8_t *output, int cos_bit,
+                                                int safe_s6_cospi32) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
-  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
-  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
-  const int16x8_t cospi2_6 = vld1q_s16(&cospi[4 * 8]);
-  const int16x8_t cospi10_14 = vld1q_s16(&cospi[4 * 10]);
-  const int16x8_t cospi18_22 = vld1q_s16(&cospi[4 * 12]);
-  const int16x8_t cospi26_30 = vld1q_s16(&cospi[4 * 14]);
-  const int16x8_t cospi1_3 = vld1q_s16(&cospi[4 * 16]);
-  const int16x8_t cospi5_7 = vld1q_s16(&cospi[4 * 18]);
-  const int16x8_t cospi9_11 = vld1q_s16(&cospi[4 * 20]);
-  const int16x8_t cospi13_15 = vld1q_s16(&cospi[4 * 22]);
-  const int16x8_t cospi17_19 = vld1q_s16(&cospi[4 * 24]);
-  const int16x8_t cospi21_23 = vld1q_s16(&cospi[4 * 26]);
-  const int16x8_t cospi25_27 = vld1q_s16(&cospi[4 * 28]);
-  const int16x8_t cospi29_31 = vld1q_s16(&cospi[4 * 30]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
-  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
-  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
-  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
-  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
-  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
-  const int16x4_t cospi2 = vget_low_s16(cospi2_6);
-  const int16x4_t cospi6 = vget_high_s16(cospi2_6);
-  const int16x4_t cospi10 = vget_low_s16(cospi10_14);
-  const int16x4_t cospi14 = vget_high_s16(cospi10_14);
-  const int16x4_t cospi18 = vget_low_s16(cospi18_22);
-  const int16x4_t cospi22 = vget_high_s16(cospi18_22);
-  const int16x4_t cospi26 = vget_low_s16(cospi26_30);
-  const int16x4_t cospi30 = vget_high_s16(cospi26_30);
-  const int16x4_t cospi1 = vget_low_s16(cospi1_3);
-  const int16x4_t cospi3 = vget_high_s16(cospi1_3);
-  const int16x4_t cospi5 = vget_low_s16(cospi5_7);
-  const int16x4_t cospi7 = vget_high_s16(cospi5_7);
-  const int16x4_t cospi9 = vget_low_s16(cospi9_11);
-  const int16x4_t cospi11 = vget_high_s16(cospi9_11);
-  const int16x4_t cospi13 = vget_low_s16(cospi13_15);
-  const int16x4_t cospi15 = vget_high_s16(cospi13_15);
-  const int16x4_t cospi17 = vget_low_s16(cospi17_19);
-  const int16x4_t cospi19 = vget_high_s16(cospi17_19);
-  const int16x4_t cospi21 = vget_low_s16(cospi21_23);
-  const int16x4_t cospi23 = vget_high_s16(cospi21_23);
-  const int16x4_t cospi25 = vget_low_s16(cospi25_27);
-  const int16x4_t cospi27 = vget_high_s16(cospi25_27);
-  const int16x4_t cospi29 = vget_low_s16(cospi29_31);
-  const int16x4_t cospi31 = vget_high_s16(cospi29_31);
 
   // stage 1
   int16x8_t x1[64];
   butterfly_dct_pre_s16_x8(input, x1, 64);
 
   // stage 2
+  const int16x8_t vw4 = vdupq_n_s16(cospi32_x4_val(cos_bit));
   int16x8_t x2[64];
   butterfly_dct_pre_s16_x8(x1, x2, 32);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[55], x1[40], &x2[55], &x2[40]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[54], x1[41], &x2[54], &x2[41]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[53], x1[42], &x2[53], &x2[42]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[52], x1[43], &x2[52], &x2[43]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[51], x1[44], &x2[51], &x2[44]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[50], x1[45], &x2[50], &x2[45]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[49], x1[46], &x2[49], &x2[46]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x1[48], x1[47], &x2[48], &x2[47]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[55], x1[40], &x2[55], &x2[40]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[54], x1[41], &x2[54], &x2[41]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[53], x1[42], &x2[53], &x2[42]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[52], x1[43], &x2[52], &x2[43]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[51], x1[44], &x2[51], &x2[44]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[50], x1[45], &x2[50], &x2[45]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[49], x1[46], &x2[49], &x2[46]);
+  butterfly_cospi32_x8_0112_neon(vw4, x1[48], x1[47], &x2[48], &x2[47]);
 
   // stage 3
   int16x8_t x3[64];
@@ -1014,10 +1040,10 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   x3[17] = x2[17];
   x3[18] = x2[18];
   x3[19] = x2[19];
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[27], x2[20], &x3[27], &x3[20]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[26], x2[21], &x3[26], &x3[21]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[25], x2[22], &x3[25], &x3[22]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x2[24], x2[23], &x3[24], &x3[23]);
+  butterfly_cospi32_x8_0112_neon(vw4, x2[27], x2[20], &x3[27], &x3[20]);
+  butterfly_cospi32_x8_0112_neon(vw4, x2[26], x2[21], &x3[26], &x3[21]);
+  butterfly_cospi32_x8_0112_neon(vw4, x2[25], x2[22], &x3[25], &x3[22]);
+  butterfly_cospi32_x8_0112_neon(vw4, x2[24], x2[23], &x3[24], &x3[23]);
   x3[28] = x2[28];
   x3[29] = x2[29];
   x3[30] = x2[30];
@@ -1025,10 +1051,11 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   butterfly_dct_post_s16_x8(x1 + 32, x2 + 32, x3 + 32, 32);
 
   // stage 4
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   int16x8_t x4[64];
   butterfly_dct_pre_s16_x8(x3, x4, 8);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x3[13], x3[10], &x4[13], &x4[10]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x3[12], x3[11], &x4[12], &x4[11]);
+  butterfly_cospi32_x8_0112_neon(vw4, x3[13], x3[10], &x4[13], &x4[10]);
+  butterfly_cospi32_x8_0112_neon(vw4, x3[12], x3[11], &x4[12], &x4[11]);
   butterfly_dct_post_s16_x8(x3 + 16, x3 + 16, x4 + 16, 16);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[59], x3[36], &x4[59], &x4[36]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[58], x3[37], &x4[58], &x4[37]);
@@ -1042,7 +1069,7 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   // stage 5
   int16x8_t x5[64];
   butterfly_dct_pre_s16_x8(x4, x5, 4);
-  butterfly_s16_s32_x8_0112_neon(cospi32, x4[6], x4[5], &x5[6], &x5[5]);
+  butterfly_cospi32_x8_0112_neon(vw4, x4[6], x4[5], &x5[6], &x5[5]);
   butterfly_dct_post_s16_x8(x3 + 8, x4 + 8, x5 + 8, 8);
   butterfly_s16_s32_x8_0112_neon(cospi16, x4[29], x4[18], &x5[29], &x5[18]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x4[28], x4[19], &x5[28], &x5[19]);
@@ -1052,8 +1079,16 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   butterfly_dct_post_s16_x8(x3 + 48, x4 + 48, x5 + 48, 16);
 
   // stage 6
+  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
+  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
+  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   int16x8_t x6[64];
-  butterfly_s16_s32_x8_0112_neon(cospi32, x5[1], x5[0], &x6[0], &x6[1]);
+  if (safe_s6_cospi32) {
+    butterfly_cospi32_x8_0112_neon(vw4, x5[1], x5[0], &x6[0], &x6[1]);
+  } else {
+    const int16x4_t cospi32 = vld1_s16(&cospi[4 * 0]);
+    butterfly_s16_s32_x8_0112_neon(cospi32, x5[1], x5[0], &x6[0], &x6[1]);
+  }
   butterfly_s16_s32_x8_0112_neon(cospi16, x5[3], x5[2], &x6[2], &x6[3]);
   butterfly_dct_post_s16_x8(x4 + 4, x5 + 4, x6 + 4, 4);
   butterfly_s16_s32_x8_0112_neon(cospi16, x5[14], x5[9], &x6[14], &x6[9]);
@@ -1085,6 +1120,12 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   butterfly_dct_post_s16_x8(x5 + 56, x6 + 56, x7 + 56, 8);
 
   // stage 8
+  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
+  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
+  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
+  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
+  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
+  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
   int16x8_t x8[64];
   butterfly_s16_s32_x8_0112_neon(cospi4, x7[15], x7[8], &x8[8], &x8[15]);
   butterfly_s16_s32_x8_1003_neon(cospi28, x7[14], x7[9], &x8[9], &x8[14]);
@@ -1104,6 +1145,18 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   butterfly_s16_s32_x8_0332_neon(cospi12, x7[49], x7[46], &x8[49], &x8[46]);
 
   // stage 9
+  const int16x8_t cospi2_6 = vld1q_s16(&cospi[4 * 8]);
+  const int16x8_t cospi10_14 = vld1q_s16(&cospi[4 * 10]);
+  const int16x8_t cospi18_22 = vld1q_s16(&cospi[4 * 12]);
+  const int16x8_t cospi26_30 = vld1q_s16(&cospi[4 * 14]);
+  const int16x4_t cospi2 = vget_low_s16(cospi2_6);
+  const int16x4_t cospi6 = vget_high_s16(cospi2_6);
+  const int16x4_t cospi10 = vget_low_s16(cospi10_14);
+  const int16x4_t cospi14 = vget_high_s16(cospi10_14);
+  const int16x4_t cospi18 = vget_low_s16(cospi18_22);
+  const int16x4_t cospi22 = vget_high_s16(cospi18_22);
+  const int16x4_t cospi26 = vget_low_s16(cospi26_30);
+  const int16x4_t cospi30 = vget_high_s16(cospi26_30);
   int16x8_t x9[64];
   butterfly_s16_s32_x8_0112_neon(cospi2, x8[31], x8[16], &x9[16], &x9[31]);
   butterfly_s16_s32_x8_1003_neon(cospi30, x8[30], x8[17], &x9[17], &x9[30]);
@@ -1123,6 +1176,30 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   butterfly_dct_post_s16_x8(x7 + 60, x8 + 60, x9 + 60, 4);
 
   // stage 10
+  const int16x8_t cospi1_3 = vld1q_s16(&cospi[4 * 16]);
+  const int16x8_t cospi5_7 = vld1q_s16(&cospi[4 * 18]);
+  const int16x8_t cospi9_11 = vld1q_s16(&cospi[4 * 20]);
+  const int16x8_t cospi13_15 = vld1q_s16(&cospi[4 * 22]);
+  const int16x8_t cospi17_19 = vld1q_s16(&cospi[4 * 24]);
+  const int16x8_t cospi21_23 = vld1q_s16(&cospi[4 * 26]);
+  const int16x8_t cospi25_27 = vld1q_s16(&cospi[4 * 28]);
+  const int16x8_t cospi29_31 = vld1q_s16(&cospi[4 * 30]);
+  const int16x4_t cospi1 = vget_low_s16(cospi1_3);
+  const int16x4_t cospi3 = vget_high_s16(cospi1_3);
+  const int16x4_t cospi5 = vget_low_s16(cospi5_7);
+  const int16x4_t cospi7 = vget_high_s16(cospi5_7);
+  const int16x4_t cospi9 = vget_low_s16(cospi9_11);
+  const int16x4_t cospi11 = vget_high_s16(cospi9_11);
+  const int16x4_t cospi13 = vget_low_s16(cospi13_15);
+  const int16x4_t cospi15 = vget_high_s16(cospi13_15);
+  const int16x4_t cospi17 = vget_low_s16(cospi17_19);
+  const int16x4_t cospi19 = vget_high_s16(cospi17_19);
+  const int16x4_t cospi21 = vget_low_s16(cospi21_23);
+  const int16x4_t cospi23 = vget_high_s16(cospi21_23);
+  const int16x4_t cospi25 = vget_low_s16(cospi25_27);
+  const int16x4_t cospi27 = vget_high_s16(cospi25_27);
+  const int16x4_t cospi29 = vget_low_s16(cospi29_31);
+  const int16x4_t cospi31 = vget_high_s16(cospi29_31);
   butterfly_s16_s32_x8_0112_neon(cospi1, x9[63], x9[32], &output[1],
                                  &output[63]);
   butterfly_s16_s32_x8_1003_neon(cospi31, x9[62], x9[33], &output[33],
@@ -1190,25 +1267,28 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   output[62] = x9[31];
 }
 
+static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
+                                           int16x8_t *output, int cos_bit) {
+  fdct8x64_impl_neon(input, output, cos_bit, 0);
+}
+
+static AOM_FORCE_INLINE void fdct8x64_safe_s16_neon(const int16x8_t *input,
+                                                    int16x8_t *output,
+                                                    int cos_bit) {
+  fdct8x64_impl_neon(input, output, cos_bit, 1);
+}
+
 static AOM_FORCE_INLINE void fadst8x8_neon(const int16x8_t *input,
                                            int16x8_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
-  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
-  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
-  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
-  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
+  const int16_t w4 = cospi32_x4_val(cos_bit);
+  const int16x8_t vw4 = vdupq_n_s16(w4);
+  const int16x8_t vnw4 = vdupq_n_s16((int16_t)-w4);
 
   // stage 2
   int16x8_t x2[8];
-  butterfly_s16_s32_x8_0332_neon(cospi32, input[4], input[3], &x2[2], &x2[3]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, input[2], input[5], &x2[7], &x2[6]);
+  butterfly_cospi32_x8_0332_neon(vw4, vnw4, input[4], input[3], &x2[2], &x2[3]);
+  butterfly_cospi32_x8_0112_neon(vw4, input[2], input[5], &x2[7], &x2[6]);
 
   // stage 3
   int16x8_t x3[8];
@@ -1222,6 +1302,7 @@ static AOM_FORCE_INLINE void fadst8x8_neon(const int16x8_t *input,
   x3[7] = vqsubq_s16(input[6], x2[7]);
 
   // stage 4
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[4], x3[5], &x3[4], &x3[5]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[7], x3[6], &x3[6], &x3[7]);
 
@@ -1237,6 +1318,12 @@ static AOM_FORCE_INLINE void fadst8x8_neon(const int16x8_t *input,
   x5[7] = vqaddq_s16(x3[3], x3[7]);
 
   // stage 6
+  const int16x8_t cospi4_12 = vld1q_s16(&cospi[4 * 4]);
+  const int16x8_t cospi20_28 = vld1q_s16(&cospi[4 * 6]);
+  const int16x4_t cospi4 = vget_low_s16(cospi4_12);
+  const int16x4_t cospi12 = vget_high_s16(cospi4_12);
+  const int16x4_t cospi20 = vget_low_s16(cospi20_28);
+  const int16x4_t cospi28 = vget_high_s16(cospi20_28);
   butterfly_s16_s32_x8_0112_neon(cospi4, x5[0], x5[1], &output[7], &output[0]);
   butterfly_s16_s32_x8_0112_neon(cospi20, x5[2], x5[3], &output[5], &output[2]);
   butterfly_s16_s32_x8_1003_neon(cospi28, x5[4], x5[5], &output[3], &output[4]);
@@ -1246,16 +1333,17 @@ static AOM_FORCE_INLINE void fadst8x8_neon(const int16x8_t *input,
 static AOM_FORCE_INLINE void fadst4x16_neon(const int16x4_t *input,
                                             int16x4_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
+  const int16_t w4 = cospi32_x4_val(cos_bit);
+  const int16x4_t vw4 = vdup_n_s16(w4);
+  const int16x4_t vnw4 = vdup_n_s16((int16_t)-w4);
 
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
   const int16x8_t cospi2_6 = vld1q_s16(&cospi[4 * 8]);
   const int16x8_t cospi10_14 = vld1q_s16(&cospi[4 * 10]);
   const int16x8_t cospi18_22 = vld1q_s16(&cospi[4 * 12]);
   const int16x8_t cospi26_30 = vld1q_s16(&cospi[4 * 14]);
 
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
   const int16x4_t cospi8 = vget_low_s16(cospi8_24);
   const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   const int16x4_t cospi2 = vget_low_s16(cospi2_6);
@@ -1269,10 +1357,11 @@ static AOM_FORCE_INLINE void fadst4x16_neon(const int16x4_t *input,
 
   // stage 2
   int16x4_t x2[8];
-  butterfly_s16_s32_x4_0332_neon(cospi32, input[8], input[7], &x2[0], &x2[1]);
-  butterfly_s16_s32_x4_0112_neon(cospi32, input[4], input[11], &x2[3], &x2[2]);
-  butterfly_s16_s32_x4_0112_neon(cospi32, input[6], input[9], &x2[5], &x2[4]);
-  butterfly_s16_s32_x4_0332_neon(cospi32, input[10], input[5], &x2[6], &x2[7]);
+  butterfly_cospi32_x4_0332_neon(vw4, vnw4, input[8], input[7], &x2[0], &x2[1]);
+  butterfly_cospi32_x4_0112_neon(vw4, input[4], input[11], &x2[3], &x2[2]);
+  butterfly_cospi32_x4_0112_neon(vw4, input[6], input[9], &x2[5], &x2[4]);
+  butterfly_cospi32_x4_0332_neon(vw4, vnw4, input[10], input[5], &x2[6],
+                                 &x2[7]);
 
   // stage 3
   int16x4_t x3[16];
@@ -1362,33 +1451,17 @@ static AOM_FORCE_INLINE void fadst4x16_neon(const int16x4_t *input,
 static AOM_FORCE_INLINE void fadst8x16_neon(const int16x8_t *input,
                                             int16x8_t *output, int cos_bit) {
   const int16_t *cospi = cospi_arr_q13(cos_bit);
-
-  const int16x8_t cospi32_16 = vld1q_s16(&cospi[4 * 0]);
-  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
-  const int16x8_t cospi2_6 = vld1q_s16(&cospi[4 * 8]);
-  const int16x8_t cospi10_14 = vld1q_s16(&cospi[4 * 10]);
-  const int16x8_t cospi18_22 = vld1q_s16(&cospi[4 * 12]);
-  const int16x8_t cospi26_30 = vld1q_s16(&cospi[4 * 14]);
-
-  const int16x4_t cospi32 = vget_low_s16(cospi32_16);
-  const int16x4_t cospi16 = vget_high_s16(cospi32_16);
-  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
-  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
-  const int16x4_t cospi2 = vget_low_s16(cospi2_6);
-  const int16x4_t cospi6 = vget_high_s16(cospi2_6);
-  const int16x4_t cospi10 = vget_low_s16(cospi10_14);
-  const int16x4_t cospi14 = vget_high_s16(cospi10_14);
-  const int16x4_t cospi18 = vget_low_s16(cospi18_22);
-  const int16x4_t cospi22 = vget_high_s16(cospi18_22);
-  const int16x4_t cospi26 = vget_low_s16(cospi26_30);
-  const int16x4_t cospi30 = vget_high_s16(cospi26_30);
+  const int16_t w4 = cospi32_x4_val(cos_bit);
+  const int16x8_t vw4 = vdupq_n_s16(w4);
+  const int16x8_t vnw4 = vdupq_n_s16((int16_t)-w4);
 
   // stage 2
   int16x8_t x2[8];
-  butterfly_s16_s32_x8_0332_neon(cospi32, input[8], input[7], &x2[0], &x2[1]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, input[4], input[11], &x2[3], &x2[2]);
-  butterfly_s16_s32_x8_0112_neon(cospi32, input[6], input[9], &x2[5], &x2[4]);
-  butterfly_s16_s32_x8_0332_neon(cospi32, input[10], input[5], &x2[6], &x2[7]);
+  butterfly_cospi32_x8_0332_neon(vw4, vnw4, input[8], input[7], &x2[0], &x2[1]);
+  butterfly_cospi32_x8_0112_neon(vw4, input[4], input[11], &x2[3], &x2[2]);
+  butterfly_cospi32_x8_0112_neon(vw4, input[6], input[9], &x2[5], &x2[4]);
+  butterfly_cospi32_x8_0332_neon(vw4, vnw4, input[10], input[5], &x2[6],
+                                 &x2[7]);
 
   // stage 3
   int16x8_t x3[16];
@@ -1410,6 +1483,7 @@ static AOM_FORCE_INLINE void fadst8x16_neon(const int16x8_t *input,
   x3[15] = vqaddq_s16(input[13], x2[7]);
 
   // stage 4
+  const int16x4_t cospi16 = vld1_s16(&cospi[4 * 1]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[4], x3[5], &x3[4], &x3[5]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[7], x3[6], &x3[6], &x3[7]);
   butterfly_s16_s32_x8_0112_neon(cospi16, x3[12], x3[13], &x3[12], &x3[13]);
@@ -1435,6 +1509,9 @@ static AOM_FORCE_INLINE void fadst8x16_neon(const int16x8_t *input,
   x5[15] = vqsubq_s16(x3[11], x3[15]);
 
   // stage 6
+  const int16x8_t cospi8_24 = vld1q_s16(&cospi[4 * 2]);
+  const int16x4_t cospi8 = vget_low_s16(cospi8_24);
+  const int16x4_t cospi24 = vget_high_s16(cospi8_24);
   butterfly_s16_s32_x8_0112_neon(cospi8, x5[8], x5[9], &x5[8], &x5[9]);
   butterfly_s16_s32_x8_1003_neon(cospi24, x5[10], x5[11], &x5[10], &x5[11]);
   butterfly_s16_s32_x8_1003_neon(cospi8, x5[13], x5[12], &x5[13], &x5[12]);
@@ -1460,6 +1537,18 @@ static AOM_FORCE_INLINE void fadst8x16_neon(const int16x8_t *input,
   x7[15] = vqaddq_s16(x5[7], x5[15]);
 
   // stage 8
+  const int16x8_t cospi2_6 = vld1q_s16(&cospi[4 * 8]);
+  const int16x8_t cospi10_14 = vld1q_s16(&cospi[4 * 10]);
+  const int16x8_t cospi18_22 = vld1q_s16(&cospi[4 * 12]);
+  const int16x8_t cospi26_30 = vld1q_s16(&cospi[4 * 14]);
+  const int16x4_t cospi2 = vget_low_s16(cospi2_6);
+  const int16x4_t cospi6 = vget_high_s16(cospi2_6);
+  const int16x4_t cospi10 = vget_low_s16(cospi10_14);
+  const int16x4_t cospi14 = vget_high_s16(cospi10_14);
+  const int16x4_t cospi18 = vget_low_s16(cospi18_22);
+  const int16x4_t cospi22 = vget_high_s16(cospi18_22);
+  const int16x4_t cospi26 = vget_low_s16(cospi26_30);
+  const int16x4_t cospi30 = vget_high_s16(cospi26_30);
   butterfly_s16_s32_x8_0112_neon(cospi2, x7[0], x7[1], &output[15], &output[0]);
   butterfly_s16_s32_x8_0112_neon(cospi10, x7[2], x7[3], &output[13],
                                  &output[2]);
@@ -1548,9 +1637,44 @@ TRANSFORM_COL(fdct4x4, 4, 4)
 TRANSFORM_COL_IMPL(fdct4x8, 4, 8)
 TRANSFORM_COL_IMPL(fdct4x16, 4, 16)
 TRANSFORM_COL_IMPL(fdct8x4, 8, 4)
-TRANSFORM_COL_IMPL(fdct8x8, 8, 8)
-TRANSFORM_COL(fdct8x16, 8, 16)
-TRANSFORM_COL(fdct8x32, 8, 32)
+
+static AOM_FORCE_INLINE void fdct8x8_col_impl_neon(const int16_t *input,
+                                                   int16x8_t *output,
+                                                   int stride, int cos_bit) {
+  int16x8_t buf0[8];
+  load_buffer_s16_x8(input, stride, buf0, 8);
+  shift_left_2_s16_x8(buf0, buf0, 8);
+  fdct8x8_safe_s16_neon(buf0, output, cos_bit);
+}
+
+static AOM_FORCE_INLINE void fdct8x16_col_impl_neon(const int16_t *input,
+                                                    int16x8_t *output,
+                                                    int stride, int cos_bit) {
+  int16x8_t buf0[16];
+  load_buffer_s16_x8(input, stride, buf0, 16);
+  shift_left_2_s16_x8(buf0, buf0, 16);
+  fdct8x16_safe_s16_neon(buf0, output, cos_bit);
+}
+
+static void fdct8x16_col_neon(const int16_t *input, int16x8_t *output,
+                              int stride, int cos_bit) {
+  fdct8x16_col_impl_neon(input, output, stride, cos_bit);
+}
+
+// Column DC sum is 32 * (255 << 2) = 32640 <= INT16_MAX for 8-bit residuals.
+static AOM_FORCE_INLINE void fdct8x32_col_impl_neon(const int16_t *input,
+                                                    int16x8_t *output,
+                                                    int stride, int cos_bit) {
+  int16x8_t buf0[32];
+  load_buffer_s16_x8(input, stride, buf0, 32);
+  shift_left_2_s16_x8(buf0, buf0, 32);
+  fdct8x32_safe_s16_neon(buf0, output, cos_bit);
+}
+
+static void fdct8x32_col_neon(const int16_t *input, int16x8_t *output,
+                              int stride, int cos_bit) {
+  fdct8x32_col_impl_neon(input, output, stride, cos_bit);
+}
 TRANSFORM_COL(fidentity4x4, 4, 4)
 TRANSFORM_COL_IMPL(fidentity4x8, 4, 8)
 TRANSFORM_COL_IMPL(fidentity4x16, 4, 16)
@@ -1613,7 +1737,17 @@ TRANSFORM_ROW_RECT_IMPL(fadst8x8, 8, 8)
 TRANSFORM_ROW_RECT(fadst8x16, 8, 16)
 TRANSFORM_ROW_RECT_IMPL(fdct4x8, 4, 8)
 TRANSFORM_ROW_RECT_IMPL(fdct8x4, 8, 4)
-TRANSFORM_ROW_RECT_IMPL(fdct8x8, 8, 8)
+
+// Used only for 8x16 rows (where col shift >> 2 keeps |input| <= 2885);
+// 8x32 rows reach DC ~46160 and stay on widening fdct8x8_neon.
+static AOM_FORCE_INLINE void fdct8x8_row_rect_impl_neon(const int16x8_t *input,
+                                                        int32_t *output,
+                                                        int stride,
+                                                        int cos_bit) {
+  int16x8_t buf0[8];
+  fdct8x8_safe_s16_neon(input, buf0, cos_bit);
+  store_rect_buffer_s16_x8(buf0, output, stride, 8);
+}
 TRANSFORM_ROW_RECT(fdct8x16, 8, 16)
 TRANSFORM_ROW_RECT(fdct8x32, 8, 32)
 TRANSFORM_ROW_RECT_IMPL(fidentity4x8, 4, 8)
@@ -2384,7 +2518,7 @@ static void lowbd_fwd_txfm2d_64x16_neon(const int16_t *input, int32_t *output,
   for (int i = 0; i < 8; i++) {
     load_buffer_s16_x8(input + 8 * i, stride, buf0, 16);
     shift_left_2_s16_x8(buf0, buf0, 16);
-    fdct8x16_neon(buf0, buf0, 13);
+    fdct8x16_safe_s16_neon(buf0, buf0, 13);
     shift_right_4_round_s16_x8(buf0, buf0, 16);
     for (int j = 0; j < 2; ++j) {
       transpose_arrays_s16_8x8(buf0 + j * 8, buf1 + j * 64 + 8 * i);
@@ -2409,7 +2543,7 @@ static void lowbd_fwd_txfm2d_16x64_neon(const int16_t *input, int32_t *output,
 
   for (int i = 0; i < 2; i++) {
     load_buffer_s16_x8(input + 8 * i, stride, buf0, 64);
-    fdct8x64_neon(buf0, buf0, 13);
+    fdct8x64_safe_s16_neon(buf0, buf0, 13);
     shift_right_2_round_s16_x8(buf0, buf0, 32);
     for (int j = 0; j < 4; ++j) {
       transpose_arrays_s16_8x8(buf0 + j * 8, buf1 + j * 16 + 8 * i);
@@ -2885,7 +3019,7 @@ static void lowbd_fwd_txfm2d_64x64_neon(const int16_t *input, int32_t *output,
 
   for (int i = 0; i < 8; i++) {
     load_buffer_s16_x8(input + 8 * i, stride, buf0, 64);
-    fdct8x64_neon(buf0, buf0, 13);
+    fdct8x64_safe_s16_neon(buf0, buf0, 13);
     shift_right_2_round_s16_x8(buf0, buf0, 32);
     for (int j = 0; j < 4; ++j) {
       transpose_arrays_s16_8x8(buf0 + j * 8, buf1 + j * 64 + 8 * i);
@@ -2948,7 +3082,7 @@ static void lowbd_fwd_txfm2d_32x64_neon(const int16_t *input, int32_t *output,
 
   for (int i = 0; i < 4; i++) {
     load_buffer_s16_x8(input + 8 * i, stride, buf0, 64);
-    fdct8x64_neon(buf0, buf0, 13);
+    fdct8x64_safe_s16_neon(buf0, buf0, 13);
     shift_right_2_round_s16_x8(buf0, buf0, 32);
     for (int j = 0; j < 4; ++j) {
       transpose_arrays_s16_8x8(buf0 + j * 8, buf1 + j * 32 + 8 * i);
@@ -2997,6 +3131,7 @@ static FwdTxfm2dFunc lowbd_fwd_txfm_func_ls[TX_SIZES_ALL] = {
 
 void av1_lowbd_fwd_txfm_neon(const int16_t *src_diff, tran_low_t *coeff,
                              int diff_stride, TxfmParam *txfm_param) {
+  assert(txfm_param->bd == 8);
   FwdTxfm2dFunc fwd_txfm2d_func = lowbd_fwd_txfm_func_ls[txfm_param->tx_size];
   if (txfm_param->lossless && txfm_param->tx_size == TX_4X4) {
     av1_lowbd_fwd_txfm_c(src_diff, coeff, diff_stride, txfm_param);
