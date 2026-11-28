@@ -2091,6 +2091,21 @@ static inline void predict_dc_only_block(
   }
 }
 
+// A luma palette that can't hold every color of the block leaves a sharp
+// residue, which the identity transform often codes better than DCT.
+static inline bool palette_tries_idtx(const AV1_COMP *cpi, const MACROBLOCK *x,
+                                      int plane, TX_SIZE tx_size) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const MB_MODE_INFO *const mbmi = xd->mi[0];
+  const TxfmSizeTypeCfg *const txfm_cfg = &cpi->oxcf.txfm_cfg;
+  return plane == AOM_PLANE_Y && mbmi->palette_mode_info.palette_size[0] > 0 &&
+         x->palette_luma_colors > PALETTE_MAX_SIZE && xd->bd == 8 &&
+         !frame_is_intra_only(&cpi->common) &&
+         !xd->lossless[mbmi->segment_id] &&
+         txsize_sqr_up_map[tx_size] <= TX_16X16 && txfm_cfg->enable_flip_idtx &&
+         !txfm_cfg->use_intra_dct_only;
+}
+
 // Search for the best transform type for a given transform block.
 // This function can be used for both inter and intra, both luma and chroma.
 static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
@@ -2164,12 +2179,16 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
   uint16_t tx_mask;
 
   // Use DCT_DCT transform for DC only block.
-  if (dc_only_blk || cpi->sf.rt_sf.dct_only_palette_nonrd == 1)
+  if (dc_only_blk) {
     tx_mask = 1 << DCT_DCT;
-  else
+  } else if (cpi->sf.rt_sf.dct_idtx_palette_nonrd == 1) {
+    tx_mask = 1 << DCT_DCT;
+    if (palette_tries_idtx(cpi, x, plane, tx_size)) tx_mask |= 1 << IDTX;
+  } else {
     tx_mask = get_tx_mask(cpi, x, plane, block, blk_row, blk_col, plane_bsize,
                           tx_size, txb_ctx, ftxs_mode, ref_best_rd,
                           &txk_allowed, txk_map, &is_txk_map_populated);
+  }
   const uint16_t allowed_tx_mask = tx_mask;
 
   if (is_cur_buf_hbd(xd)) {

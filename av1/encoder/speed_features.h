@@ -2075,8 +2075,9 @@ typedef struct REAL_TIME_SPEED_FEATURES {
   // is not already set.
   int prune_idtx_nonrd;
 
-  // Force to only use dct for palette search in nonrd pickmode.
-  int dct_only_palette_nonrd;
+  // Use only DCT for palette search in nonrd pickmode, and also IDTX for
+  // luma palettes that can't hold every color of the block.
+  int dct_idtx_palette_nonrd;
 
   // Skip loopfilter, for static content after slide change
   // or key frame, once quality has ramped up.

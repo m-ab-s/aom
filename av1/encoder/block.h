@@ -1391,6 +1391,9 @@ typedef struct macroblock {
   //! Threshold on the number of colors for testing palette mode.
   int color_palette_thresh;
 
+  //! Number of luma colors of the block, set by the palette search.
+  int palette_luma_colors;
+
   //! Used in REALTIME coding mode: flag to indicate if the color_sensitivity
   // should be checked at the coding block level.
   int force_color_check_block_level;

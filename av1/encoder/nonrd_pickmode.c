@@ -3480,8 +3480,8 @@ static AOM_FORCE_INLINE void handle_screen_content_mode_nonrd(
         x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_V)])
       search_state->this_rdc.skip_txfm = 0;
 
-    if (xd->tx_type_map[0] != DCT_DCT)
-      av1_copy_array(ctx->tx_type_map, xd->tx_type_map, ctx->num_4x4_blk);
+    // The map may still hold the IDTX of an inter mode tested before.
+    av1_copy_array(ctx->tx_type_map, xd->tx_type_map, ctx->num_4x4_blk);
   }
 }
 

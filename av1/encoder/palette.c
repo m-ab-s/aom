@@ -571,6 +571,7 @@ void av1_rd_pick_palette_intra_sby(
     av1_count_colors(src, src_stride, rows, cols, count_buf, &colors);
     colors_threshold = colors;
   }
+  x->palette_luma_colors = colors;
 
   uint8_t *const color_map = xd->plane[0].color_index_map;
   // Relax the distinct-color threshold for static screen-content KF groups so
