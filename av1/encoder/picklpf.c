@@ -12,10 +12,7 @@
 #include <assert.h>
 #include <limits.h>
 
-#include "config/aom_scale_rtcd.h"
-
 #include "aom_dsp/aom_dsp_common.h"
-#include "aom_dsp/psnr.h"
 #include "aom_mem/aom_mem.h"
 #include "aom_ports/mem.h"
 
@@ -25,30 +22,8 @@
 
 #include "av1/encoder/av1_quantize.h"
 #include "av1/encoder/encoder.h"
+#include "av1/encoder/ethread.h"
 #include "av1/encoder/picklpf.h"
-
-// AV1 loop filter applies to the whole frame according to mi_rows and mi_cols,
-// which are calculated based on aligned width and aligned height,
-// In addition, if super res is enabled, it copies the whole frame
-// according to the aligned width and height (av1_superres_upscale()).
-// So we need to copy the whole filtered region, instead of the cropped region.
-// For example, input image size is: 160x90.
-// Then src->y_crop_width = 160, src->y_crop_height = 90.
-// The aligned frame size is: src->y_width = 160, src->y_height = 96.
-// AV1 aligns frame size to a multiple of 8, if there is
-// chroma subsampling, it is able to ensure the chroma is also
-// an integer number of mi units. mi unit is 4x4, 8 = 4 * 2, and 2 luma mi
-// units correspond to 1 chroma mi unit if there is subsampling.
-// See: aom_realloc_frame_buffer() in yv12config.c.
-static void yv12_copy_plane(const YV12_BUFFER_CONFIG *src_bc,
-                            YV12_BUFFER_CONFIG *dst_bc, int plane) {
-  switch (plane) {
-    case 0: aom_yv12_copy_y(src_bc, dst_bc, 0); break;
-    case 1: aom_yv12_copy_u(src_bc, dst_bc, 0); break;
-    case 2: aom_yv12_copy_v(src_bc, dst_bc, 0); break;
-    default: assert(plane >= 0 && plane <= 2); break;
-  }
-}
 
 static int get_max_filter_level(const AV1_COMP *cpi) {
   if (is_stat_consumption_stage_twopass(cpi)) {
@@ -61,11 +36,11 @@ static int get_max_filter_level(const AV1_COMP *cpi) {
 
 static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                                 AV1_COMP *const cpi, int filt_level,
-                                int partial_frame, int plane, int dir) {
+                                int partial_frame, int plane, int dir,
+                                int64_t *zero_sse) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   int num_workers = mt_info->num_mod_workers[MOD_LPF];
   AV1_COMMON *const cm = &cpi->common;
-  int64_t filt_err;
 
   assert(plane >= 0 && plane <= 2);
   int filter_level[2] = { filt_level, filt_level };
@@ -83,6 +58,16 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     case 2: cm->lf.filter_level_v = filter_level[0]; break;
   }
 
+  const bool no_lpf = (plane == 0)
+                          ? (filter_level[0] == 0 && filter_level[1] == 0)
+                          : (filter_level[0] == 0);
+  if (no_lpf) {
+    if (*zero_sse < 0) {
+      *zero_sse = av1_picklpf_sse_and_copy_mt(cpi, sd, NULL, NULL, plane);
+    }
+    return *zero_sse;
+  }
+
   // lpf_opt_level = 1 : Enables dual/quad loop-filtering.
   int lpf_opt_level = is_inter_tx_size_search_level_one(&cpi->sf.tx_sf);
 
@@ -90,19 +75,15 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                            plane + 1, partial_frame, mt_info->workers,
                            num_workers, &mt_info->lf_row_sync, lpf_opt_level);
 
-  filt_err = aom_get_sse_plane(sd, &cm->cur_frame->buf, plane,
-                               cm->seq_params->use_highbitdepth);
-
-  // Re-instate the unfiltered frame
-  yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
-
-  return filt_err;
+  return av1_picklpf_sse_and_copy_mt(cpi, sd, &cpi->last_frame_uf,
+                                     &cm->cur_frame->buf, plane);
 }
 
 static int search_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
                                int partial_frame,
                                const int *last_frame_filter_level, int plane,
-                               int dir, int64_t *best_filter_sse) {
+                               int dir, int64_t *best_filter_sse,
+                               int64_t *zero_sse) {
   const AV1_COMMON *const cm = &cpi->common;
   const int min_filter_level = 0;
   const int max_filter_level = get_max_filter_level(cpi);
@@ -143,8 +124,14 @@ static int search_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
 
   // Set each entry to -1
   memset(ss_err, 0xFF, sizeof(ss_err));
-  yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, plane);
-  best_err = try_filter_frame(sd, cpi, filt_mid, partial_frame, plane, dir);
+  // Snapshot last_frame_uf once per plane search (reusing dir == 2 for Y).
+  if ((plane != 0 || dir == 2) &&
+      cpi->sf.lpf_sf.skip_loop_filter_using_filt_error == 0) {
+    av1_picklpf_sse_and_copy_mt(cpi, NULL, &cm->cur_frame->buf,
+                                &cpi->last_frame_uf, plane);
+  }
+  best_err =
+      try_filter_frame(sd, cpi, filt_mid, partial_frame, plane, dir, zero_sse);
   filt_best = filt_mid;
   ss_err[filt_mid] = best_err;
 
@@ -165,8 +152,8 @@ static int search_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
     if (filt_direction <= 0 && filt_low != filt_mid) {
       // Get Low filter error score
       if (ss_err[filt_low] < 0) {
-        ss_err[filt_low] =
-            try_filter_frame(sd, cpi, filt_low, partial_frame, plane, dir);
+        ss_err[filt_low] = try_filter_frame(sd, cpi, filt_low, partial_frame,
+                                            plane, dir, zero_sse);
       }
       // If value is close to the best so far then bias towards a lower loop
       // filter value.
@@ -182,8 +169,8 @@ static int search_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
     // Now look at filt_high
     if (filt_direction >= 0 && filt_high != filt_mid) {
       if (ss_err[filt_high] < 0) {
-        ss_err[filt_high] =
-            try_filter_frame(sd, cpi, filt_high, partial_frame, plane, dir);
+        ss_err[filt_high] = try_filter_frame(sd, cpi, filt_high, partial_frame,
+                                             plane, dir, zero_sse);
       }
       // If value is significantly better than previous best, bias added against
       // raising filter value
@@ -369,35 +356,35 @@ void av1_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
       aom_internal_error(cm->error, AOM_CODEC_MEM_ERROR,
                          "Failed to allocate last frame buffer");
 
-    int64_t zero_filter_sse[MAX_MB_PLANE] = { 0 };
+    int64_t zero_filter_sse[MAX_MB_PLANE] = { -1, -1, -1 };
     int64_t best_filter_sse[MAX_MB_PLANE] = { 0 };
 
     if (cpi->sf.lpf_sf.skip_loop_filter_using_filt_error >= 1) {
       for (int plane = 0; plane < num_planes; plane++) {
-        zero_filter_sse[plane] = aom_get_sse_plane(
-            sd, &cm->cur_frame->buf, plane, cm->seq_params->use_highbitdepth);
+        zero_filter_sse[plane] = av1_picklpf_sse_and_copy_mt(
+            cpi, sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
       }
     }
 
-    lf->filter_level[0] = lf->filter_level[1] =
-        search_filter_level(sd, cpi, method == LPF_PICK_FROM_SUBIMAGE,
-                            last_frame_filter_level, 0, 2, &best_filter_sse[0]);
+    lf->filter_level[0] = lf->filter_level[1] = search_filter_level(
+        sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_filter_level, 0,
+        2, &best_filter_sse[0], &zero_filter_sse[0]);
     if (method != LPF_PICK_FROM_FULL_IMAGE_NON_DUAL) {
       lf->filter_level[0] = search_filter_level(
           sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_filter_level, 0,
-          0, &best_filter_sse[0]);
+          0, &best_filter_sse[0], &zero_filter_sse[0]);
       lf->filter_level[1] = search_filter_level(
           sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_filter_level, 0,
-          1, &best_filter_sse[0]);
+          1, &best_filter_sse[0], &zero_filter_sse[0]);
     }
 
     if (num_planes > 1) {
       lf->filter_level_u = search_filter_level(
           sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_filter_level, 1,
-          0, &best_filter_sse[1]);
+          0, &best_filter_sse[1], &zero_filter_sse[1]);
       lf->filter_level_v = search_filter_level(
           sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_filter_level, 2,
-          0, &best_filter_sse[2]);
+          0, &best_filter_sse[2], &zero_filter_sse[2]);
     }
 
     lf->backup_filter_level[0] = lf->filter_level[0];

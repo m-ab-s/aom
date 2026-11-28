@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stddef.h>
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
@@ -76,32 +77,45 @@ static int64_t get_sse(const uint8_t *a, int a_stride, const uint8_t *b,
                        int b_stride, int width, int height) {
   const int dw = width % 16;
   const int dh = height % 16;
+  const int aligned_w = width - dw;
+  const int aligned_h = height - dh;
   int64_t total_sse = 0;
-  int x, y;
 
   if (dw > 0) {
-    total_sse += encoder_sse(&a[width - dw], a_stride, &b[width - dw], b_stride,
+    total_sse += encoder_sse(&a[aligned_w], a_stride, &b[aligned_w], b_stride,
                              dw, height);
   }
 
   if (dh > 0) {
-    total_sse +=
-        encoder_sse(&a[(height - dh) * a_stride], a_stride,
-                    &b[(height - dh) * b_stride], b_stride, width - dw, dh);
+    total_sse += encoder_sse(&a[(ptrdiff_t)aligned_h * a_stride], a_stride,
+                             &b[(ptrdiff_t)aligned_h * b_stride], b_stride,
+                             aligned_w, dh);
   }
 
-  for (y = 0; y < height / 16; ++y) {
-    const uint8_t *pa = a;
-    const uint8_t *pb = b;
-    for (x = 0; x < width / 16; ++x) {
-      total_sse += aom_sse(pa, a_stride, pb, b_stride, 16, 16);
-
-      pa += 16;
-      pb += 16;
+  for (int y = 0; y < aligned_h; y += 128) {
+    const int rem_h = aligned_h - y;
+    const int tile_h = rem_h < 128 ? rem_h : 128;
+    const uint8_t *row_a = a + (ptrdiff_t)y * a_stride;
+    const uint8_t *row_b = b + (ptrdiff_t)y * b_stride;
+    int x = 0;
+    for (; x + 128 <= aligned_w; x += 128) {
+      total_sse +=
+          aom_sse(row_a + x, a_stride, row_b + x, b_stride, 128, tile_h);
     }
-
-    a += 16 * a_stride;
-    b += 16 * b_stride;
+    if (x + 64 <= aligned_w) {
+      total_sse +=
+          aom_sse(row_a + x, a_stride, row_b + x, b_stride, 64, tile_h);
+      x += 64;
+    }
+    if (x + 32 <= aligned_w) {
+      total_sse +=
+          aom_sse(row_a + x, a_stride, row_b + x, b_stride, 32, tile_h);
+      x += 32;
+    }
+    if (x + 16 <= aligned_w) {
+      total_sse +=
+          aom_sse(row_a + x, a_stride, row_b + x, b_stride, 16, tile_h);
+    }
   }
 
   return total_sse;
@@ -130,30 +144,47 @@ static int64_t highbd_get_sse_shift(const uint8_t *a8, int a_stride,
 static int64_t highbd_get_sse(const uint8_t *a, int a_stride, const uint8_t *b,
                               int b_stride, int width, int height) {
   int64_t total_sse = 0;
-  int x, y;
   const int dw = width % 16;
   const int dh = height % 16;
+  const int aligned_w = width - dw;
+  const int aligned_h = height - dh;
 
   if (dw > 0) {
-    total_sse += encoder_highbd_sse(&a[width - dw], a_stride, &b[width - dw],
+    total_sse += encoder_highbd_sse(&a[aligned_w], a_stride, &b[aligned_w],
                                     b_stride, dw, height);
   }
   if (dh > 0) {
-    total_sse += encoder_highbd_sse(&a[(height - dh) * a_stride], a_stride,
-                                    &b[(height - dh) * b_stride], b_stride,
-                                    width - dw, dh);
+    total_sse += encoder_highbd_sse(
+        &a[(ptrdiff_t)aligned_h * a_stride], a_stride,
+        &b[(ptrdiff_t)aligned_h * b_stride], b_stride, aligned_w, dh);
   }
 
-  for (y = 0; y < height / 16; ++y) {
-    const uint8_t *pa = a;
-    const uint8_t *pb = b;
-    for (x = 0; x < width / 16; ++x) {
-      total_sse += aom_highbd_sse(pa, a_stride, pb, b_stride, 16, 16);
-      pa += 16;
-      pb += 16;
+  // Cap tile height at 64 rows so 12-bit 128-wide u32 partial sums keep
+  // overflow headroom below 128 rows.
+  for (int y = 0; y < aligned_h; y += 64) {
+    const int rem_h = aligned_h - y;
+    const int tile_h = rem_h < 64 ? rem_h : 64;
+    const uint8_t *row_a = a + (ptrdiff_t)y * a_stride;
+    const uint8_t *row_b = b + (ptrdiff_t)y * b_stride;
+    int x = 0;
+    for (; x + 128 <= aligned_w; x += 128) {
+      total_sse +=
+          aom_highbd_sse(row_a + x, a_stride, row_b + x, b_stride, 128, tile_h);
     }
-    a += 16 * a_stride;
-    b += 16 * b_stride;
+    if (x + 64 <= aligned_w) {
+      total_sse +=
+          aom_highbd_sse(row_a + x, a_stride, row_b + x, b_stride, 64, tile_h);
+      x += 64;
+    }
+    if (x + 32 <= aligned_w) {
+      total_sse +=
+          aom_highbd_sse(row_a + x, a_stride, row_b + x, b_stride, 32, tile_h);
+      x += 32;
+    }
+    if (x + 16 <= aligned_w) {
+      total_sse +=
+          aom_highbd_sse(row_a + x, a_stride, row_b + x, b_stride, 16, tile_h);
+    }
   }
   return total_sse;
 }
@@ -340,6 +371,32 @@ int64_t aom_get_sse_plane(const YV12_BUFFER_CONFIG *a,
     default: assert(plane >= 0 && plane <= 2); return 0;
   }
 #endif
+}
+
+int64_t aom_get_sse_plane_part(const YV12_BUFFER_CONFIG *a,
+                               const YV12_BUFFER_CONFIG *b, int plane,
+                               int highbd, int vstart, int height) {
+  assert(plane >= 0 && plane <= 2);
+  const int is_uv = plane > 0;
+  assert(a->crop_widths[is_uv] == b->crop_widths[is_uv]);
+  assert(a->crop_heights[is_uv] == b->crop_heights[is_uv]);
+  assert(vstart >= 0 && height >= 0 &&
+         vstart + height <= a->crop_heights[is_uv]);
+  const int stride_a = a->strides[is_uv];
+  const int stride_b = b->strides[is_uv];
+  const uint8_t *buf_a = a->buffers[plane] + (ptrdiff_t)vstart * stride_a;
+  const uint8_t *buf_b = b->buffers[plane] + (ptrdiff_t)vstart * stride_b;
+  const int width = a->crop_widths[is_uv];
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) {
+    assert((a->flags & YV12_FLAG_HIGHBITDEPTH) != 0);
+    assert((b->flags & YV12_FLAG_HIGHBITDEPTH) != 0);
+    return highbd_get_sse(buf_a, stride_a, buf_b, stride_b, width, height);
+  }
+#else
+  (void)highbd;
+#endif
+  return get_sse(buf_a, stride_a, buf_b, stride_b, width, height);
 }
 
 #if CONFIG_AV1_HIGHBITDEPTH

@@ -12,6 +12,9 @@
 #include <assert.h>
 #include <stdbool.h>
 
+#include "config/aom_scale_rtcd.h"
+
+#include "aom_dsp/psnr.h"
 #include "aom_util/aom_pthread.h"
 
 #include "av1/common/warped_motion.h"
@@ -3548,6 +3551,142 @@ void av1_cdef_mse_calc_frame_mt(AV1_COMP *cpi) {
   prepare_cdef_workers(cpi, cdef_filter_block_worker_hook, num_workers);
   launch_workers(mt_info, num_workers);
   sync_enc_workers(mt_info, &cpi->common, num_workers);
+}
+
+// Bound stack jobs array and avoid worker-sync overhead past 16 threads.
+#define MAX_PICKLPF_WORKERS 16
+
+typedef struct {
+  const YV12_BUFFER_CONFIG *sd;
+  const YV12_BUFFER_CONFIG *copy_src;
+  YV12_BUFFER_CONFIG *copy_dst;
+  YV12_BUFFER_CONFIG *cur;
+  int plane;
+  int highbd;
+  int vstart;
+  int sse_h;
+  int copy_h;
+  int64_t sse;
+} PickLpfSseCopyJob;
+
+static int picklpf_sse_copy_worker(void *arg1, void *arg2) {
+  PickLpfSseCopyJob *const job = (PickLpfSseCopyJob *)arg1;
+  (void)arg2;
+  const int plane = job->plane;
+  const int is_uv = plane > 0;
+  const int vstart = job->vstart;
+
+  if (job->sd != NULL && job->sse_h > 0) {
+    job->sse = aom_get_sse_plane_part(job->sd, job->cur, plane, job->highbd,
+                                      vstart, job->sse_h);
+  }
+
+  if (job->copy_dst != NULL && job->copy_h > 0) {
+    const int copy_w = job->copy_src->widths[is_uv];
+    const int vend = vstart + job->copy_h;
+    switch (plane) {
+      case 0:
+        aom_yv12_partial_coloc_copy_y(job->copy_src, job->copy_dst, 0, copy_w,
+                                      vstart, vend);
+        break;
+      case 1:
+        aom_yv12_partial_coloc_copy_u(job->copy_src, job->copy_dst, 0, copy_w,
+                                      vstart, vend);
+        break;
+      case 2:
+        aom_yv12_partial_coloc_copy_v(job->copy_src, job->copy_dst, 0, copy_w,
+                                      vstart, vend);
+        break;
+      default: assert(0); break;
+    }
+  }
+  return 1;
+}
+
+int64_t av1_picklpf_sse_and_copy_mt(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *sd,
+                                    const YV12_BUFFER_CONFIG *copy_src,
+                                    YV12_BUFFER_CONFIG *copy_dst, int plane) {
+  assert(plane >= 0 && plane <= 2);
+  assert(sd != NULL || copy_src != NULL);
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV1_COMMON *const cm = &cpi->common;
+  const int highbd = cm->seq_params->use_highbitdepth;
+  const int is_uv = plane > 0;
+  const int crop_w =
+      (sd != NULL) ? sd->crop_widths[is_uv] : copy_src->crop_widths[is_uv];
+  const int crop_h =
+      (sd != NULL) ? sd->crop_heights[is_uv] : copy_src->crop_heights[is_uv];
+  const int buf_h = (copy_src != NULL) ? copy_src->heights[is_uv] : crop_h;
+
+  // Require at least 64 rows per worker and >= 1.5 MP total so worker launch
+  // and sync overhead does not outweigh SSE/copy work on smaller frames.
+  const int num_workers =
+      AOMMIN(mt_info->num_mod_workers[MOD_LPF], mt_info->num_workers);
+  int active_workers = AOMMIN(num_workers, MAX_PICKLPF_WORKERS);
+  if (crop_h < 64 * active_workers) {
+    active_workers = AOMMAX(1, crop_h / 64);
+  }
+
+  if (mt_info->workers == NULL || active_workers <= 1 ||
+      (int64_t)crop_w * crop_h < 1536 * 1024) {
+    const int64_t sse =
+        (sd != NULL) ? aom_get_sse_plane(sd, &cm->cur_frame->buf, plane, highbd)
+                     : 0;
+    if (copy_dst != NULL) {
+      switch (plane) {
+        case 0: aom_yv12_copy_y(copy_src, copy_dst, 0); break;
+        case 1: aom_yv12_copy_u(copy_src, copy_dst, 0); break;
+        case 2: aom_yv12_copy_v(copy_src, copy_dst, 0); break;
+        default: assert(0); break;
+      }
+    }
+    return sse;
+  }
+
+  const AVxWorkerInterface *const winterface = aom_get_worker_interface();
+  assert(winterface != NULL && winterface->sync != NULL);
+  PickLpfSseCopyJob jobs[MAX_PICKLPF_WORKERS];
+  // Align stripe starts to 16 rows (~15) so SIMD 16x16 SSE tiles never straddle
+  // worker boundaries; the last worker copies up to aligned buf_h padding.
+  for (int i = 0; i < active_workers; ++i) {
+    const int vstart = ((i * crop_h) / active_workers) & ~15;
+    const int next_vstart = (i + 1 < active_workers)
+                                ? ((((i + 1) * crop_h) / active_workers) & ~15)
+                                : crop_h;
+    const int copy_end = (i + 1 < active_workers) ? next_vstart : buf_h;
+    jobs[i].sd = sd;
+    jobs[i].copy_src = copy_src;
+    jobs[i].copy_dst = copy_dst;
+    jobs[i].cur = &cm->cur_frame->buf;
+    jobs[i].plane = plane;
+    jobs[i].highbd = highbd;
+    jobs[i].vstart = vstart;
+    jobs[i].sse_h = next_vstart - vstart;
+    jobs[i].copy_h = copy_end - vstart;
+    jobs[i].sse = 0;
+  }
+
+  for (int i = active_workers - 1; i >= 0; --i) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    worker->hook = picklpf_sse_copy_worker;
+    worker->data1 = &jobs[i];
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    if (i == 0) {
+      winterface->execute(worker);
+    } else {
+      winterface->launch(worker);
+    }
+  }
+  for (int i = active_workers - 1; i > 0; --i) {
+    winterface->sync(&mt_info->workers[i]);
+  }
+
+  int64_t total_sse = 0;
+  for (int i = 0; i < active_workers; ++i) {
+    total_sse += jobs[i].sse;
+  }
+  return total_sse;
 }
 
 // Computes num_workers for temporal filter multi-threading.

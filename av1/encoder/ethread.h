@@ -12,6 +12,9 @@
 #ifndef AOM_AV1_ENCODER_ETHREAD_H_
 #define AOM_AV1_ENCODER_ETHREAD_H_
 
+#include "aom/aom_integer.h"
+#include "aom_scale/yv12config.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -111,6 +114,10 @@ int av1_get_num_mod_workers_for_alloc(const PrimaryMultiThreadInfo *p_mt_info,
 void av1_init_tile_thread_data(AV1_PRIMARY *ppi, int is_first_pass);
 
 void av1_cdef_mse_calc_frame_mt(AV1_COMP *cpi);
+
+int64_t av1_picklpf_sse_and_copy_mt(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *sd,
+                                    const YV12_BUFFER_CONFIG *copy_src,
+                                    YV12_BUFFER_CONFIG *copy_dst, int plane);
 
 void av1_cdef_mt_dealloc(AV1CdefSync *cdef_sync);
 
