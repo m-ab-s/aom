@@ -17,6 +17,7 @@
 
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_mem/aom_mem.h"
+#include "aom_ports/bitops.h"
 #include "aom_ports/mem.h"
 #include "av1/common/av1_common_int.h"
 #include "av1/common/av1_loopfilter.h"
@@ -1167,6 +1168,773 @@ void av1_filter_block_plane_vert(const AV1_COMMON *const cm,
   }
 }
 
+#if CONFIG_AV1_ENCODER
+static AOM_FORCE_INLINE bool is_fast_intra_uniform(
+    const AV1_COMMON *const cm, const MACROBLOCKD *const xd) {
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (cm->seq_params->use_highbitdepth) return false;
+#endif
+  return frame_is_intra_only(cm) && !cm->seg.enabled &&
+         !cm->delta_q_info.delta_lf_present_flag &&
+         !cm->features.allow_intrabc && (!xd || !xd->lossless[0]);
+}
+
+static AOM_FORCE_INLINE int lpf_ctz32(uint32_t v) {
+  assert(v != 0);
+#if defined(__GNUC__)
+  return __builtin_ctz(v);
+#else
+  return get_msb(v & (0u - v));
+#endif
+}
+
+// Bit x of all/m8/m14 marks an active edge at MI offset x (m4 = all ^ m8 ^ m14;
+// m8/m14 select 8/14-tap filters). Across a 4-line group, min_dim >= 8 or 16 px
+// guarantees adjacent lines share identical edges, enabling line copy or
+// dual/quad dispatch.
+static AOM_FORCE_INLINE void scan_vert_luma_line(
+    MB_MODE_INFO *const *const mi_line, uint32_t mi_col, int x_range,
+    uint32_t *const all_out, uint32_t *const m8_out, uint32_t *const m14_out,
+    int *const min_bh_out) {
+  uint32_t all = 0, m8 = 0, m14 = 0;
+  int min_block_height = kBlockLpfInfo[BLOCK_128X128].px_high;
+  uint8_t pv_flen = 4;
+  int x = 0;
+
+  if (mi_col > 0) {
+    const MB_MODE_INFO *const mi_prev = mi_line[-1];
+    assert(mi_prev);
+    assert(mi_prev->tx_size < TX_SIZES_ALL);
+    assert((unsigned)mi_prev->bsize < BLOCK_SIZES_ALL);
+    pv_flen = kTxLpfInfo[mi_prev->tx_size].vert_flen_luma;
+    min_block_height = kBlockLpfInfo[mi_prev->bsize].px_high;
+  }
+
+  while (x < x_range) {
+    const MB_MODE_INFO *const mbmi = mi_line[x];
+    assert(mbmi);
+    const BLOCK_SIZE bsize = mbmi->bsize;
+    const TX_SIZE ts = mbmi->tx_size;
+    assert((unsigned)bsize < BLOCK_SIZES_ALL);
+    assert(ts < TX_SIZES_ALL);
+    const TxLpfInfo tx_info = kTxLpfInfo[ts];
+    const BlockLpfInfo blk_info = kBlockLpfInfo[bsize];
+    const int txw_mi = tx_info.wide_unit;
+    const int bw_mi = blk_info.mi_wide;
+    const int blk_end = AOMMIN(x + bw_mi, x_range);
+    const uint8_t self_flen = tx_info.vert_flen_luma;
+    min_block_height = AOMMIN(min_block_height, (int)blk_info.px_high);
+
+    if (x > 0 || mi_col > 0) {
+      assert((unsigned)x < MAX_MIB_SIZE);
+      const uint8_t flen = AOMMIN(self_flen, pv_flen);
+      const uint32_t bit = 1u << (unsigned)x;
+      all |= bit;
+      if (flen == 8) m8 |= bit;
+      if (flen == 14) m14 |= bit;
+    }
+    x += txw_mi;
+
+    if (x < blk_end) {
+      uint32_t inner_bits = 0;
+#if defined(__clang__)
+// Short runtime-bounded mask loop; vector setup and unrolling increase size.
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+      do {
+        assert((unsigned)x < MAX_MIB_SIZE);
+        inner_bits |= 1u << (unsigned)x;
+        x += txw_mi;
+      } while (x < blk_end);
+      all |= inner_bits;
+      if (self_flen == 8) m8 |= inner_bits;
+      if (self_flen == 14) m14 |= inner_bits;
+    }
+    pv_flen = self_flen;
+  }
+
+  *all_out = all;
+  *m8_out = m8;
+  *m14_out = m14;
+  if (min_bh_out != NULL) *min_bh_out = min_block_height;
+}
+
+static AOM_FORCE_INLINE void filter_vert_luma_single(
+    uint8_t *const ep, int dst_stride, uint32_t bit, uint32_t m8, uint32_t m14,
+    const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  if (m8 & bit) {
+    aom_lpf_vertical_8(ep, dst_stride, mblim, lim, hev_thr);
+  } else if (m14 & bit) {
+    aom_lpf_vertical_14(ep, dst_stride, mblim, lim, hev_thr);
+  } else {
+    aom_lpf_vertical_4(ep, dst_stride, mblim, lim, hev_thr);
+  }
+}
+
+static AOM_FORCE_INLINE void dispatch_vert_luma_quad_only(
+    uint8_t *const row_p, int dst_stride, uint32_t all, uint32_t m8,
+    uint32_t m14, const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  assert(all != 0);
+  do {
+    const int b = lpf_ctz32(all);
+    all &= all - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep = row_p + (b << MI_SIZE_LOG2);
+    if (m8 & bit) {
+      aom_lpf_vertical_8_quad(ep, dst_stride, mblim, lim, hev_thr);
+    } else if (m14 & bit) {
+      aom_lpf_vertical_14_quad(ep, dst_stride, mblim, lim, hev_thr);
+    } else {
+      aom_lpf_vertical_4_quad(ep, dst_stride, mblim, lim, hev_thr);
+    }
+  } while (all != 0);
+}
+
+static AOM_FORCE_INLINE void dispatch_vert_luma_group(
+    uint8_t *const row_p, int dst_stride, const uint32_t all[4],
+    const uint32_t m8[4], const uint32_t m14[4], const uint8_t *const mblim,
+    const uint8_t *const lim, const uint8_t *const hev_thr) {
+  uint32_t any = all[0] | all[1] | all[2] | all[3];
+  if (any == 0) return;
+
+  const uint32_t m4_0 = all[0] ^ m8[0] ^ m14[0];
+  const uint32_t m4_1 = all[1] ^ m8[1] ^ m14[1];
+  const uint32_t m4_2 = all[2] ^ m8[2] ^ m14[2];
+  const uint32_t m4_3 = all[3] ^ m8[3] ^ m14[3];
+
+  const uint32_t q4 = m4_0 & m4_1 & m4_2 & m4_3;
+  const uint32_t q8 = m8[0] & m8[1] & m8[2] & m8[3];
+  const uint32_t q14 = m14[0] & m14[1] & m14[2] & m14[3];
+  const uint32_t quad_any = q4 | q8 | q14;
+
+  const uint32_t d4_01 = m4_0 & m4_1;
+  const uint32_t d8_01 = m8[0] & m8[1];
+  const uint32_t d14_01 = m14[0] & m14[1];
+  const uint32_t dual01_any = d4_01 | d8_01 | d14_01;
+
+  const uint32_t d4_23 = m4_2 & m4_3;
+  const uint32_t d8_23 = m8[2] & m8[3];
+  const uint32_t d14_23 = m14[2] & m14[3];
+  const uint32_t dual23_any = d4_23 | d8_23 | d14_23;
+
+  const ptrdiff_t row_step = (ptrdiff_t)MI_SIZE * dst_stride;
+
+  do {
+    const int b = lpf_ctz32(any);
+    any &= any - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep0 = row_p + (b << MI_SIZE_LOG2);
+
+    if (quad_any & bit) {
+      if (q4 & bit) {
+        aom_lpf_vertical_4_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      } else if (q8 & bit) {
+        aom_lpf_vertical_8_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      } else {
+        aom_lpf_vertical_14_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (dual01_any & bit) {
+      if (d4_01 & bit) {
+        aom_lpf_vertical_4_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else if (d8_01 & bit) {
+        aom_lpf_vertical_8_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else {
+        aom_lpf_vertical_14_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                 lim, hev_thr);
+      }
+    } else {
+      if (all[0] & bit) {
+        filter_vert_luma_single(ep0, dst_stride, bit, m8[0], m14[0], mblim, lim,
+                                hev_thr);
+      }
+      if (all[1] & bit) {
+        filter_vert_luma_single(ep0 + row_step, dst_stride, bit, m8[1], m14[1],
+                                mblim, lim, hev_thr);
+      }
+    }
+
+    uint8_t *const ep2 = ep0 + 2 * row_step;
+    if (dual23_any & bit) {
+      if (d4_23 & bit) {
+        aom_lpf_vertical_4_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else if (d8_23 & bit) {
+        aom_lpf_vertical_8_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else {
+        aom_lpf_vertical_14_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                 lim, hev_thr);
+      }
+    } else {
+      if (all[2] & bit) {
+        filter_vert_luma_single(ep2, dst_stride, bit, m8[2], m14[2], mblim, lim,
+                                hev_thr);
+      }
+      if (all[3] & bit) {
+        filter_vert_luma_single(ep2 + row_step, dst_stride, bit, m8[3], m14[3],
+                                mblim, lim, hev_thr);
+      }
+    }
+  } while (any != 0);
+}
+
+static AOM_FORCE_INLINE void scan_vert_chroma_line(
+    MB_MODE_INFO *const *const mi_line, int scale_horz, uint32_t mi_col,
+    int x_range, const uint8_t *const uv_tx_tbl, uint32_t *const all_out,
+    uint32_t *const m6_out, int *const min_h_out) {
+  uint32_t all = 0, m6 = 0;
+  int min_height = kTxLpfInfo[TX_64X64].high_px;
+  uint8_t pv_flen = 4;
+
+  if (mi_col > 0) {
+    const MB_MODE_INFO *const mi_prev = mi_line[-((ptrdiff_t)1 << scale_horz)];
+    assert(mi_prev);
+    assert((unsigned)mi_prev->bsize < BLOCK_SIZES_ALL);
+    const TX_SIZE pv_ts = (TX_SIZE)uv_tx_tbl[mi_prev->bsize];
+    assert(pv_ts < TX_SIZES_ALL);
+    const TxLpfInfo pv_info = kTxLpfInfo[pv_ts];
+    pv_flen = pv_info.vert_flen_chroma;
+    min_height = pv_info.high_px;
+  }
+
+  for (int x = 0; x < x_range;) {
+    const MB_MODE_INFO *const mbmi = mi_line[(ptrdiff_t)x << scale_horz];
+    assert(mbmi);
+    assert((unsigned)mbmi->bsize < BLOCK_SIZES_ALL);
+    const TX_SIZE ts = (TX_SIZE)uv_tx_tbl[mbmi->bsize];
+    assert(ts < TX_SIZES_ALL);
+    const TxLpfInfo tx_info = kTxLpfInfo[ts];
+    const uint8_t self_flen = tx_info.vert_flen_chroma;
+    min_height = AOMMIN(min_height, (int)tx_info.high_px);
+
+    if (x > 0 || mi_col > 0) {
+      assert((unsigned)x < MAX_MIB_SIZE);
+      const uint32_t bit = 1u << (unsigned)x;
+      all |= bit;
+      if (AOMMIN(self_flen, pv_flen) == 6) m6 |= bit;
+    }
+    pv_flen = self_flen;
+    x += tx_info.wide_unit;
+  }
+
+  *all_out = all;
+  *m6_out = m6;
+  if (min_h_out != NULL) *min_h_out = min_height;
+}
+
+static AOM_FORCE_INLINE void dispatch_vert_chroma_joint_quad_only(
+    uint8_t *const u_row_p, uint8_t *const v_row_p, int dst_stride,
+    uint32_t all, uint32_t m6, const uint8_t *const mblim,
+    const uint8_t *const lim, const uint8_t *const hev_thr) {
+  assert(all != 0);
+  do {
+    const int b = lpf_ctz32(all);
+    all &= all - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    const int x_off = b << MI_SIZE_LOG2;
+    uint8_t *const u_ep = u_row_p + x_off;
+    uint8_t *const v_ep = v_row_p + x_off;
+    if (m6 & bit) {
+      aom_lpf_vertical_6_quad(u_ep, dst_stride, mblim, lim, hev_thr);
+      aom_lpf_vertical_6_quad(v_ep, dst_stride, mblim, lim, hev_thr);
+    } else {
+      aom_lpf_vertical_4_quad(u_ep, dst_stride, mblim, lim, hev_thr);
+      aom_lpf_vertical_4_quad(v_ep, dst_stride, mblim, lim, hev_thr);
+    }
+  } while (all != 0);
+}
+
+static AOM_FORCE_INLINE void dispatch_vert_chroma_joint_group(
+    uint8_t *const u_row_p, uint8_t *const v_row_p, int dst_stride,
+    const uint32_t all[4], const uint32_t m6[4], const uint8_t *const mblim,
+    const uint8_t *const lim, const uint8_t *const hev_thr) {
+  uint32_t any = all[0] | all[1] | all[2] | all[3];
+  if (any == 0) return;
+
+  const uint32_t m4_0 = all[0] ^ m6[0];
+  const uint32_t m4_1 = all[1] ^ m6[1];
+  const uint32_t m4_2 = all[2] ^ m6[2];
+  const uint32_t m4_3 = all[3] ^ m6[3];
+
+  const uint32_t q4 = m4_0 & m4_1 & m4_2 & m4_3;
+  const uint32_t q6 = m6[0] & m6[1] & m6[2] & m6[3];
+  const uint32_t quad_any = q4 | q6;
+
+  const uint32_t d4_01 = m4_0 & m4_1;
+  const uint32_t d6_01 = m6[0] & m6[1];
+  const uint32_t dual01_any = d4_01 | d6_01;
+
+  const uint32_t d4_23 = m4_2 & m4_3;
+  const uint32_t d6_23 = m6[2] & m6[3];
+  const uint32_t dual23_any = d4_23 | d6_23;
+
+  const ptrdiff_t row_step = (ptrdiff_t)MI_SIZE * dst_stride;
+
+  do {
+    const int b = lpf_ctz32(any);
+    any &= any - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    const int x_off = b << MI_SIZE_LOG2;
+    uint8_t *const u_ep0 = u_row_p + x_off;
+    uint8_t *const v_ep0 = v_row_p + x_off;
+
+    if (quad_any & bit) {
+      if (q4 & bit) {
+        aom_lpf_vertical_4_quad(u_ep0, dst_stride, mblim, lim, hev_thr);
+        aom_lpf_vertical_4_quad(v_ep0, dst_stride, mblim, lim, hev_thr);
+      } else {
+        aom_lpf_vertical_6_quad(u_ep0, dst_stride, mblim, lim, hev_thr);
+        aom_lpf_vertical_6_quad(v_ep0, dst_stride, mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (dual01_any & bit) {
+      if (d4_01 & bit) {
+        aom_lpf_vertical_4_dual(u_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+        aom_lpf_vertical_4_dual(v_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else {
+        aom_lpf_vertical_6_dual(u_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+        aom_lpf_vertical_6_dual(v_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      }
+    } else {
+      if (all[0] & bit) {
+        if (m6[0] & bit) {
+          aom_lpf_vertical_6(u_ep0, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_6(v_ep0, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(u_ep0, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_4(v_ep0, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[1] & bit) {
+        uint8_t *const u_ep1 = u_ep0 + row_step;
+        uint8_t *const v_ep1 = v_ep0 + row_step;
+        if (m6[1] & bit) {
+          aom_lpf_vertical_6(u_ep1, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_6(v_ep1, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(u_ep1, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_4(v_ep1, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+
+    uint8_t *const u_ep2 = u_ep0 + 2 * row_step;
+    uint8_t *const v_ep2 = v_ep0 + 2 * row_step;
+    if (dual23_any & bit) {
+      if (d4_23 & bit) {
+        aom_lpf_vertical_4_dual(u_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+        aom_lpf_vertical_4_dual(v_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else {
+        aom_lpf_vertical_6_dual(u_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+        aom_lpf_vertical_6_dual(v_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      }
+    } else {
+      if (all[2] & bit) {
+        if (m6[2] & bit) {
+          aom_lpf_vertical_6(u_ep2, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_6(v_ep2, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(u_ep2, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_4(v_ep2, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[3] & bit) {
+        uint8_t *const u_ep3 = u_ep2 + row_step;
+        uint8_t *const v_ep3 = v_ep2 + row_step;
+        if (m6[3] & bit) {
+          aom_lpf_vertical_6(u_ep3, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_6(v_ep3, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(u_ep3, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_vertical_4(v_ep3, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+  } while (any != 0);
+}
+
+// Keep split-level / single-plane chroma dispatch out of the hot joint path.
+static AOM_NOINLINE void dispatch_vert_chroma_single_quad_only(
+    uint8_t *const row_p, int dst_stride, uint32_t all, uint32_t m6,
+    const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  assert(all != 0);
+  do {
+    const int b = lpf_ctz32(all);
+    all &= all - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep = row_p + (b << MI_SIZE_LOG2);
+    if (m6 & bit) {
+      aom_lpf_vertical_6_quad(ep, dst_stride, mblim, lim, hev_thr);
+    } else {
+      aom_lpf_vertical_4_quad(ep, dst_stride, mblim, lim, hev_thr);
+    }
+  } while (all != 0);
+}
+
+// Keep split-level / single-plane chroma dispatch out of the hot joint path.
+static AOM_NOINLINE void dispatch_vert_chroma_single_group(
+    uint8_t *const row_p, int dst_stride, const uint32_t all[4],
+    const uint32_t m6[4], const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  uint32_t any = all[0] | all[1] | all[2] | all[3];
+  if (any == 0) return;
+
+  const uint32_t m4_0 = all[0] ^ m6[0];
+  const uint32_t m4_1 = all[1] ^ m6[1];
+  const uint32_t m4_2 = all[2] ^ m6[2];
+  const uint32_t m4_3 = all[3] ^ m6[3];
+
+  const uint32_t q4 = m4_0 & m4_1 & m4_2 & m4_3;
+  const uint32_t q6 = m6[0] & m6[1] & m6[2] & m6[3];
+  const uint32_t quad_any = q4 | q6;
+
+  const uint32_t d4_01 = m4_0 & m4_1;
+  const uint32_t d6_01 = m6[0] & m6[1];
+  const uint32_t dual01_any = d4_01 | d6_01;
+
+  const uint32_t d4_23 = m4_2 & m4_3;
+  const uint32_t d6_23 = m6[2] & m6[3];
+  const uint32_t dual23_any = d4_23 | d6_23;
+
+  const ptrdiff_t row_step = (ptrdiff_t)MI_SIZE * dst_stride;
+
+  do {
+    const int b = lpf_ctz32(any);
+    any &= any - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep0 = row_p + (b << MI_SIZE_LOG2);
+
+    if (quad_any & bit) {
+      if (q4 & bit) {
+        aom_lpf_vertical_4_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      } else {
+        aom_lpf_vertical_6_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (dual01_any & bit) {
+      if (d4_01 & bit) {
+        aom_lpf_vertical_4_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else {
+        aom_lpf_vertical_6_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      }
+    } else {
+      if (all[0] & bit) {
+        if (m6[0] & bit) {
+          aom_lpf_vertical_6(ep0, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(ep0, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[1] & bit) {
+        uint8_t *const ep1 = ep0 + row_step;
+        if (m6[1] & bit) {
+          aom_lpf_vertical_6(ep1, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(ep1, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+
+    uint8_t *const ep2 = ep0 + 2 * row_step;
+    if (dual23_any & bit) {
+      if (d4_23 & bit) {
+        aom_lpf_vertical_4_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      } else {
+        aom_lpf_vertical_6_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                lim, hev_thr);
+      }
+    } else {
+      if (all[2] & bit) {
+        if (m6[2] & bit) {
+          aom_lpf_vertical_6(ep2, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(ep2, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[3] & bit) {
+        uint8_t *const ep3 = ep2 + row_step;
+        if (m6[3] & bit) {
+          aom_lpf_vertical_6(ep3, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_vertical_4(ep3, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+  } while (any != 0);
+}
+
+// Keep the uniform intra fast path out-of-line so generic/inter callers keep
+// their compact stack frame and instruction footprint.
+static AOM_NOINLINE void filter_block_plane_vert_intra_fast(
+    const AV1_COMMON *const cm, const MACROBLOCKD_PLANE *const plane_ptr,
+    uint32_t mi_row, uint32_t mi_col, int plane_mi_cols, int y_range,
+    int x_range) {
+  const uint8_t level =
+      cm->lf_info.lvl[AOM_PLANE_Y][0][VERT_EDGE][INTRA_FRAME][0];
+  if (level == 0) return;
+
+  assert(level <= MAX_LOOP_FILTER);
+  const loop_filter_thresh *const limits = cm->lf_info.lfthr + level;
+  const uint8_t *const mblim = limits->mblim;
+  const uint8_t *const lim = limits->lim;
+  const uint8_t *const hev_thr = limits->hev_thr;
+  uint8_t *const dst_ptr = plane_ptr->dst.buf;
+  const int dst_stride = plane_ptr->dst.stride;
+  const int mi_stride = cm->mi_params.mi_stride;
+  MB_MODE_INFO **const mi_row_base =
+      cm->mi_params.mi_grid_base + (ptrdiff_t)mi_row * mi_stride + mi_col;
+
+  for (int base_y = 0; base_y < y_range; base_y += 4) {
+    const int group_n = AOMMIN(4, y_range - base_y);
+    uint32_t all[4] = { 0, 0, 0, 0 };
+    uint32_t m8[4] = { 0, 0, 0, 0 };
+    uint32_t m14[4] = { 0, 0, 0, 0 };
+    int min_bh0 = kBlockLpfInfo[BLOCK_128X128].px_high;
+
+    scan_vert_luma_line(mi_row_base + (ptrdiff_t)base_y * mi_stride, mi_col,
+                        x_range, &all[0], &m8[0], &m14[0], &min_bh0);
+    uint8_t *const row_p = dst_ptr + (ptrdiff_t)base_y * MI_SIZE * dst_stride;
+#if defined(__GNUC__)
+    MB_MODE_INFO **next_mi = NULL;
+    int next_w = 0;
+    const uint8_t *const nd_base =
+        (base_y + 4 < y_range) ? (row_p + 4 * MI_SIZE * (ptrdiff_t)dst_stride)
+                               : (dst_ptr + (ptrdiff_t)x_range * MI_SIZE);
+    if (base_y + 4 < y_range) {
+      next_mi = mi_row_base + (ptrdiff_t)(base_y + 4) * mi_stride;
+      next_w = x_range;
+    } else if ((int)mi_col + x_range < plane_mi_cols) {
+      next_mi = mi_row_base + x_range;
+      next_w = AOMMIN(x_range, plane_mi_cols - ((int)mi_col + x_range));
+    }
+    MB_MODE_INFO **const next_mi2 =
+        (min_bh0 < 16 && base_y + 2 < y_range)
+            ? (mi_row_base + (ptrdiff_t)(base_y + 2) * mi_stride)
+            : NULL;
+#if defined(__clang__)
+// Short stride-2 prefetch loop; vectorization/unrolling bloats code size.
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+    for (int px = 0; px < next_w; px += 2) {
+      // px < 8 prefetches 4 pixel rows (next group); +64 covers right half of
+      // superblocks wider than 64 luma pixels (next_w > 16 MI units).
+      if (px < 8) {
+        const uint8_t *const nd = nd_base + ((ptrdiff_t)px << 1) * dst_stride;
+        __builtin_prefetch(nd, 0, 1);
+        if (next_w > 16) __builtin_prefetch(nd + 64, 0, 1);
+      }
+      const MB_MODE_INFO *const m = next_mi[px];
+      if (m != NULL) {
+        __builtin_prefetch(m);
+        __builtin_prefetch(&m->tx_size);
+      }
+      if (next_mi2 != NULL) {
+        const MB_MODE_INFO *const m2 = next_mi2[px];
+        if (m2 != NULL) {
+          __builtin_prefetch(m2);
+          __builtin_prefetch(&m2->tx_size);
+        }
+      }
+    }
+#endif
+
+    if (group_n == 4 && min_bh0 >= 16) {
+      if (all[0] != 0) {
+        dispatch_vert_luma_quad_only(row_p, dst_stride, all[0], m8[0], m14[0],
+                                     mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (group_n >= 2) {
+      if (min_bh0 >= 8) {
+        all[1] = all[0];
+        m8[1] = m8[0];
+        m14[1] = m14[0];
+      } else {
+        scan_vert_luma_line(mi_row_base + (ptrdiff_t)(base_y + 1) * mi_stride,
+                            mi_col, x_range, &all[1], &m8[1], &m14[1], NULL);
+      }
+    }
+    if (group_n >= 3) {
+      int min_bh2 = kBlockLpfInfo[BLOCK_128X128].px_high;
+      scan_vert_luma_line(mi_row_base + (ptrdiff_t)(base_y + 2) * mi_stride,
+                          mi_col, x_range, &all[2], &m8[2], &m14[2], &min_bh2);
+      if (group_n == 4) {
+        if (min_bh2 >= 8) {
+          all[3] = all[2];
+          m8[3] = m8[2];
+          m14[3] = m14[2];
+        } else {
+          scan_vert_luma_line(mi_row_base + (ptrdiff_t)(base_y + 3) * mi_stride,
+                              mi_col, x_range, &all[3], &m8[3], &m14[3], NULL);
+        }
+      }
+    }
+
+    dispatch_vert_luma_group(row_p, dst_stride, all, m8, m14, mblim, lim,
+                             hev_thr);
+  }
+}
+
+static AOM_NOINLINE void filter_block_plane_vert_chroma_intra_fast(
+    const AV1_COMMON *const cm, const MACROBLOCKD_PLANE *const plane_ptr,
+    uint32_t mi_row, uint32_t mi_col, int plane, bool joint_filter_chroma,
+    int plane_mi_cols, int y_range, int x_range, uint32_t scale_horz,
+    uint32_t scale_vert) {
+  assert(plane == AOM_PLANE_U || plane == AOM_PLANE_V);
+  const uint8_t level =
+      (plane == AOM_PLANE_U)
+          ? cm->lf_info.lvl[AOM_PLANE_U][0][VERT_EDGE][INTRA_FRAME][0]
+          : cm->lf_info.lvl[AOM_PLANE_V][0][VERT_EDGE][INTRA_FRAME][0];
+  if (level == 0) return;
+
+  assert(level <= MAX_LOOP_FILTER);
+  const loop_filter_thresh *const limits = cm->lf_info.lfthr + level;
+  const uint8_t *const mblim = limits->mblim;
+  const uint8_t *const lim = limits->lim;
+  const uint8_t *const hev_thr = limits->hev_thr;
+  assert(scale_horz < 2 && scale_vert < 2);
+  const uint8_t *const uv_tx_tbl = kMaxUvTxSize[scale_horz][scale_vert];
+  const int dst_stride = plane_ptr->dst.stride;
+  const int mi_stride = cm->mi_params.mi_stride;
+  const int row_base_mi = (int)mi_row | (int)scale_vert;
+  const int col_base_mi = (int)mi_col | (int)scale_horz;
+  MB_MODE_INFO **const mi_row_base = cm->mi_params.mi_grid_base +
+                                     (ptrdiff_t)row_base_mi * mi_stride +
+                                     col_base_mi;
+  const ptrdiff_t mi_step = (ptrdiff_t)mi_stride << scale_vert;
+  uint8_t *const plane0_buf = plane_ptr[0].dst.buf;
+  uint8_t *const v_buf = joint_filter_chroma ? plane_ptr[1].dst.buf : NULL;
+
+  for (int base_y = 0; base_y < y_range; base_y += 4) {
+    const int group_n = AOMMIN(4, y_range - base_y);
+    uint32_t all[4] = { 0, 0, 0, 0 };
+    uint32_t m6[4] = { 0, 0, 0, 0 };
+    int min_h0 = kTxLpfInfo[TX_64X64].high_px;
+
+    scan_vert_chroma_line(mi_row_base + (ptrdiff_t)base_y * mi_step,
+                          (int)scale_horz, mi_col, x_range, uv_tx_tbl, &all[0],
+                          &m6[0], &min_h0);
+    const ptrdiff_t row_off = (ptrdiff_t)base_y * MI_SIZE * dst_stride;
+#if defined(__GNUC__)
+    {
+      MB_MODE_INFO **next_mi = NULL;
+      int next_w = 0;
+      ptrdiff_t next_off = 0;
+      if (base_y + 4 < y_range) {
+        next_mi = mi_row_base + (ptrdiff_t)(base_y + 4) * mi_step;
+        next_w = x_range;
+        next_off = row_off + 4 * MI_SIZE * (ptrdiff_t)dst_stride;
+      } else if ((int)(mi_col >> scale_horz) + x_range < plane_mi_cols) {
+        next_mi = mi_row_base + MAX_MIB_SIZE;
+        next_w = AOMMIN(x_range,
+                        plane_mi_cols - (int)(mi_col >> scale_horz) - x_range);
+        next_off = (ptrdiff_t)x_range * MI_SIZE;
+      }
+      if (next_w > 0) {
+        const uint8_t *const u0 = plane0_buf + next_off;
+        const uint8_t *const v0 = v_buf != NULL ? (v_buf + next_off) : NULL;
+#if defined(__clang__)
+// Short stride-2 prefetch loop; vectorization/unrolling bloats code size.
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+        for (int px = 0; px < next_w; px += 2) {
+          if (px < 8) {
+            const ptrdiff_t ro = ((ptrdiff_t)px << 1) * dst_stride;
+            const uint8_t *const up = u0 + ro;
+            __builtin_prefetch(up, 0, 1);
+            if (next_w > 16) __builtin_prefetch(up + 64, 0, 1);
+            if (v0 != NULL) {
+              const uint8_t *const vp = v0 + ro;
+              __builtin_prefetch(vp, 0, 1);
+              if (next_w > 16) __builtin_prefetch(vp + 64, 0, 1);
+            }
+          }
+          const MB_MODE_INFO *const m = next_mi[(ptrdiff_t)px << scale_horz];
+          if (m != NULL) __builtin_prefetch(m);
+        }
+      }
+    }
+#endif
+
+    if (group_n == 4 && min_h0 >= 16) {
+      if (all[0] != 0) {
+        if (joint_filter_chroma) {
+          dispatch_vert_chroma_joint_quad_only(
+              plane0_buf + row_off, v_buf + row_off, dst_stride, all[0], m6[0],
+              mblim, lim, hev_thr);
+        } else {
+          dispatch_vert_chroma_single_quad_only(plane0_buf + row_off,
+                                                dst_stride, all[0], m6[0],
+                                                mblim, lim, hev_thr);
+        }
+      }
+      continue;
+    }
+
+    if (group_n >= 2) {
+      if (min_h0 >= 8) {
+        all[1] = all[0];
+        m6[1] = m6[0];
+      } else {
+        scan_vert_chroma_line(mi_row_base + (ptrdiff_t)(base_y + 1) * mi_step,
+                              (int)scale_horz, mi_col, x_range, uv_tx_tbl,
+                              &all[1], &m6[1], NULL);
+      }
+    }
+    if (group_n >= 3) {
+      int min_h2 = kTxLpfInfo[TX_64X64].high_px;
+      scan_vert_chroma_line(mi_row_base + (ptrdiff_t)(base_y + 2) * mi_step,
+                            (int)scale_horz, mi_col, x_range, uv_tx_tbl,
+                            &all[2], &m6[2], &min_h2);
+      if (group_n == 4) {
+        if (min_h2 >= 8) {
+          all[3] = all[2];
+          m6[3] = m6[2];
+        } else {
+          scan_vert_chroma_line(mi_row_base + (ptrdiff_t)(base_y + 3) * mi_step,
+                                (int)scale_horz, mi_col, x_range, uv_tx_tbl,
+                                &all[3], &m6[3], NULL);
+        }
+      }
+    }
+
+    if (joint_filter_chroma) {
+      dispatch_vert_chroma_joint_group(plane0_buf + row_off, v_buf + row_off,
+                                       dst_stride, all, m6, mblim, lim,
+                                       hev_thr);
+    } else {
+      dispatch_vert_chroma_single_group(plane0_buf + row_off, dst_stride, all,
+                                        m6, mblim, lim, hev_thr);
+    }
+  }
+}
+#endif  // CONFIG_AV1_ENCODER
+
 void av1_filter_block_plane_vert_opt(
     const AV1_COMMON *const cm, const MACROBLOCKD *const xd,
     const MACROBLOCKD_PLANE *const plane_ptr, const uint32_t mi_row,
@@ -1189,6 +1957,14 @@ void av1_filter_block_plane_vert_opt(
   // based on maximum superblock size as this function is called for mi_col = 0,
   // MAX_MIB_SIZE, 2 * MAX_MIB_SIZE etc.
   const int x_range = AOMMIN((int)(plane_mi_cols - mi_col), MAX_MIB_SIZE);
+#if CONFIG_AV1_ENCODER
+  if (is_fast_intra_uniform(cm, xd) &&
+      (cm->lf.filter_level[0] || cm->lf.filter_level[1])) {
+    filter_block_plane_vert_intra_fast(cm, plane_ptr, mi_row, mi_col,
+                                       plane_mi_cols, y_range, x_range);
+    return;
+  }
+#endif
   const ptrdiff_t mode_step = 1;
   for (int y = 0; y < y_range; y++) {
     const uint32_t curr_y = mi_row + y;
@@ -1257,6 +2033,22 @@ void av1_filter_block_plane_vert_opt_chroma(
              ((1 << num_mis_in_lpf_unit_height_log2) >> scale_vert));
   const int x_range = AOMMIN((int)(plane_mi_cols - (mi_col >> scale_horz)),
                              (MAX_MIB_SIZE >> scale_horz));
+#if CONFIG_AV1_ENCODER
+  if (is_fast_intra_uniform(cm, xd) &&
+      (!joint_filter_chroma
+           ? (plane == AOM_PLANE_U ? cm->lf.filter_level_u
+                                   : cm->lf.filter_level_v) != 0
+           : (cm->lf.filter_level_u != 0 &&
+              cm->lf.filter_level_u == cm->lf.filter_level_v &&
+              cm->lf_info.lvl[AOM_PLANE_U][0][VERT_EDGE][INTRA_FRAME][0] ==
+                  cm->lf_info
+                      .lvl[AOM_PLANE_V][0][VERT_EDGE][INTRA_FRAME][0]))) {
+    filter_block_plane_vert_chroma_intra_fast(
+        cm, plane_ptr, mi_row, mi_col, plane, joint_filter_chroma,
+        plane_mi_cols, y_range, x_range, scale_horz, scale_vert);
+    return;
+  }
+#endif
   const ptrdiff_t mode_step = (ptrdiff_t)1 << scale_horz;
 
   for (int y = 0; y < y_range; y++) {
@@ -1768,6 +2560,667 @@ void av1_filter_block_plane_horz(const AV1_COMMON *const cm,
   }
 }
 
+#if CONFIG_AV1_ENCODER
+static AOM_FORCE_INLINE void scan_horz_luma_line(
+    MB_MODE_INFO *const *const mi_col_ptr, int mi_stride, uint32_t mi_row,
+    int y_range, uint32_t *const all_out, uint32_t *const m8_out,
+    uint32_t *const m14_out, int *const min_bw_out) {
+  uint32_t all = 0, m8 = 0, m14 = 0;
+  int min_block_width = kBlockLpfInfo[BLOCK_128X128].px_wide;
+  uint8_t pv_flen = 4;
+  int y = 0;
+
+  if (mi_row > 0) {
+    const MB_MODE_INFO *const mi_prev = mi_col_ptr[-mi_stride];
+    assert(mi_prev);
+    assert(mi_prev->tx_size < TX_SIZES_ALL);
+    assert((unsigned)mi_prev->bsize < BLOCK_SIZES_ALL);
+    pv_flen = kTxLpfInfo[mi_prev->tx_size].horz_flen_luma;
+    min_block_width = kBlockLpfInfo[mi_prev->bsize].px_wide;
+  }
+
+  while (y < y_range) {
+    const MB_MODE_INFO *const mbmi = mi_col_ptr[(ptrdiff_t)y * mi_stride];
+    assert(mbmi);
+    const BLOCK_SIZE bsize = mbmi->bsize;
+    const TX_SIZE ts = mbmi->tx_size;
+    assert((unsigned)bsize < BLOCK_SIZES_ALL);
+    assert(ts < TX_SIZES_ALL);
+    const TxLpfInfo tx_info = kTxLpfInfo[ts];
+    const BlockLpfInfo blk_info = kBlockLpfInfo[bsize];
+    const int txh_mi = tx_info.high_unit;
+    const int bh_mi = blk_info.mi_high;
+    // Handle partial/subimage start offsets that may be < bh_mi aligned.
+    const int rem_bh =
+        (y == 0) ? (bh_mi - (int)(mi_row & (uint32_t)(bh_mi - 1))) : bh_mi;
+    const int blk_end = AOMMIN(y + rem_bh, y_range);
+    const uint8_t self_flen = tx_info.horz_flen_luma;
+    min_block_width = AOMMIN(min_block_width, (int)blk_info.px_wide);
+
+    if (y > 0 || mi_row > 0) {
+      assert((unsigned)y < MAX_MIB_SIZE);
+      const uint8_t flen = AOMMIN(self_flen, pv_flen);
+      const uint32_t bit = 1u << (unsigned)y;
+      all |= bit;
+      if (flen == 8) m8 |= bit;
+      if (flen == 14) m14 |= bit;
+    }
+    y += txh_mi;
+
+    if (y < blk_end) {
+      uint32_t inner_bits = 0;
+#if defined(__clang__)
+// Short runtime-bounded mask loop; vector setup and unrolling increase size.
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+      do {
+        assert((unsigned)y < MAX_MIB_SIZE);
+        inner_bits |= 1u << (unsigned)y;
+        y += txh_mi;
+      } while (y < blk_end);
+      all |= inner_bits;
+      if (self_flen == 8) m8 |= inner_bits;
+      if (self_flen == 14) m14 |= inner_bits;
+    }
+    pv_flen = self_flen;
+  }
+
+  *all_out = all;
+  *m8_out = m8;
+  *m14_out = m14;
+  if (min_bw_out != NULL) *min_bw_out = min_block_width;
+}
+
+static AOM_FORCE_INLINE void filter_horz_luma_single(
+    uint8_t *const ep, int dst_stride, uint32_t bit, uint32_t m8, uint32_t m14,
+    const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  if (m8 & bit) {
+    aom_lpf_horizontal_8(ep, dst_stride, mblim, lim, hev_thr);
+  } else if (m14 & bit) {
+    aom_lpf_horizontal_14(ep, dst_stride, mblim, lim, hev_thr);
+  } else {
+    aom_lpf_horizontal_4(ep, dst_stride, mblim, lim, hev_thr);
+  }
+}
+
+static AOM_FORCE_INLINE void dispatch_horz_luma_quad_only(
+    uint8_t *const col_p, int dst_stride, uint32_t all, uint32_t m8,
+    uint32_t m14, const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  assert(all != 0);
+  do {
+    const int b = lpf_ctz32(all);
+    all &= all - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep = col_p + ((ptrdiff_t)b << MI_SIZE_LOG2) * dst_stride;
+    if (m8 & bit) {
+      aom_lpf_horizontal_8_quad(ep, dst_stride, mblim, lim, hev_thr);
+    } else if (m14 & bit) {
+      aom_lpf_horizontal_14_quad(ep, dst_stride, mblim, lim, hev_thr);
+    } else {
+      aom_lpf_horizontal_4_quad(ep, dst_stride, mblim, lim, hev_thr);
+    }
+  } while (all != 0);
+}
+
+static AOM_FORCE_INLINE void dispatch_horz_luma_group(
+    uint8_t *const col_p, int dst_stride, const uint32_t all[4],
+    const uint32_t m8[4], const uint32_t m14[4], const uint8_t *const mblim,
+    const uint8_t *const lim, const uint8_t *const hev_thr) {
+  uint32_t any = all[0] | all[1] | all[2] | all[3];
+  if (any == 0) return;
+
+  const uint32_t m4_0 = all[0] ^ m8[0] ^ m14[0];
+  const uint32_t m4_1 = all[1] ^ m8[1] ^ m14[1];
+  const uint32_t m4_2 = all[2] ^ m8[2] ^ m14[2];
+  const uint32_t m4_3 = all[3] ^ m8[3] ^ m14[3];
+
+  const uint32_t q4 = m4_0 & m4_1 & m4_2 & m4_3;
+  const uint32_t q8 = m8[0] & m8[1] & m8[2] & m8[3];
+  const uint32_t q14 = m14[0] & m14[1] & m14[2] & m14[3];
+  const uint32_t quad_any = q4 | q8 | q14;
+
+  const uint32_t d4_01 = m4_0 & m4_1;
+  const uint32_t d8_01 = m8[0] & m8[1];
+  const uint32_t d14_01 = m14[0] & m14[1];
+  const uint32_t dual01_any = d4_01 | d8_01 | d14_01;
+
+  const uint32_t d4_23 = m4_2 & m4_3;
+  const uint32_t d8_23 = m8[2] & m8[3];
+  const uint32_t d14_23 = m14[2] & m14[3];
+  const uint32_t dual23_any = d4_23 | d8_23 | d14_23;
+
+  do {
+    const int b = lpf_ctz32(any);
+    any &= any - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep0 = col_p + ((ptrdiff_t)b << MI_SIZE_LOG2) * dst_stride;
+
+    if (quad_any & bit) {
+      if (q4 & bit) {
+        aom_lpf_horizontal_4_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      } else if (q8 & bit) {
+        aom_lpf_horizontal_8_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_14_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (dual01_any & bit) {
+      if (d4_01 & bit) {
+        aom_lpf_horizontal_4_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else if (d8_01 & bit) {
+        aom_lpf_horizontal_8_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_14_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                   lim, hev_thr);
+      }
+    } else {
+      if (all[0] & bit) {
+        filter_horz_luma_single(ep0, dst_stride, bit, m8[0], m14[0], mblim, lim,
+                                hev_thr);
+      }
+      if (all[1] & bit) {
+        filter_horz_luma_single(ep0 + MI_SIZE, dst_stride, bit, m8[1], m14[1],
+                                mblim, lim, hev_thr);
+      }
+    }
+
+    uint8_t *const ep2 = ep0 + 2 * MI_SIZE;
+    if (dual23_any & bit) {
+      if (d4_23 & bit) {
+        aom_lpf_horizontal_4_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else if (d8_23 & bit) {
+        aom_lpf_horizontal_8_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_14_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                   lim, hev_thr);
+      }
+    } else {
+      if (all[2] & bit) {
+        filter_horz_luma_single(ep2, dst_stride, bit, m8[2], m14[2], mblim, lim,
+                                hev_thr);
+      }
+      if (all[3] & bit) {
+        filter_horz_luma_single(ep2 + MI_SIZE, dst_stride, bit, m8[3], m14[3],
+                                mblim, lim, hev_thr);
+      }
+    }
+  } while (any != 0);
+}
+
+static AOM_FORCE_INLINE void scan_horz_chroma_line(
+    MB_MODE_INFO *const *const mi_col_ptr, int mi_stride, int scale_vert,
+    uint32_t mi_row, int y_range, const uint8_t *const uv_tx_tbl,
+    uint32_t *const all_out, uint32_t *const m6_out, int *const min_w_out) {
+  uint32_t all = 0, m6 = 0;
+  int min_width = kTxLpfInfo[TX_64X64].wide_px;
+  uint8_t pv_flen = 4;
+  const ptrdiff_t y_step_mi = (ptrdiff_t)mi_stride << scale_vert;
+
+  if (mi_row > 0) {
+    const MB_MODE_INFO *const mi_prev = mi_col_ptr[-y_step_mi];
+    assert(mi_prev);
+    assert((unsigned)mi_prev->bsize < BLOCK_SIZES_ALL);
+    const TX_SIZE pv_ts = (TX_SIZE)uv_tx_tbl[mi_prev->bsize];
+    assert(pv_ts < TX_SIZES_ALL);
+    const TxLpfInfo pv_info = kTxLpfInfo[pv_ts];
+    pv_flen = pv_info.horz_flen_chroma;
+    min_width = pv_info.wide_px;
+  }
+
+  for (int y = 0; y < y_range;) {
+    const MB_MODE_INFO *const mbmi =
+        mi_col_ptr[((ptrdiff_t)y << scale_vert) * mi_stride];
+    assert(mbmi);
+    assert((unsigned)mbmi->bsize < BLOCK_SIZES_ALL);
+    const TX_SIZE ts = (TX_SIZE)uv_tx_tbl[mbmi->bsize];
+    assert(ts < TX_SIZES_ALL);
+    const TxLpfInfo tx_info = kTxLpfInfo[ts];
+    const uint8_t self_flen = tx_info.horz_flen_chroma;
+    min_width = AOMMIN(min_width, (int)tx_info.wide_px);
+
+    if (y > 0 || mi_row > 0) {
+      assert((unsigned)y < MAX_MIB_SIZE);
+      const uint32_t bit = 1u << (unsigned)y;
+      all |= bit;
+      if (AOMMIN(self_flen, pv_flen) == 6) m6 |= bit;
+    }
+    pv_flen = self_flen;
+    y += tx_info.high_unit;
+  }
+
+  *all_out = all;
+  *m6_out = m6;
+  if (min_w_out != NULL) *min_w_out = min_width;
+}
+
+static AOM_FORCE_INLINE void dispatch_horz_chroma_joint_quad_only(
+    uint8_t *const u_col_p, uint8_t *const v_col_p, int dst_stride,
+    uint32_t all, uint32_t m6, const uint8_t *const mblim,
+    const uint8_t *const lim, const uint8_t *const hev_thr) {
+  assert(all != 0);
+  do {
+    const int b = lpf_ctz32(all);
+    all &= all - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    const ptrdiff_t y_off = ((ptrdiff_t)b << MI_SIZE_LOG2) * dst_stride;
+    uint8_t *const u_ep = u_col_p + y_off;
+    uint8_t *const v_ep = v_col_p + y_off;
+    if (m6 & bit) {
+      aom_lpf_horizontal_6_quad(u_ep, dst_stride, mblim, lim, hev_thr);
+      aom_lpf_horizontal_6_quad(v_ep, dst_stride, mblim, lim, hev_thr);
+    } else {
+      aom_lpf_horizontal_4_quad(u_ep, dst_stride, mblim, lim, hev_thr);
+      aom_lpf_horizontal_4_quad(v_ep, dst_stride, mblim, lim, hev_thr);
+    }
+  } while (all != 0);
+}
+
+static AOM_FORCE_INLINE void dispatch_horz_chroma_joint_group(
+    uint8_t *const u_col_p, uint8_t *const v_col_p, int dst_stride,
+    const uint32_t all[4], const uint32_t m6[4], const uint8_t *const mblim,
+    const uint8_t *const lim, const uint8_t *const hev_thr) {
+  uint32_t any = all[0] | all[1] | all[2] | all[3];
+  if (any == 0) return;
+
+  const uint32_t m4_0 = all[0] ^ m6[0];
+  const uint32_t m4_1 = all[1] ^ m6[1];
+  const uint32_t m4_2 = all[2] ^ m6[2];
+  const uint32_t m4_3 = all[3] ^ m6[3];
+
+  const uint32_t q4 = m4_0 & m4_1 & m4_2 & m4_3;
+  const uint32_t q6 = m6[0] & m6[1] & m6[2] & m6[3];
+  const uint32_t quad_any = q4 | q6;
+
+  const uint32_t d4_01 = m4_0 & m4_1;
+  const uint32_t d6_01 = m6[0] & m6[1];
+  const uint32_t dual01_any = d4_01 | d6_01;
+
+  const uint32_t d4_23 = m4_2 & m4_3;
+  const uint32_t d6_23 = m6[2] & m6[3];
+  const uint32_t dual23_any = d4_23 | d6_23;
+
+  do {
+    const int b = lpf_ctz32(any);
+    any &= any - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    const ptrdiff_t y_off = ((ptrdiff_t)b << MI_SIZE_LOG2) * dst_stride;
+    uint8_t *const u_ep0 = u_col_p + y_off;
+    uint8_t *const v_ep0 = v_col_p + y_off;
+
+    if (quad_any & bit) {
+      if (q4 & bit) {
+        aom_lpf_horizontal_4_quad(u_ep0, dst_stride, mblim, lim, hev_thr);
+        aom_lpf_horizontal_4_quad(v_ep0, dst_stride, mblim, lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_6_quad(u_ep0, dst_stride, mblim, lim, hev_thr);
+        aom_lpf_horizontal_6_quad(v_ep0, dst_stride, mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (dual01_any & bit) {
+      if (d4_01 & bit) {
+        aom_lpf_horizontal_4_dual(u_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+        aom_lpf_horizontal_4_dual(v_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_6_dual(u_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+        aom_lpf_horizontal_6_dual(v_ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      }
+    } else {
+      if (all[0] & bit) {
+        if (m6[0] & bit) {
+          aom_lpf_horizontal_6(u_ep0, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_6(v_ep0, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(u_ep0, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_4(v_ep0, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[1] & bit) {
+        uint8_t *const u_ep1 = u_ep0 + MI_SIZE;
+        uint8_t *const v_ep1 = v_ep0 + MI_SIZE;
+        if (m6[1] & bit) {
+          aom_lpf_horizontal_6(u_ep1, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_6(v_ep1, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(u_ep1, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_4(v_ep1, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+
+    uint8_t *const u_ep2 = u_ep0 + 2 * MI_SIZE;
+    uint8_t *const v_ep2 = v_ep0 + 2 * MI_SIZE;
+    if (dual23_any & bit) {
+      if (d4_23 & bit) {
+        aom_lpf_horizontal_4_dual(u_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+        aom_lpf_horizontal_4_dual(v_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_6_dual(u_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+        aom_lpf_horizontal_6_dual(v_ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      }
+    } else {
+      if (all[2] & bit) {
+        if (m6[2] & bit) {
+          aom_lpf_horizontal_6(u_ep2, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_6(v_ep2, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(u_ep2, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_4(v_ep2, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[3] & bit) {
+        uint8_t *const u_ep3 = u_ep2 + MI_SIZE;
+        uint8_t *const v_ep3 = v_ep2 + MI_SIZE;
+        if (m6[3] & bit) {
+          aom_lpf_horizontal_6(u_ep3, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_6(v_ep3, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(u_ep3, dst_stride, mblim, lim, hev_thr);
+          aom_lpf_horizontal_4(v_ep3, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+  } while (any != 0);
+}
+
+// Keep split-level / single-plane chroma dispatch out of the hot joint path.
+static AOM_NOINLINE void dispatch_horz_chroma_single_quad_only(
+    uint8_t *const col_p, int dst_stride, uint32_t all, uint32_t m6,
+    const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  assert(all != 0);
+  do {
+    const int b = lpf_ctz32(all);
+    all &= all - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep = col_p + ((ptrdiff_t)b << MI_SIZE_LOG2) * dst_stride;
+    if (m6 & bit) {
+      aom_lpf_horizontal_6_quad(ep, dst_stride, mblim, lim, hev_thr);
+    } else {
+      aom_lpf_horizontal_4_quad(ep, dst_stride, mblim, lim, hev_thr);
+    }
+  } while (all != 0);
+}
+
+// Keep split-level / single-plane chroma dispatch out of the hot joint path.
+static AOM_NOINLINE void dispatch_horz_chroma_single_group(
+    uint8_t *const col_p, int dst_stride, const uint32_t all[4],
+    const uint32_t m6[4], const uint8_t *const mblim, const uint8_t *const lim,
+    const uint8_t *const hev_thr) {
+  uint32_t any = all[0] | all[1] | all[2] | all[3];
+  if (any == 0) return;
+
+  const uint32_t m4_0 = all[0] ^ m6[0];
+  const uint32_t m4_1 = all[1] ^ m6[1];
+  const uint32_t m4_2 = all[2] ^ m6[2];
+  const uint32_t m4_3 = all[3] ^ m6[3];
+
+  const uint32_t q4 = m4_0 & m4_1 & m4_2 & m4_3;
+  const uint32_t q6 = m6[0] & m6[1] & m6[2] & m6[3];
+  const uint32_t quad_any = q4 | q6;
+
+  const uint32_t d4_01 = m4_0 & m4_1;
+  const uint32_t d6_01 = m6[0] & m6[1];
+  const uint32_t dual01_any = d4_01 | d6_01;
+
+  const uint32_t d4_23 = m4_2 & m4_3;
+  const uint32_t d6_23 = m6[2] & m6[3];
+  const uint32_t dual23_any = d4_23 | d6_23;
+
+  do {
+    const int b = lpf_ctz32(any);
+    any &= any - 1u;
+    const uint32_t bit = 1u << (unsigned)b;
+    uint8_t *const ep0 = col_p + ((ptrdiff_t)b << MI_SIZE_LOG2) * dst_stride;
+
+    if (quad_any & bit) {
+      if (q4 & bit) {
+        aom_lpf_horizontal_4_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_6_quad(ep0, dst_stride, mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (dual01_any & bit) {
+      if (d4_01 & bit) {
+        aom_lpf_horizontal_4_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_6_dual(ep0, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      }
+    } else {
+      if (all[0] & bit) {
+        if (m6[0] & bit) {
+          aom_lpf_horizontal_6(ep0, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(ep0, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[1] & bit) {
+        uint8_t *const ep1 = ep0 + MI_SIZE;
+        if (m6[1] & bit) {
+          aom_lpf_horizontal_6(ep1, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(ep1, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+
+    uint8_t *const ep2 = ep0 + 2 * MI_SIZE;
+    if (dual23_any & bit) {
+      if (d4_23 & bit) {
+        aom_lpf_horizontal_4_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      } else {
+        aom_lpf_horizontal_6_dual(ep2, dst_stride, mblim, lim, hev_thr, mblim,
+                                  lim, hev_thr);
+      }
+    } else {
+      if (all[2] & bit) {
+        if (m6[2] & bit) {
+          aom_lpf_horizontal_6(ep2, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(ep2, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+      if (all[3] & bit) {
+        uint8_t *const ep3 = ep2 + MI_SIZE;
+        if (m6[3] & bit) {
+          aom_lpf_horizontal_6(ep3, dst_stride, mblim, lim, hev_thr);
+        } else {
+          aom_lpf_horizontal_4(ep3, dst_stride, mblim, lim, hev_thr);
+        }
+      }
+    }
+  } while (any != 0);
+}
+
+// Keep the uniform intra fast path out-of-line so generic/inter callers keep
+// their compact stack frame and instruction footprint.
+static AOM_NOINLINE void filter_block_plane_horz_intra_fast(
+    const AV1_COMMON *const cm, const MACROBLOCKD_PLANE *const plane_ptr,
+    uint32_t mi_row, uint32_t mi_col, int y_range, int x_range) {
+  const uint8_t level =
+      cm->lf_info.lvl[AOM_PLANE_Y][0][HORZ_EDGE][INTRA_FRAME][0];
+  if (level == 0) return;
+  assert(y_range <= MAX_MIB_SIZE);
+
+  assert(level <= MAX_LOOP_FILTER);
+  const loop_filter_thresh *const limits = cm->lf_info.lfthr + level;
+  const uint8_t *const mblim = limits->mblim;
+  const uint8_t *const lim = limits->lim;
+  const uint8_t *const hev_thr = limits->hev_thr;
+  uint8_t *const dst_ptr = plane_ptr->dst.buf;
+  const int dst_stride = plane_ptr->dst.stride;
+  const int mi_stride = cm->mi_params.mi_stride;
+  MB_MODE_INFO **const mi_row_base =
+      cm->mi_params.mi_grid_base + (ptrdiff_t)mi_row * mi_stride + mi_col;
+
+  for (int base_x = 0; base_x < x_range; base_x += 4) {
+    const int group_n = AOMMIN(4, x_range - base_x);
+    uint32_t all[4] = { 0, 0, 0, 0 };
+    uint32_t m8[4] = { 0, 0, 0, 0 };
+    uint32_t m14[4] = { 0, 0, 0, 0 };
+    int min_bw0 = kBlockLpfInfo[BLOCK_128X128].px_wide;
+
+    scan_horz_luma_line(mi_row_base + base_x, mi_stride, mi_row, y_range,
+                        &all[0], &m8[0], &m14[0], &min_bw0);
+    uint8_t *const col_p = dst_ptr + (ptrdiff_t)base_x * MI_SIZE;
+
+    if (group_n == 4 && min_bw0 >= 16) {
+      if (all[0] != 0) {
+        dispatch_horz_luma_quad_only(col_p, dst_stride, all[0], m8[0], m14[0],
+                                     mblim, lim, hev_thr);
+      }
+      continue;
+    }
+
+    if (group_n >= 2) {
+      if (min_bw0 >= 8) {
+        all[1] = all[0];
+        m8[1] = m8[0];
+        m14[1] = m14[0];
+      } else {
+        scan_horz_luma_line(mi_row_base + base_x + 1, mi_stride, mi_row,
+                            y_range, &all[1], &m8[1], &m14[1], NULL);
+      }
+    }
+    if (group_n >= 3) {
+      int min_bw2 = kBlockLpfInfo[BLOCK_128X128].px_wide;
+      scan_horz_luma_line(mi_row_base + base_x + 2, mi_stride, mi_row, y_range,
+                          &all[2], &m8[2], &m14[2], &min_bw2);
+      if (group_n == 4) {
+        if (min_bw2 >= 8) {
+          all[3] = all[2];
+          m8[3] = m8[2];
+          m14[3] = m14[2];
+        } else {
+          scan_horz_luma_line(mi_row_base + base_x + 3, mi_stride, mi_row,
+                              y_range, &all[3], &m8[3], &m14[3], NULL);
+        }
+      }
+    }
+
+    dispatch_horz_luma_group(col_p, dst_stride, all, m8, m14, mblim, lim,
+                             hev_thr);
+  }
+}
+
+static AOM_NOINLINE void filter_block_plane_horz_chroma_intra_fast(
+    const AV1_COMMON *const cm, const MACROBLOCKD_PLANE *const plane_ptr,
+    uint32_t mi_row, uint32_t mi_col, int plane, bool joint_filter_chroma,
+    int y_range, int x_range, uint32_t scale_horz, uint32_t scale_vert) {
+  assert(plane == AOM_PLANE_U || plane == AOM_PLANE_V);
+  const uint8_t level =
+      (plane == AOM_PLANE_U)
+          ? cm->lf_info.lvl[AOM_PLANE_U][0][HORZ_EDGE][INTRA_FRAME][0]
+          : cm->lf_info.lvl[AOM_PLANE_V][0][HORZ_EDGE][INTRA_FRAME][0];
+  if (level == 0) return;
+  assert(y_range <= MAX_MIB_SIZE);
+
+  assert(level <= MAX_LOOP_FILTER);
+  const loop_filter_thresh *const limits = cm->lf_info.lfthr + level;
+  const uint8_t *const mblim = limits->mblim;
+  const uint8_t *const lim = limits->lim;
+  const uint8_t *const hev_thr = limits->hev_thr;
+  assert(scale_horz < 2 && scale_vert < 2);
+  const uint8_t *const uv_tx_tbl = kMaxUvTxSize[scale_horz][scale_vert];
+  const int dst_stride = plane_ptr->dst.stride;
+  const int mi_stride = cm->mi_params.mi_stride;
+  const int row_base_mi = (int)mi_row | (int)scale_vert;
+  const int col_base_mi = (int)mi_col | (int)scale_horz;
+  MB_MODE_INFO **const mi_row_base =
+      cm->mi_params.mi_grid_base + (ptrdiff_t)row_base_mi * mi_stride;
+
+  for (int base_x = 0; base_x < x_range; base_x += 4) {
+    const int group_n = AOMMIN(4, x_range - base_x);
+    uint32_t all[4] = { 0, 0, 0, 0 };
+    uint32_t m6[4] = { 0, 0, 0, 0 };
+    int min_w0 = kTxLpfInfo[TX_64X64].wide_px;
+
+    scan_horz_chroma_line(
+        mi_row_base + col_base_mi + ((ptrdiff_t)base_x << scale_horz),
+        mi_stride, (int)scale_vert, mi_row, y_range, uv_tx_tbl, &all[0], &m6[0],
+        &min_w0);
+    const ptrdiff_t col_off = (ptrdiff_t)base_x * MI_SIZE;
+
+    if (group_n == 4 && min_w0 >= 16) {
+      if (all[0] != 0) {
+        if (joint_filter_chroma) {
+          dispatch_horz_chroma_joint_quad_only(
+              plane_ptr[0].dst.buf + col_off, plane_ptr[1].dst.buf + col_off,
+              dst_stride, all[0], m6[0], mblim, lim, hev_thr);
+        } else {
+          dispatch_horz_chroma_single_quad_only(plane_ptr->dst.buf + col_off,
+                                                dst_stride, all[0], m6[0],
+                                                mblim, lim, hev_thr);
+        }
+      }
+      continue;
+    }
+
+    if (group_n >= 2) {
+      if (min_w0 >= 8) {
+        all[1] = all[0];
+        m6[1] = m6[0];
+      } else {
+        scan_horz_chroma_line(
+            mi_row_base + col_base_mi + ((ptrdiff_t)(base_x + 1) << scale_horz),
+            mi_stride, (int)scale_vert, mi_row, y_range, uv_tx_tbl, &all[1],
+            &m6[1], NULL);
+      }
+    }
+    if (group_n >= 3) {
+      int min_w2 = kTxLpfInfo[TX_64X64].wide_px;
+      scan_horz_chroma_line(
+          mi_row_base + col_base_mi + ((ptrdiff_t)(base_x + 2) << scale_horz),
+          mi_stride, (int)scale_vert, mi_row, y_range, uv_tx_tbl, &all[2],
+          &m6[2], &min_w2);
+      if (group_n == 4) {
+        if (min_w2 >= 8) {
+          all[3] = all[2];
+          m6[3] = m6[2];
+        } else {
+          scan_horz_chroma_line(mi_row_base + col_base_mi +
+                                    ((ptrdiff_t)(base_x + 3) << scale_horz),
+                                mi_stride, (int)scale_vert, mi_row, y_range,
+                                uv_tx_tbl, &all[3], &m6[3], NULL);
+        }
+      }
+    }
+
+    if (joint_filter_chroma) {
+      dispatch_horz_chroma_joint_group(
+          plane_ptr[0].dst.buf + col_off, plane_ptr[1].dst.buf + col_off,
+          dst_stride, all, m6, mblim, lim, hev_thr);
+    } else {
+      dispatch_horz_chroma_single_group(plane_ptr->dst.buf + col_off,
+                                        dst_stride, all, m6, mblim, lim,
+                                        hev_thr);
+    }
+  }
+}
+#endif  // CONFIG_AV1_ENCODER
+
 void av1_filter_block_plane_horz_opt(
     const AV1_COMMON *const cm, const MACROBLOCKD *const xd,
     const MACROBLOCKD_PLANE *const plane_ptr, const uint32_t mi_row,
@@ -1784,7 +3237,14 @@ void av1_filter_block_plane_horz_opt(
   const int y_range = AOMMIN((int)(plane_mi_rows - mi_row),
                              (1 << num_mis_in_lpf_unit_height_log2));
   const int x_range = AOMMIN((int)(plane_mi_cols - mi_col), MAX_MIB_SIZE);
-
+#if CONFIG_AV1_ENCODER
+  if (is_fast_intra_uniform(cm, xd) &&
+      (cm->lf.filter_level[0] || cm->lf.filter_level[1])) {
+    filter_block_plane_horz_intra_fast(cm, plane_ptr, mi_row, mi_col, y_range,
+                                       x_range);
+    return;
+  }
+#endif
   const ptrdiff_t mode_step = cm->mi_params.mi_stride;
   for (int x = 0; x < x_range; x++) {
     const uint32_t curr_x = mi_col + x;
@@ -1853,6 +3313,22 @@ void av1_filter_block_plane_horz_opt_chroma(
              ((1 << num_mis_in_lpf_unit_height_log2) >> scale_vert));
   const int x_range = AOMMIN((int)(plane_mi_cols - (mi_col >> scale_horz)),
                              (MAX_MIB_SIZE >> scale_horz));
+#if CONFIG_AV1_ENCODER
+  if (is_fast_intra_uniform(cm, xd) &&
+      (!joint_filter_chroma
+           ? (plane == AOM_PLANE_U ? cm->lf.filter_level_u
+                                   : cm->lf.filter_level_v) != 0
+           : (cm->lf.filter_level_u != 0 &&
+              cm->lf.filter_level_u == cm->lf.filter_level_v &&
+              cm->lf_info.lvl[AOM_PLANE_U][0][HORZ_EDGE][INTRA_FRAME][0] ==
+                  cm->lf_info
+                      .lvl[AOM_PLANE_V][0][HORZ_EDGE][INTRA_FRAME][0]))) {
+    filter_block_plane_horz_chroma_intra_fast(
+        cm, plane_ptr, mi_row, mi_col, plane, joint_filter_chroma, y_range,
+        x_range, scale_horz, scale_vert);
+    return;
+  }
+#endif
   const ptrdiff_t mode_step = cm->mi_params.mi_stride << scale_vert;
   for (int x = 0; x < x_range; x++) {
     const uint32_t y_start = mi_row + (0 << scale_vert);
@@ -1886,8 +3362,8 @@ void av1_filter_block_plane_horz_opt_chroma(
 
     for (int y = 0; y < y_range;) {
       // inner loop always filter vertical edges in a MI block. If MI size
-      // is 8x8, it will first filter the vertical edge aligned with a 8x8
-      // block. If 4x4 transform is used, it will then filter the internal
+      // is 8x8, it will filter the vertical edge aligned with a 8x8 block.
+      // If 4x4 transform is used, it will then filter the internal
       // edge aligned with a 4x4 block
       if (*tx_size == TX_INVALID) {
         params->filter_length = 0;
