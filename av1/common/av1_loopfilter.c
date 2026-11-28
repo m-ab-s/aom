@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <math.h>
 
 #include "config/aom_config.h"
@@ -193,6 +194,113 @@ void av1_loop_filter_frame_init(AV1_COMMON *cm, int plane_start,
   }
 }
 
+static const uint8_t kMaxUvTxSize[2][2][BLOCK_SIZES_ALL] = {
+  {
+      // ss_x = 0, ss_y = 0 (4:4:4)
+      {
+          TX_4X4,   TX_4X8,   TX_8X4,   TX_8X8,   TX_8X16,  TX_16X8,
+          TX_16X16, TX_16X32, TX_32X16, TX_32X32, TX_32X32, TX_32X32,
+          TX_32X32, TX_32X32, TX_32X32, TX_32X32, TX_4X16,  TX_16X4,
+          TX_8X32,  TX_32X8,  TX_16X32, TX_32X16,
+      },
+      // ss_x = 0, ss_y = 1 (unreachable in AV1; 4:4:0 is unsupported)
+      {
+          TX_4X4,   TX_4X4,     TX_INVALID, TX_8X4,     TX_8X8,   TX_INVALID,
+          TX_16X8,  TX_16X16,   TX_INVALID, TX_32X16,   TX_32X32, TX_INVALID,
+          TX_32X32, TX_32X32,   TX_INVALID, TX_32X32,   TX_4X8,   TX_INVALID,
+          TX_8X16,  TX_INVALID, TX_16X32,   TX_INVALID,
+      },
+  },
+  {
+      // ss_x = 1, ss_y = 0 (4:2:2)
+      {
+          TX_4X4,     TX_INVALID, TX_4X4,     TX_4X8,   TX_INVALID, TX_8X8,
+          TX_8X16,    TX_INVALID, TX_16X16,   TX_16X32, TX_INVALID, TX_32X32,
+          TX_32X32,   TX_INVALID, TX_32X32,   TX_32X32, TX_INVALID, TX_8X4,
+          TX_INVALID, TX_16X8,    TX_INVALID, TX_32X16,
+      },
+      // ss_x = 1, ss_y = 1 (4:2:0)
+      {
+          TX_4X4,   TX_4X4,   TX_4X4,   TX_4X4,   TX_4X8,   TX_8X4,
+          TX_8X8,   TX_8X16,  TX_16X8,  TX_16X16, TX_16X32, TX_32X16,
+          TX_32X32, TX_32X32, TX_32X32, TX_32X32, TX_4X8,   TX_8X4,
+          TX_4X16,  TX_16X4,  TX_8X32,  TX_32X8,
+      },
+  },
+};
+
+// Filter length across an edge is AOMMIN(curr_flen, prev_flen) per direction.
+// *_unit fields are in 4x4 MI units; *_px fields are in pixels.
+typedef struct {
+  uint8_t wide_unit;
+  uint8_t high_unit;
+  uint8_t vert_flen_luma;
+  uint8_t horz_flen_luma;
+  uint8_t vert_flen_chroma;
+  uint8_t horz_flen_chroma;
+  uint8_t wide_px;
+  uint8_t high_px;
+} TxLpfInfo;
+
+// mi_* fields are in 4x4 MI units; px_* fields are in pixels.
+typedef struct {
+  uint8_t mi_wide;
+  uint8_t mi_high;
+  uint8_t px_wide;
+  uint8_t px_high;
+} BlockLpfInfo;
+
+static_assert(TX_SIZES_ALL == 19, "kTxLpfInfo must match TX_SIZES_ALL");
+static_assert(BLOCK_SIZES_ALL == 22,
+              "kBlockLpfInfo and kMaxUvTxSize must match BLOCK_SIZES_ALL");
+
+static const TxLpfInfo kTxLpfInfo[TX_SIZES_ALL] = {
+  { 1, 1, 4, 4, 4, 4, 4, 4 },        // TX_4X4
+  { 2, 2, 8, 8, 6, 6, 8, 8 },        // TX_8X8
+  { 4, 4, 14, 14, 6, 6, 16, 16 },    // TX_16X16
+  { 8, 8, 14, 14, 6, 6, 32, 32 },    // TX_32X32
+  { 16, 16, 14, 14, 6, 6, 64, 64 },  // TX_64X64
+  { 1, 2, 4, 8, 4, 6, 4, 8 },        // TX_4X8
+  { 2, 1, 8, 4, 6, 4, 8, 4 },        // TX_8X4
+  { 2, 4, 8, 14, 6, 6, 8, 16 },      // TX_8X16
+  { 4, 2, 14, 8, 6, 6, 16, 8 },      // TX_16X8
+  { 4, 8, 14, 14, 6, 6, 16, 32 },    // TX_16X32
+  { 8, 4, 14, 14, 6, 6, 32, 16 },    // TX_32X16
+  { 8, 16, 14, 14, 6, 6, 32, 64 },   // TX_32X64
+  { 16, 8, 14, 14, 6, 6, 64, 32 },   // TX_64X32
+  { 1, 4, 4, 14, 4, 6, 4, 16 },      // TX_4X16
+  { 4, 1, 14, 4, 6, 4, 16, 4 },      // TX_16X4
+  { 2, 8, 8, 14, 6, 6, 8, 32 },      // TX_8X32
+  { 8, 2, 14, 8, 6, 6, 32, 8 },      // TX_32X8
+  { 4, 16, 14, 14, 6, 6, 16, 64 },   // TX_16X64
+  { 16, 4, 14, 14, 6, 6, 64, 16 },   // TX_64X16
+};
+
+static const BlockLpfInfo kBlockLpfInfo[BLOCK_SIZES_ALL] = {
+  { 1, 1, 4, 4 },        // BLOCK_4X4
+  { 1, 2, 4, 8 },        // BLOCK_4X8
+  { 2, 1, 8, 4 },        // BLOCK_8X4
+  { 2, 2, 8, 8 },        // BLOCK_8X8
+  { 2, 4, 8, 16 },       // BLOCK_8X16
+  { 4, 2, 16, 8 },       // BLOCK_16X8
+  { 4, 4, 16, 16 },      // BLOCK_16X16
+  { 4, 8, 16, 32 },      // BLOCK_16X32
+  { 8, 4, 32, 16 },      // BLOCK_32X16
+  { 8, 8, 32, 32 },      // BLOCK_32X32
+  { 8, 16, 32, 64 },     // BLOCK_32X64
+  { 16, 8, 64, 32 },     // BLOCK_64X32
+  { 16, 16, 64, 64 },    // BLOCK_64X64
+  { 16, 32, 64, 128 },   // BLOCK_64X128
+  { 32, 16, 128, 64 },   // BLOCK_128X64
+  { 32, 32, 128, 128 },  // BLOCK_128X128
+  { 1, 4, 4, 16 },       // BLOCK_4X16
+  { 4, 1, 16, 4 },       // BLOCK_16X4
+  { 2, 8, 8, 32 },       // BLOCK_8X32
+  { 8, 2, 32, 8 },       // BLOCK_32X8
+  { 4, 16, 16, 64 },     // BLOCK_16X64
+  { 16, 4, 64, 16 },     // BLOCK_64X16
+};
+
 static AOM_FORCE_INLINE TX_SIZE
 get_transform_size(const MACROBLOCKD *const xd, const MB_MODE_INFO *const mbmi,
                    const int mi_row, const int mi_col, const int plane,
@@ -200,14 +308,19 @@ get_transform_size(const MACROBLOCKD *const xd, const MB_MODE_INFO *const mbmi,
   assert(mbmi != NULL);
   if (xd && xd->lossless[mbmi->segment_id]) return TX_4X4;
 
+  assert((unsigned)mbmi->bsize < BLOCK_SIZES_ALL);
+  assert(plane == AOM_PLANE_Y || ((unsigned)ss_x < 2 && (unsigned)ss_y < 2));
   TX_SIZE tx_size = (plane == AOM_PLANE_Y)
                         ? mbmi->tx_size
-                        : av1_get_max_uv_txsize(mbmi->bsize, ss_x, ss_y);
+                        : (TX_SIZE)kMaxUvTxSize[ss_x][ss_y][mbmi->bsize];
+  assert(plane == AOM_PLANE_Y ||
+         tx_size == av1_get_max_uv_txsize(mbmi->bsize, ss_x, ss_y));
   assert(tx_size < TX_SIZES_ALL);
   if ((plane == AOM_PLANE_Y) && is_inter_block(mbmi) && !mbmi->skip_txfm) {
     const BLOCK_SIZE sb_type = mbmi->bsize;
-    const int blk_row = mi_row & (mi_size_high[sb_type] - 1);
-    const int blk_col = mi_col & (mi_size_wide[sb_type] - 1);
+    const BlockLpfInfo binfo = kBlockLpfInfo[sb_type];
+    const int blk_row = mi_row & (binfo.mi_high - 1);
+    const int blk_col = mi_col & (binfo.mi_wide - 1);
     const TX_SIZE mb_tx_size =
         mbmi->inter_tx_size[av1_get_txb_size_index(sb_type, blk_row, blk_col)];
     assert(mb_tx_size < TX_SIZES_ALL);
@@ -318,6 +431,7 @@ static TX_SIZE set_lpf_parameters(
       }
       // prepare common parameters
       if (params->filter_length) {
+        assert(level <= MAX_LOOP_FILTER);
         const loop_filter_thresh *const limits = cm->lf_info.lfthr + level;
         params->lfthr = limits;
       }
@@ -326,322 +440,6 @@ static TX_SIZE set_lpf_parameters(
 
   return ts;
 }
-
-static const uint32_t vert_filter_length_luma[TX_SIZES_ALL][TX_SIZES_ALL] = {
-  // TX_4X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X8
-  {
-      4, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8,
-  },
-  // TX_16X16
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_32X32
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_64X64
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_4X8
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X4
-  {
-      4, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8,
-  },
-  // TX_8X16
-  {
-      4, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8,
-  },
-  // TX_16X8
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_16X32
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_32X16
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_32X64
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_64X32
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_4X16
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_16X4
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_8X32
-  {
-      4, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8,
-  },
-  // TX_32X8
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_16X64
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-  // TX_64X16
-  {
-      4, 8, 14, 14, 14, 4, 8, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14, 14,
-  },
-};
-
-static const uint32_t horz_filter_length_luma[TX_SIZES_ALL][TX_SIZES_ALL] = {
-  // TX_4X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X8
-  {
-      4, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8,
-  },
-  // TX_16X16
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_32X32
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_64X64
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_4X8
-  {
-      4, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8,
-  },
-  // TX_8X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X16
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_16X8
-  {
-      4, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8,
-  },
-  // TX_16X32
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_32X16
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_32X64
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_64X32
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_4X16
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_16X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X32
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_32X8
-  {
-      4, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8,
-  },
-  // TX_16X64
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-  // TX_64X16
-  {
-      4, 8, 14, 14, 14, 8, 4, 14, 8, 14, 14, 14, 14, 14, 4, 14, 8, 14, 14,
-  },
-};
-
-static const uint32_t vert_filter_length_chroma[TX_SIZES_ALL][TX_SIZES_ALL] = {
-  // TX_4X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X8
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_16X16
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_32X32
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_64X64
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_4X8
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X4
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_8X16
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_16X8
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_16X32
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_32X16
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_32X64
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_64X32
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_4X16
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_16X4
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_8X32
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_32X8
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_16X64
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-  // TX_64X16
-  {
-      4, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6,
-  },
-};
-
-static const uint32_t horz_filter_length_chroma[TX_SIZES_ALL][TX_SIZES_ALL] = {
-  // TX_4X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X8
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_16X16
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_32X32
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_64X64
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_4X8
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_8X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X16
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_16X8
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_16X32
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_32X16
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_32X64
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_64X32
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_4X16
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_16X4
-  {
-      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-  },
-  // TX_8X32
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_32X8
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_16X64
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-  // TX_64X16
-  {
-      4, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6,
-  },
-};
 
 static AOM_FORCE_INLINE void set_one_param_for_line_luma(
     AV1_DEBLOCKING_PARAMETERS *const params, TX_SIZE *tx_size,
@@ -664,10 +462,12 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
 
   const TX_SIZE ts =
       get_transform_size(xd, mi[0], mi_row, mi_col, AOM_PLANE_Y, 0, 0);
+  assert(ts < TX_SIZES_ALL);
+  const TxLpfInfo tx_info = kTxLpfInfo[ts];
 
 #ifndef NDEBUG
   const uint32_t transform_masks =
-      is_vert ? tx_size_wide[ts] - 1 : tx_size_high[ts] - 1;
+      is_vert ? tx_info.wide_px - 1 : tx_info.high_px - 1;
   const int32_t tu_edge = ((coord * MI_SIZE) & transform_masks) ? (0) : (1);
   assert(tu_edge);
 #endif  // NDEBUG
@@ -684,9 +484,11 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
         is_first_block
             ? get_transform_size(xd, mi_prev, pv_row, pv_col, AOM_PLANE_Y, 0, 0)
             : prev_tx_size;
+    assert(pv_ts < TX_SIZES_ALL);
     if (is_first_block) {
-      *min_dim = is_vert ? block_size_high[mi_prev->bsize]
-                         : block_size_wide[mi_prev->bsize];
+      assert((unsigned)mi_prev->bsize < BLOCK_SIZES_ALL);
+      const BlockLpfInfo prev_binfo = kBlockLpfInfo[mi_prev->bsize];
+      *min_dim = is_vert ? prev_binfo.px_high : prev_binfo.px_wide;
     }
     assert(mi_prev);
     uint8_t level =
@@ -708,16 +510,20 @@ static AOM_FORCE_INLINE void set_one_param_for_line_luma(
       curr_skipped = mbmi->skip_txfm && is_inter_block(mbmi);
     }
     if ((pu_edge || !curr_skipped) && level) {
-      params->filter_length = is_vert ? vert_filter_length_luma[ts][pv_ts]
-                                      : horz_filter_length_luma[ts][pv_ts];
+      const TxLpfInfo pv_info = kTxLpfInfo[pv_ts];
+      params->filter_length =
+          is_vert ? AOMMIN(tx_info.vert_flen_luma, pv_info.vert_flen_luma)
+                  : AOMMIN(tx_info.horz_flen_luma, pv_info.horz_flen_luma);
 
       // prepare common parameters
+      assert(level <= MAX_LOOP_FILTER);
       const loop_filter_thresh *const limits = cm->lf_info.lfthr + level;
       params->lfthr = limits;
     }
   }
-  const int block_dim =
-      is_vert ? block_size_high[mbmi->bsize] : block_size_wide[mbmi->bsize];
+  assert((unsigned)mbmi->bsize < BLOCK_SIZES_ALL);
+  const BlockLpfInfo binfo = kBlockLpfInfo[mbmi->bsize];
+  const int block_dim = is_vert ? binfo.px_high : binfo.px_wide;
   *min_dim = AOMMIN(*min_dim, block_dim);
 
   *tx_size = ts;
@@ -744,8 +550,9 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_luma(
                               mode_step, min_dim);
 
   // Advance
+  assert(*tx_size < TX_SIZES_ALL);
   int advance_units =
-      is_vert ? tx_size_wide_unit[*tx_size] : tx_size_high_unit[*tx_size];
+      is_vert ? kTxLpfInfo[*tx_size].wide_unit : kTxLpfInfo[*tx_size].high_unit;
   prev_tx_size = *tx_size;
   *counter_ptr += advance_units;
   params += advance_units;
@@ -757,8 +564,9 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_luma(
                                 prev_tx_size, mode_step, min_dim);
 
     // Advance
-    advance_units =
-        is_vert ? tx_size_wide_unit[*tx_size] : tx_size_high_unit[*tx_size];
+    assert(*tx_size < TX_SIZES_ALL);
+    advance_units = is_vert ? kTxLpfInfo[*tx_size].wide_unit
+                            : kTxLpfInfo[*tx_size].high_unit;
     prev_tx_size = *tx_size;
     *counter_ptr += advance_units;
     params += advance_units;
@@ -796,11 +604,13 @@ static AOM_FORCE_INLINE void set_one_param_for_line_chroma(
 
   const TX_SIZE ts = get_transform_size(xd, mi[0], mi_row, mi_col, plane,
                                         scale_horz, scale_vert);
+  assert(ts < TX_SIZES_ALL);
+  const TxLpfInfo tx_info = kTxLpfInfo[ts];
   *tx_size = ts;
 
 #ifndef NDEBUG
   const uint32_t transform_masks =
-      is_vert ? tx_size_wide[ts] - 1 : tx_size_high[ts] - 1;
+      is_vert ? tx_info.wide_px - 1 : tx_info.high_px - 1;
   const int32_t tu_edge = ((coord * MI_SIZE) & transform_masks) ? (0) : (1);
   assert(tu_edge);
 #endif  // NDEBUG
@@ -819,8 +629,10 @@ static AOM_FORCE_INLINE void set_one_param_for_line_chroma(
         is_first_block ? get_transform_size(xd, mi_prev, pv_row, pv_col, plane,
                                             scale_horz, scale_vert)
                        : prev_tx_size;
+    assert(pv_ts < TX_SIZES_ALL);
+    const TxLpfInfo pv_info = kTxLpfInfo[pv_ts];
     if (is_first_block) {
-      *min_dim = is_vert ? tx_size_high[pv_ts] : tx_size_wide[pv_ts];
+      *min_dim = is_vert ? pv_info.high_px : pv_info.wide_px;
     }
 
     uint8_t level = get_filter_level(cm, &cm->lf_info, edge_dir, plane, mbmi);
@@ -847,14 +659,16 @@ static AOM_FORCE_INLINE void set_one_param_for_line_chroma(
     }
     // For realtime mode, u and v have the same level
     if ((!curr_skipped || pu_edge) && level) {
-      params->filter_length = is_vert ? vert_filter_length_chroma[ts][pv_ts]
-                                      : horz_filter_length_chroma[ts][pv_ts];
+      params->filter_length =
+          is_vert ? AOMMIN(tx_info.vert_flen_chroma, pv_info.vert_flen_chroma)
+                  : AOMMIN(tx_info.horz_flen_chroma, pv_info.horz_flen_chroma);
 
+      assert(level <= MAX_LOOP_FILTER);
       const loop_filter_thresh *const limits = cm->lf_info.lfthr;
       params->lfthr = limits + level;
     }
   }
-  const int tx_dim = is_vert ? tx_size_high[ts] : tx_size_wide[ts];
+  const int tx_dim = is_vert ? tx_info.high_px : tx_info.wide_px;
   *min_dim = AOMMIN(*min_dim, tx_dim);
 }
 
@@ -880,8 +694,9 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_chroma(
                                 min_dim, plane, joint_filter_chroma);
 
   // Advance
+  assert(*tx_size < TX_SIZES_ALL);
   int advance_units =
-      is_vert ? tx_size_wide_unit[*tx_size] : tx_size_high_unit[*tx_size];
+      is_vert ? kTxLpfInfo[*tx_size].wide_unit : kTxLpfInfo[*tx_size].high_unit;
   prev_tx_size = *tx_size;
   *counter_ptr += advance_units << scale;
   params += advance_units;
@@ -894,8 +709,9 @@ static AOM_FORCE_INLINE void set_lpf_parameters_for_line_chroma(
                                   min_dim, plane, joint_filter_chroma);
 
     // Advance
-    advance_units =
-        is_vert ? tx_size_wide_unit[*tx_size] : tx_size_high_unit[*tx_size];
+    assert(*tx_size < TX_SIZES_ALL);
+    advance_units = is_vert ? kTxLpfInfo[*tx_size].wide_unit
+                            : kTxLpfInfo[*tx_size].high_unit;
     prev_tx_size = *tx_size;
     *counter_ptr += advance_units << scale;
     params += advance_units;
