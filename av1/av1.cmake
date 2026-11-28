@@ -441,6 +441,7 @@ list(APPEND AOM_AV1_ENCODER_INTRIN_NEON
             "${AOM_ROOT}/av1/encoder/arm/reconinter_enc_neon.c"
             "${AOM_ROOT}/av1/encoder/arm/temporal_filter_neon.c"
             "${AOM_ROOT}/av1/encoder/arm/txb_rdopt_neon.c"
+            "${AOM_ROOT}/av1/encoder/arm/var_based_part_neon.c"
             "${AOM_ROOT}/av1/encoder/arm/wedge_utils_neon.c")
 
 # The functions defined in this file are removed from rtcd when

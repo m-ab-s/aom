@@ -524,6 +524,58 @@ static inline void fill_variance_4x4avg_tree(const uint8_t *src_buf,
   get_variance(&vst->part_variances.none);
 }
 
+static inline int vbp_avg_4x4_c(const uint8_t *src, int src_stride) {
+  int sum = 0;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      sum += src[r * src_stride + c];
+    }
+  }
+  return (sum + 8) >> 4;
+}
+
+// Computes only the 8x8 sums (vst->split[0..3].part_variances.none) and
+// 16x16 horz/vert/none entries, matching the NEON specialization contract.
+void av1_vbp_fill_variance_16x16_4x4avg_c(const uint8_t *src_buf,
+                                          int src_stride, VP16x16 *vst) {
+  for (int lvl3_idx = 0; lvl3_idx < 4; ++lvl3_idx) {
+    const int x8_idx = GET_BLK_IDX_X(lvl3_idx, 3);
+    const int y8_idx = GET_BLK_IDX_Y(lvl3_idx, 3);
+    uint32_t s2 = 0;
+    int32_t s = 0;
+    for (int idx = 0; idx < 4; ++idx) {
+      const int x4_idx = x8_idx + GET_BLK_IDX_X(idx, 2);
+      const int y4_idx = y8_idx + GET_BLK_IDX_Y(idx, 2);
+      const int src_avg = vbp_avg_4x4_c(
+          src_buf + (ptrdiff_t)y4_idx * src_stride + x4_idx, src_stride);
+      const int diff = src_avg - 128;
+      s += diff;
+      s2 += (uint32_t)(diff * diff);
+    }
+    fill_variance(s2, s, 2, &vst->split[lvl3_idx].part_variances.none);
+  }
+  fill_variance_tree(vst, BLOCK_16X16);
+  get_variance(&vst->part_variances.none);
+}
+
+int av1_vbp_fill_variance_16x16_none_4x4avg_c(const uint8_t *src_buf,
+                                              int src_stride, VP16x16 *vst) {
+  uint32_t total_sse = 0;
+  int32_t total_sum = 0;
+  for (int y4 = 0; y4 < 16; y4 += 4) {
+    for (int x4 = 0; x4 < 16; x4 += 4) {
+      const int src_avg =
+          vbp_avg_4x4_c(src_buf + (ptrdiff_t)y4 * src_stride + x4, src_stride);
+      const int sum = src_avg - 128;
+      total_sum += sum;
+      total_sse += (uint32_t)(sum * sum);
+    }
+  }
+  fill_variance(total_sse, total_sum, 4, &vst->part_variances.none);
+  get_variance(&vst->part_variances.none);
+  return vst->part_variances.none.variance;
+}
+
 static int64_t scale_part_thresh_content(int64_t threshold_base, int speed,
                                          int non_reference_frame,
                                          int is_static) {
@@ -1866,7 +1918,7 @@ static AOM_NOINLINE int choose_vbp_inter_prep(
 static AOM_NOINLINE void fill_variance_tree_key_frame(
     const AV1_COMP *cpi, const MACROBLOCKD *xd, VP128x128 *vt,
     PART_EVAL_STATUS *force_split, const int64_t thresholds[5],
-    const uint8_t *src_buf, int src_stride) {
+    const uint8_t *src_buf, int src_stride, bool sb_inside_tile) {
   const AV1_COMMON *const cm = &cpi->common;
   const bool is_small_sb = (cm->seq_params->sb_size == BLOCK_64X64);
   const int num_64x64_blocks = is_small_sb ? 1 : 4;
@@ -1883,6 +1935,14 @@ static AOM_NOINLINE void fill_variance_tree_key_frame(
   int pixels_high = pixels_wide;
   if (xd->mb_to_right_edge < 0) pixels_wide += (xd->mb_to_right_edge >> 3);
   if (xd->mb_to_bottom_edge < 0) pixels_high += (xd->mb_to_bottom_edge >> 3);
+#if HAVE_NEON
+  const bool use_lbd_fast = !is_cur_buf_hbd(xd);
+  const bool lazy_tree = sb_inside_tile && !prune_16x16_split;
+#else
+  const bool use_lbd_fast = false;
+  const bool lazy_tree = false;
+  (void)sb_inside_tile;
+#endif
 
   VP64x64 *const vt_split = vt->split;
   PART_EVAL_STATUS force_split0 = force_split[0];
@@ -1908,11 +1968,32 @@ static AOM_NOINLINE void fill_variance_tree_key_frame(
         VP16x16 *const vtemp = &vt32->split[lvl2_idx];
         PART_EVAL_STATUS eval16 = PART_EVAL_ALL;
 
-        fill_variance_4x4avg_tree(src_buf, src_stride, x16_idx, y16_idx, vtemp,
+        if (use_lbd_fast && x16_idx + 16 <= pixels_wide &&
+            y16_idx + 16 <= pixels_high) {
+          const uint8_t *const p16 =
+              src_buf + (ptrdiff_t)y16_idx * src_stride + x16_idx;
+          if (!lazy_tree) {
+            av1_vbp_fill_variance_16x16_4x4avg(p16, src_stride, vtemp);
+          } else {
+            // Only none is needed inside the tile without pruning unless
+            // var16 == threshold16: strict-< readers in
+            // choose_vbp_partition_intra_interior() / set_vt_partitioning()
+            // skip horz/vert/8x8 both when var16 < threshold16 and when
+            // var16 > threshold16 (PART_EVAL_ONLY_SPLIT).
+            const int var16 =
+                av1_vbp_fill_variance_16x16_none_4x4avg(p16, src_stride, vtemp);
+            if (var16 == threshold16) {
+              av1_vbp_fill_variance_16x16_4x4avg(p16, src_stride, vtemp);
+            }
+          }
+        } else {
+          fill_variance_4x4avg_tree(src_buf, src_stride, x16_idx, y16_idx,
+                                    vtemp,
 #if CONFIG_AV1_HIGHBITDEPTH
-                                  xd->cur_buf->flags,
+                                    xd->cur_buf->flags,
 #endif
-                                  pixels_wide, pixels_high);
+                                    pixels_wide, pixels_high);
+        }
 
         if (vtemp->part_variances.none.variance > threshold16) {
           eval16 = prune_16x16_split
@@ -2192,7 +2273,7 @@ int av1_choose_var_based_partitioning(AV1_COMP *cpi, const TileInfo *const tile,
     const unsigned int zero_uv_sad[MAX_MB_PLANE - 1] = { 0 };
     set_uv_unchanged_sb(cpi, x, mi_row, mi_col, zero_uv_sad, false);
     fill_variance_tree_key_frame(cpi, xd, vt, force_split, thresholds, src_buf,
-                                 src_stride);
+                                 src_stride, sb_inside_tile);
   }
 
   const VbpMiCache mi_cache = init_vbp_mi_cache(mi_params);

@@ -33,6 +33,7 @@ struct cfl_ctx;
 struct lv_map_coeff_cost;
 struct macroblock;
 struct RD_STATS;
+struct VP16x16;
 struct txfm_param;
 struct OptimizeTxb2dParams;
 struct aom_variance_vtable;
@@ -454,6 +455,21 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
       specialize qw/av1_fwd_txfm2d_64x16 avx512/;
     }
   }
+  #
+  # Variance based partitioning
+  #
+  # Fills vst->split[0..3].part_variances.none (8x8 sums/SSE, log2_count=2),
+  # vst->part_variances.{horz[0..1], vert[0..1], none} (log2_count=3 and 4),
+  # and vst->part_variances.none.variance; 4x4 leaves and 8x8 horz/vert are
+  # omitted because keyframe VBP stops at BLOCK_8X8.
+  add_proto qw/void av1_vbp_fill_variance_16x16_4x4avg/, "const uint8_t *src_buf, int src_stride, struct VP16x16 *vst";
+  specialize qw/av1_vbp_fill_variance_16x16_4x4avg neon/;
+
+  # Fills vst->part_variances.none (log2_count=4) and its variance, and
+  # returns vst->part_variances.none.variance.
+  add_proto qw/int av1_vbp_fill_variance_16x16_none_4x4avg/, "const uint8_t *src_buf, int src_stride, struct VP16x16 *vst";
+  specialize qw/av1_vbp_fill_variance_16x16_none_4x4avg neon/;
+
   #
   # Motion search
   #

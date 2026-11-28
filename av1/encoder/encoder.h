@@ -1362,7 +1362,7 @@ typedef struct {
   VP4x4 split[4];
 } VP8x8;
 
-typedef struct {
+typedef struct VP16x16 {
   VPVariance part_variances;
   VP8x8 split[4];
 } VP16x16;
