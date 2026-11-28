@@ -350,6 +350,17 @@ void av1_extend_frame(uint8_t *data, int width, int height, int stride,
                       int border_horz, int border_vert, int highbd);
 void av1_decode_xq(const int *xqd, int *xq, const sgr_params_type *params);
 
+// Frame-space stripe/unit bounds come from 'limits', while data_{h0,v0} and
+// dst_{h0,v0} give top-left pixel coordinates inside data8 and dst8 (allowing
+// workers to operate on local padded patch buffers).
+void av1_loop_restoration_filter_unit_at(
+    const RestorationTileLimits *limits, const RestorationUnitInfo *rui,
+    const RestorationStripeBoundaries *rsb, RestorationLineBuffers *rlbs,
+    int plane_w, int plane_h, int ss_x, int ss_y, int highbd, int bit_depth,
+    uint8_t *data8, int data_h0, int data_v0, int stride, uint8_t *dst8,
+    int dst_h0, int dst_v0, int dst_stride, int32_t *tmpbuf, int optimized_lr,
+    struct aom_internal_error_info *error_info);
+
 /*!\endcond */
 
 /*!\brief Function for applying loop restoration filter to a single unit.

@@ -13,7 +13,9 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
 
+#include "config/aom_dsp_rtcd.h"
 #include "config/aom_scale_rtcd.h"
 #include "config/av1_rtcd.h"
 
@@ -23,6 +25,10 @@
 #include "aom_dsp/psnr.h"
 #include "aom_mem/aom_mem.h"
 #include "aom_ports/mem.h"
+#if CONFIG_MULTITHREAD
+#include "aom_util/aom_pthread.h"
+#include "aom_util/aom_thread.h"
+#endif
 #include "av1/common/av1_common_int.h"
 #include "av1/common/quant_common.h"
 #include "av1/common/restoration.h"
@@ -157,7 +163,137 @@ typedef struct {
   // call of Wiener filter.
   int16_t *dgd_avg;
   int16_t *src_avg;
+
+  // Optional worker-private scratch buffers for multi-threaded search.
+  uint8_t *worker_dgd_buf;
+  uint8_t *worker_dst_buf;
+  int32_t *worker_rst_tmpbuf;
+  RestorationLineBuffers *worker_rlbs;
+  struct aom_internal_error_info *error_info;
+  int *worker_loaded_job_idx;
+  int current_job_idx;
 } RestSearchCtxt;
+
+#if CONFIG_MULTITHREAD
+#define PICKRST_MT_PAD_LEFT 16
+#define PICKRST_MT_PAD_RIGHT 48
+#define PICKRST_MT_PAD_TOP 8
+#define PICKRST_MT_PAD_BOTTOM 8
+#define PICKRST_MT_BUF_STRIDE                               \
+  (PICKRST_MT_PAD_LEFT + RESTORATION_UNITSIZE_MAX * 3 / 2 + \
+   PICKRST_MT_PAD_RIGHT)
+#define PICKRST_MT_MAX_UNIT_H \
+  (RESTORATION_UNITSIZE_MAX * 3 / 2 + RESTORATION_UNIT_OFFSET)
+#define PICKRST_MT_BUF_HEIGHT \
+  (PICKRST_MT_PAD_TOP + PICKRST_MT_MAX_UNIT_H + PICKRST_MT_PAD_BOTTOM)
+#define PICKRST_MT_BUF_PELS (PICKRST_MT_BUF_STRIDE * PICKRST_MT_BUF_HEIGHT)
+
+static int64_t pickrst_sse_part(const uint8_t *a8, int a_stride,
+                                const uint8_t *b8, int b_stride, int width,
+                                int height, int highbd) {
+  const int dw = width % 16;
+  const int dh = height % 16;
+  const int aligned_w = width - dw;
+  const int aligned_h = height - dh;
+  int64_t total_sse = 0;
+
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) {
+    const uint16_t *a = CONVERT_TO_SHORTPTR(a8);
+    const uint16_t *b = CONVERT_TO_SHORTPTR(b8);
+    if (dw > 0) {
+      for (int i = 0; i < height; ++i) {
+        const uint16_t *ar = a + i * (ptrdiff_t)a_stride + aligned_w;
+        const uint16_t *br = b + i * (ptrdiff_t)b_stride + aligned_w;
+        for (int j = 0; j < dw; ++j) {
+          const int diff = ar[j] - br[j];
+          total_sse += diff * diff;
+        }
+      }
+    }
+    if (dh > 0) {
+      for (int i = aligned_h; i < height; ++i) {
+        const uint16_t *ar = a + i * (ptrdiff_t)a_stride;
+        const uint16_t *br = b + i * (ptrdiff_t)b_stride;
+        for (int j = 0; j < aligned_w; ++j) {
+          const int diff = ar[j] - br[j];
+          total_sse += diff * diff;
+        }
+      }
+    }
+    for (int y = 0; y < aligned_h; y += 64) {
+      const int tile_h = AOMMIN(64, aligned_h - y);
+      const uint8_t *pa = a8 + (ptrdiff_t)y * a_stride;
+      const uint8_t *pb = b8 + (ptrdiff_t)y * b_stride;
+      int x = 0;
+      for (; x + 128 <= aligned_w; x += 128) {
+        total_sse +=
+            aom_highbd_sse(pa + x, a_stride, pb + x, b_stride, 128, tile_h);
+      }
+      if (x + 64 <= aligned_w) {
+        total_sse +=
+            aom_highbd_sse(pa + x, a_stride, pb + x, b_stride, 64, tile_h);
+        x += 64;
+      }
+      if (x + 32 <= aligned_w) {
+        total_sse +=
+            aom_highbd_sse(pa + x, a_stride, pb + x, b_stride, 32, tile_h);
+        x += 32;
+      }
+      if (x + 16 <= aligned_w) {
+        total_sse +=
+            aom_highbd_sse(pa + x, a_stride, pb + x, b_stride, 16, tile_h);
+      }
+    }
+    return total_sse;
+  }
+#else
+  (void)highbd;
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+
+  if (dw > 0) {
+    for (int i = 0; i < height; ++i) {
+      const uint8_t *ar = a8 + i * (ptrdiff_t)a_stride + aligned_w;
+      const uint8_t *br = b8 + i * (ptrdiff_t)b_stride + aligned_w;
+      for (int j = 0; j < dw; ++j) {
+        const int diff = ar[j] - br[j];
+        total_sse += diff * diff;
+      }
+    }
+  }
+  if (dh > 0) {
+    for (int i = aligned_h; i < height; ++i) {
+      const uint8_t *ar = a8 + i * (ptrdiff_t)a_stride;
+      const uint8_t *br = b8 + i * (ptrdiff_t)b_stride;
+      for (int j = 0; j < aligned_w; ++j) {
+        const int diff = ar[j] - br[j];
+        total_sse += diff * diff;
+      }
+    }
+  }
+  for (int y = 0; y < aligned_h; y += 128) {
+    const int tile_h = AOMMIN(128, aligned_h - y);
+    const uint8_t *pa = a8 + (ptrdiff_t)y * a_stride;
+    const uint8_t *pb = b8 + (ptrdiff_t)y * b_stride;
+    int x = 0;
+    for (; x + 128 <= aligned_w; x += 128) {
+      total_sse += aom_sse(pa + x, a_stride, pb + x, b_stride, 128, tile_h);
+    }
+    if (x + 64 <= aligned_w) {
+      total_sse += aom_sse(pa + x, a_stride, pb + x, b_stride, 64, tile_h);
+      x += 64;
+    }
+    if (x + 32 <= aligned_w) {
+      total_sse += aom_sse(pa + x, a_stride, pb + x, b_stride, 32, tile_h);
+      x += 32;
+    }
+    if (x + 16 <= aligned_w) {
+      total_sse += aom_sse(pa + x, a_stride, pb + x, b_stride, 16, tile_h);
+    }
+  }
+  return total_sse;
+}
+#endif  // CONFIG_MULTITHREAD
 
 static inline void rsc_on_tile(void *priv) {
   RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
@@ -184,6 +320,14 @@ static inline void init_rsc(const YV12_BUFFER_CONFIG *src, const AV1_COMMON *cm,
   rsc->plane = plane;
   rsc->rusi = rusi;
   rsc->lpf_sf = lpf_sf;
+  rsc->worker_dgd_buf = NULL;
+  rsc->worker_dst_buf = NULL;
+  rsc->worker_rst_tmpbuf = cm->rst_tmpbuf;
+  rsc->worker_rlbs = NULL;
+  rsc->error_info = cm->error;
+  rsc->worker_loaded_job_idx = NULL;
+  rsc->current_job_idx = -1;
+  memset(rsc->sse, 0, sizeof(rsc->sse));
 
   const YV12_BUFFER_CONFIG *dgd = &cm->cur_frame->buf;
   const int is_uv = plane != AOM_PLANE_Y;
@@ -209,14 +353,37 @@ static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
   const int plane = rsc->plane;
   const int is_uv = plane > 0;
   const RestorationInfo *rsi = &cm->rst_info[plane];
-  RestorationLineBuffers rlbs;
   const int bit_depth = cm->seq_params->bit_depth;
   const int highbd = cm->seq_params->use_highbitdepth;
-
-  const YV12_BUFFER_CONFIG *fts = &cm->cur_frame->buf;
   // TODO(yunqing): For now, only use optimized LR filter in decoder. Can be
   // also used in encoder.
   const int optimized_lr = 0;
+
+#if CONFIG_MULTITHREAD
+  if (rsc->worker_dgd_buf != NULL) {
+    av1_loop_restoration_filter_unit_at(
+        limits, rui, &rsi->boundaries, rsc->worker_rlbs, rsc->plane_w,
+        rsc->plane_h, is_uv && cm->seq_params->subsampling_x,
+        is_uv && cm->seq_params->subsampling_y, highbd, bit_depth,
+        rsc->worker_dgd_buf, PICKRST_MT_PAD_LEFT, PICKRST_MT_PAD_TOP,
+        PICKRST_MT_BUF_STRIDE, rsc->worker_dst_buf, PICKRST_MT_PAD_LEFT,
+        PICKRST_MT_PAD_TOP, PICKRST_MT_BUF_STRIDE, rsc->worker_rst_tmpbuf,
+        optimized_lr, rsc->error_info);
+
+    return pickrst_sse_part(
+        rsc->src_buffer + limits->v_start * (ptrdiff_t)rsc->src_stride +
+            limits->h_start,
+        rsc->src_stride,
+        rsc->worker_dst_buf +
+            PICKRST_MT_PAD_TOP * (ptrdiff_t)PICKRST_MT_BUF_STRIDE +
+            PICKRST_MT_PAD_LEFT,
+        PICKRST_MT_BUF_STRIDE, limits->h_end - limits->h_start,
+        limits->v_end - limits->v_start, highbd);
+  }
+#endif  // CONFIG_MULTITHREAD
+
+  RestorationLineBuffers rlbs;
+  const YV12_BUFFER_CONFIG *fts = &cm->cur_frame->buf;
 
   av1_loop_restoration_filter_unit(
       limits, rui, &rsi->boundaries, &rlbs, rsc->plane_w, rsc->plane_h,
@@ -227,6 +394,68 @@ static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
 
   return sse_restoration_unit(limits, rsc->src, rsc->dst, plane, highbd);
 }
+
+#if CONFIG_MULTITHREAD
+static void copy_unit_dgd_with_border(const uint8_t *dgd_buffer, int dgd_stride,
+                                      const RestorationTileLimits *limits,
+                                      int highbd, uint8_t *worker_dgd_buf) {
+  const int horz_border = RESTORATION_EXTRA_HORZ;
+  const int vert_border = RESTORATION_BORDER;
+  const int unit_w = limits->h_end - limits->h_start;
+  const int unit_h = limits->v_end - limits->v_start;
+  const int copy_w = horz_border + unit_w + horz_border;
+  const int copy_h = vert_border + unit_h + vert_border;
+
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) {
+    const uint16_t *src16 = CONVERT_TO_SHORTPTR(
+        dgd_buffer + (limits->v_start - vert_border) * (ptrdiff_t)dgd_stride +
+        (limits->h_start - horz_border));
+    uint16_t *dst16 = CONVERT_TO_SHORTPTR(worker_dgd_buf +
+                                          (PICKRST_MT_PAD_TOP - vert_border) *
+                                              (ptrdiff_t)PICKRST_MT_BUF_STRIDE +
+                                          (PICKRST_MT_PAD_LEFT - horz_border));
+    const size_t row_bytes = (size_t)copy_w * sizeof(uint16_t);
+    for (int r = 0; r < copy_h; ++r) {
+      memcpy(dst16 + r * (ptrdiff_t)PICKRST_MT_BUF_STRIDE,
+             src16 + r * (ptrdiff_t)dgd_stride, row_bytes);
+    }
+    return;
+  }
+#else
+  (void)highbd;
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+
+  const uint8_t *src8 =
+      dgd_buffer + (limits->v_start - vert_border) * (ptrdiff_t)dgd_stride +
+      (limits->h_start - horz_border);
+  uint8_t *dst8 =
+      worker_dgd_buf +
+      (PICKRST_MT_PAD_TOP - vert_border) * (ptrdiff_t)PICKRST_MT_BUF_STRIDE +
+      (PICKRST_MT_PAD_LEFT - horz_border);
+  for (int r = 0; r < copy_h; ++r) {
+    memcpy(dst8 + r * (ptrdiff_t)PICKRST_MT_BUF_STRIDE,
+           src8 + r * (ptrdiff_t)dgd_stride, copy_w);
+  }
+}
+
+static inline void ensure_worker_dgd_loaded(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits) {
+  if (rsc->worker_dgd_buf != NULL &&
+      *rsc->worker_loaded_job_idx != rsc->current_job_idx) {
+    copy_unit_dgd_with_border(rsc->dgd_buffer, rsc->dgd_stride, limits,
+                              rsc->cm->seq_params->use_highbitdepth,
+                              rsc->worker_dgd_buf);
+    *rsc->worker_loaded_job_idx = rsc->current_job_idx;
+  }
+}
+#else
+static inline void ensure_worker_dgd_loaded(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits) {
+  (void)rsc;
+  (void)limits;
+}
+#endif  // CONFIG_MULTITHREAD
 
 int64_t av1_lowbd_pixel_proj_error_c(const uint8_t *src8, int width, int height,
                                      int src_stride, const uint8_t *dat8,
@@ -896,33 +1125,19 @@ static int count_sgrproj_bits(SgrprojInfo *sgrproj_info,
   return bits;
 }
 
-static inline void search_sgrproj(const RestorationTileLimits *limits,
-                                  int rest_unit_idx, void *priv,
-                                  int32_t *tmpbuf, RestorationLineBuffers *rlbs,
-                                  struct aom_internal_error_info *error_info) {
-  (void)rlbs;
-  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
-  RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
-
-  const MACROBLOCK *const x = rsc->x;
+static inline int64_t search_sgrproj_unit(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
+    RestUnitSearchInfo *rusi, int32_t *tmpbuf,
+    struct aom_internal_error_info *error_info) {
   const AV1_COMMON *const cm = rsc->cm;
   const int highbd = cm->seq_params->use_highbitdepth;
   const int bit_depth = cm->seq_params->bit_depth;
-
-  const int64_t bits_none = x->mode_costs.sgrproj_restore_cost[0];
-  // Prune evaluation of RESTORE_SGRPROJ if 'skip_sgr_eval' is set
-  if (rsc->skip_sgr_eval) {
-    rsc->total_bits[RESTORE_SGRPROJ] += bits_none;
-    rsc->total_sse[RESTORE_SGRPROJ] += rsc->sse[RESTORE_NONE];
-    rusi->best_rtype[RESTORE_SGRPROJ - 1] = RESTORE_NONE;
-    rsc->sse[RESTORE_SGRPROJ] = INT64_MAX;
-    return;
-  }
-
-  uint8_t *dgd_start =
-      rsc->dgd_buffer + limits->v_start * rsc->dgd_stride + limits->h_start;
-  const uint8_t *src_start =
-      rsc->src_buffer + limits->v_start * rsc->src_stride + limits->h_start;
+  const uint8_t *dgd_start = rsc->dgd_buffer +
+                             limits->v_start * (ptrdiff_t)rsc->dgd_stride +
+                             limits->h_start;
+  const uint8_t *src_start = rsc->src_buffer +
+                             limits->v_start * (ptrdiff_t)rsc->src_stride +
+                             limits->h_start;
 
   const int is_uv = rsc->plane > 0;
   const int ss_x = is_uv && cm->seq_params->subsampling_x;
@@ -936,20 +1151,39 @@ static inline void search_sgrproj(const RestorationTileLimits *limits,
       rsc->src_stride, highbd, bit_depth, procunit_width, procunit_height,
       tmpbuf, rsc->lpf_sf->enable_sgr_ep_pruning, error_info);
 
+  ensure_worker_dgd_loaded(rsc, limits);
+
   RestorationUnitInfo rui;
   rui.restoration_type = RESTORE_SGRPROJ;
   rui.sgrproj_info = rusi->sgrproj;
 
-  rsc->sse[RESTORE_SGRPROJ] = try_restoration_unit(rsc, limits, &rui);
+  return try_restoration_unit(rsc, limits, &rui);
+}
 
+static inline void cost_sgrproj_unit(RestSearchCtxt *rsc, int rest_unit_idx,
+                                     RestUnitSearchInfo *rusi, int64_t sse_none,
+                                     int64_t sse_sgr, uint8_t skip_sgr_eval) {
+  const MACROBLOCK *const x = rsc->x;
+  const int bit_depth = rsc->cm->seq_params->bit_depth;
+  const int64_t bits_none = x->mode_costs.sgrproj_restore_cost[0];
+  if (skip_sgr_eval) {
+    rsc->total_bits[RESTORE_SGRPROJ] += bits_none;
+    rsc->total_sse[RESTORE_SGRPROJ] += sse_none;
+    rusi->best_rtype[RESTORE_SGRPROJ - 1] = RESTORE_NONE;
+    rsc->sse[RESTORE_SGRPROJ] = INT64_MAX;
+    return;
+  }
+
+  rsc->sse[RESTORE_NONE] = sse_none;
+  rsc->sse[RESTORE_SGRPROJ] = sse_sgr;
   const int64_t bits_sgr =
       x->mode_costs.sgrproj_restore_cost[1] +
       (count_sgrproj_bits(&rusi->sgrproj, &rsc->ref_sgrproj)
        << AV1_PROB_COST_SHIFT);
-  double cost_none = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_none >> 4, rsc->sse[RESTORE_NONE], bit_depth);
-  double cost_sgr = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_sgr >> 4, rsc->sse[RESTORE_SGRPROJ], bit_depth);
+  double cost_none = RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult, bits_none >> 4,
+                                                    sse_none, bit_depth);
+  double cost_sgr = RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult, bits_sgr >> 4,
+                                                   sse_sgr, bit_depth);
   if (rusi->sgrproj.ep < 10)
     cost_sgr *=
         (1 + DUAL_SGR_PENALTY_MULT * rsc->lpf_sf->dual_sgr_penalty_level);
@@ -962,12 +1196,30 @@ static inline void search_sgrproj(const RestorationTileLimits *limits,
   // Store ref params for later checking
   lr_ref_params[RESTORE_SGRPROJ][rsc->plane][rest_unit_idx].sgrproj_info =
       rsc->ref_sgrproj;
+#else
+  (void)rest_unit_idx;
 #endif  // DEBUG_LR_COSTING
 
   rsc->total_sse[RESTORE_SGRPROJ] += rsc->sse[rtype];
   rsc->total_bits[RESTORE_SGRPROJ] +=
       (cost_sgr < cost_none) ? bits_sgr : bits_none;
   if (cost_sgr < cost_none) rsc->ref_sgrproj = rusi->sgrproj;
+}
+
+static inline void search_sgrproj(const RestorationTileLimits *limits,
+                                  int rest_unit_idx, void *priv,
+                                  int32_t *tmpbuf, RestorationLineBuffers *rlbs,
+                                  struct aom_internal_error_info *error_info) {
+  (void)rlbs;
+  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
+  RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
+  int64_t sse_sgr = INT64_MAX;
+  // Prune evaluation of RESTORE_SGRPROJ if 'skip_sgr_eval' is set
+  if (!rsc->skip_sgr_eval) {
+    sse_sgr = search_sgrproj_unit(rsc, limits, rusi, tmpbuf, error_info);
+  }
+  cost_sgrproj_unit(rsc, rest_unit_idx, rusi, rsc->sse[RESTORE_NONE], sse_sgr,
+                    rsc->skip_sgr_eval);
 }
 
 static void acc_stat_one_line(const uint8_t *dgd, const uint8_t *src,
@@ -1605,19 +1857,11 @@ static int64_t finer_search_wiener(const RestSearchCtxt *rsc,
   return err;
 }
 
-static inline void search_wiener(const RestorationTileLimits *limits,
-                                 int rest_unit_idx, void *priv, int32_t *tmpbuf,
-                                 RestorationLineBuffers *rlbs,
-                                 struct aom_internal_error_info *error_info) {
-  (void)tmpbuf;
-  (void)rlbs;
-  (void)error_info;
-  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
-  RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
-
-  const MACROBLOCK *const x = rsc->x;
-  const int64_t bits_none = x->mode_costs.wiener_restore_cost[0];
-
+static inline uint8_t search_wiener_unit(const RestSearchCtxt *rsc,
+                                         const RestorationTileLimits *limits,
+                                         RestUnitSearchInfo *rusi,
+                                         int64_t sse_none,
+                                         int64_t *sse_wiener_out) {
   // Skip Wiener search for low variance contents
   if (rsc->lpf_sf->prune_wiener_based_on_src_var) {
     const int scale[3] = { 0, 1, 2 };
@@ -1633,14 +1877,9 @@ static inline void search_wiener(const RestorationTileLimits *limits,
         var_restoration_unit(limits, rsc->src, rsc->plane, highbd);
     // Do not perform Wiener search if source variance is lower than threshold
     // or if the reconstruction error is zero
-    int prune_wiener = (src_var < thresh) || (rsc->sse[RESTORE_NONE] == 0);
-    if (prune_wiener) {
-      rsc->total_bits[RESTORE_WIENER] += bits_none;
-      rsc->total_sse[RESTORE_WIENER] += rsc->sse[RESTORE_NONE];
-      rusi->best_rtype[RESTORE_WIENER - 1] = RESTORE_NONE;
-      rsc->sse[RESTORE_WIENER] = INT64_MAX;
-      if (rsc->lpf_sf->prune_sgr_based_on_wiener == 2) rsc->skip_sgr_eval = 1;
-      return;
+    if ((src_var < thresh) || (sse_none == 0)) {
+      *sse_wiener_out = INT64_MAX;
+      return 1;
     }
   }
 
@@ -1696,16 +1935,13 @@ static inline void search_wiener(const RestorationTileLimits *limits,
   // reduction in the function, the filter is reverted back to identity
   if (compute_score(reduced_wiener_win, M, H, rui.wiener_info.vfilter,
                     rui.wiener_info.hfilter) > 0) {
-    rsc->total_bits[RESTORE_WIENER] += bits_none;
-    rsc->total_sse[RESTORE_WIENER] += rsc->sse[RESTORE_NONE];
-    rusi->best_rtype[RESTORE_WIENER - 1] = RESTORE_NONE;
-    rsc->sse[RESTORE_WIENER] = INT64_MAX;
-    if (rsc->lpf_sf->prune_sgr_based_on_wiener == 2) rsc->skip_sgr_eval = 1;
-    return;
+    *sse_wiener_out = INT64_MAX;
+    return 1;
   }
 
-  rsc->sse[RESTORE_WIENER] =
-      finer_search_wiener(rsc, limits, &rui, reduced_wiener_win);
+  ensure_worker_dgd_loaded(rsc, limits);
+
+  *sse_wiener_out = finer_search_wiener(rsc, limits, &rui, reduced_wiener_win);
   rusi->wiener = rui.wiener_info;
 
   if (reduced_wiener_win != WIENER_WIN) {
@@ -1715,17 +1951,38 @@ static inline void search_wiener(const RestorationTileLimits *limits,
            rui.wiener_info.hfilter[WIENER_WIN - 1] == 0);
   }
 
+  return 0;
+}
+
+static inline void cost_wiener_unit(RestSearchCtxt *rsc, int rest_unit_idx,
+                                    RestUnitSearchInfo *rusi, int64_t sse_none,
+                                    int64_t sse_wiener, uint8_t wiener_pruned) {
+  const MACROBLOCK *const x = rsc->x;
+  const int64_t bits_none = x->mode_costs.wiener_restore_cost[0];
+
+  if (wiener_pruned) {
+    rsc->total_bits[RESTORE_WIENER] += bits_none;
+    rsc->total_sse[RESTORE_WIENER] += sse_none;
+    rusi->best_rtype[RESTORE_WIENER - 1] = RESTORE_NONE;
+    rsc->sse[RESTORE_WIENER] = INT64_MAX;
+    if (rsc->lpf_sf->prune_sgr_based_on_wiener == 2) rsc->skip_sgr_eval = 1;
+    return;
+  }
+
+  rsc->sse[RESTORE_NONE] = sse_none;
+  rsc->sse[RESTORE_WIENER] = sse_wiener;
+
+  const int wiener_win =
+      (rsc->plane == AOM_PLANE_Y) ? WIENER_WIN : WIENER_WIN_CHROMA;
   const int64_t bits_wiener =
       x->mode_costs.wiener_restore_cost[1] +
       (count_wiener_bits(wiener_win, &rusi->wiener, &rsc->ref_wiener)
        << AV1_PROB_COST_SHIFT);
 
   double cost_none = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_none >> 4, rsc->sse[RESTORE_NONE],
-      rsc->cm->seq_params->bit_depth);
+      x->rdmult, bits_none >> 4, sse_none, rsc->cm->seq_params->bit_depth);
   double cost_wiener = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_wiener >> 4, rsc->sse[RESTORE_WIENER],
-      rsc->cm->seq_params->bit_depth);
+      x->rdmult, bits_wiener >> 4, sse_wiener, rsc->cm->seq_params->bit_depth);
 
   RestorationType rtype =
       (cost_wiener < cost_none) ? RESTORE_WIENER : RESTORE_NONE;
@@ -1743,12 +2000,30 @@ static inline void search_wiener(const RestorationTileLimits *limits,
   // Store ref params for later checking
   lr_ref_params[RESTORE_WIENER][rsc->plane][rest_unit_idx].wiener_info =
       rsc->ref_wiener;
+#else
+  (void)rest_unit_idx;
 #endif  // DEBUG_LR_COSTING
 
   rsc->total_sse[RESTORE_WIENER] += rsc->sse[rtype];
   rsc->total_bits[RESTORE_WIENER] +=
       (cost_wiener < cost_none) ? bits_wiener : bits_none;
   if (cost_wiener < cost_none) rsc->ref_wiener = rusi->wiener;
+}
+
+static inline void search_wiener(const RestorationTileLimits *limits,
+                                 int rest_unit_idx, void *priv, int32_t *tmpbuf,
+                                 RestorationLineBuffers *rlbs,
+                                 struct aom_internal_error_info *error_info) {
+  (void)tmpbuf;
+  (void)rlbs;
+  (void)error_info;
+  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
+  RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
+  int64_t sse_wiener = INT64_MAX;
+  const uint8_t wiener_pruned = search_wiener_unit(
+      rsc, limits, rusi, rsc->sse[RESTORE_NONE], &sse_wiener);
+  cost_wiener_unit(rsc, rest_unit_idx, rusi, rsc->sse[RESTORE_NONE], sse_wiener,
+                   wiener_pruned);
 }
 
 static inline void search_norestore(
@@ -2042,6 +2317,630 @@ static void set_restoration_unit_size(AV1_COMMON *cm, RestorationInfo *rsi,
   rsi->vert_units = vert_units;
 }
 
+static inline RestorationType select_best_rtype_for_plane(
+    const AV1_COMMON *cm, const MACROBLOCK *x,
+    const LOOP_FILTER_SPEED_FEATURES *lpf_sf, const RestSearchCtxt *rsc,
+    const bool *disable_lr_filter, int plane) {
+  const int plane_num_units = cm->rst_info[plane].num_rest_units;
+  const RestorationType num_rtypes =
+      (plane_num_units > 1) ? RESTORE_TYPES : RESTORE_SWITCHABLE_TYPES;
+  RestorationType best_rtype = RESTORE_NONE;
+  double best_cost_this_plane = DBL_MAX;
+  for (RestorationType r = 0; r < num_rtypes; ++r) {
+    // Disable Loop restoration filter based on the flags set using speed
+    // feature 'disable_wiener_filter' and 'disable_sgr_filter'.
+    if (disable_lr_filter[r]) continue;
+
+    // Restrict loop restoration search to RESTORE_SWITCHABLE by skipping
+    // WIENER and SGRPROJ.
+    if (lpf_sf->switchable_lr_with_bias_level > 0 &&
+        (r == RESTORE_WIENER || r == RESTORE_SGRPROJ))
+      continue;
+
+    double cost_this_plane = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        x->rdmult, rsc->total_bits[r] >> 4, rsc->total_sse[r],
+        cm->seq_params->bit_depth);
+
+    if (cost_this_plane < best_cost_this_plane) {
+      best_cost_this_plane = cost_this_plane;
+      best_rtype = r;
+    }
+  }
+  return best_rtype;
+}
+
+#if CONFIG_MULTITHREAD
+typedef struct {
+  RestorationTileLimits limits;
+  int64_t sse[RESTORE_SWITCHABLE_TYPES];
+  int plane;
+  int tile_id;
+  int unit_idx;
+  uint8_t wiener_pruned;
+  uint8_t skip_sgr_eval;
+} PickRstJob;
+
+typedef struct {
+  const AV1_COMMON *cm;
+  const YV12_BUFFER_CONFIG *src;
+  const MACROBLOCK *x;
+  const LOOP_FILTER_SPEED_FEATURES *lpf_sf;
+  const bool *disable_lr_filter;
+  PickRstJob *jobs;
+  int *sgr_job_indices;
+  int num_jobs;
+  int num_sgr_jobs;
+  int next_job;
+  int phase;
+  bool mt_exit;
+  pthread_mutex_t job_mutex;
+} PickRstMtSync;
+
+typedef struct {
+  PickRstMtSync *sync;
+  RestSearchCtxt rsc[MAX_MB_PLANE];
+  uint8_t *dgd_buf;
+  uint8_t *dst_buf;
+  int32_t *rst_tmpbuf;
+  int16_t *dgd_avg;
+  int16_t *src_avg;
+  RestorationLineBuffers rlbs;
+  int loaded_job_idx;
+  struct aom_internal_error_info error_info;
+} PickRstWorkerData;
+
+static int pickrst_get_next_job(PickRstMtSync *sync, int *job_idx_out) {
+  int got_job = 0;
+  pthread_mutex_lock(&sync->job_mutex);
+  if (!sync->mt_exit) {
+    const int limit = (sync->phase == 0) ? sync->num_jobs : sync->num_sgr_jobs;
+    if (sync->next_job < limit) {
+      const int idx = sync->next_job++;
+      *job_idx_out = (sync->phase == 0) ? idx : sync->sgr_job_indices[idx];
+      got_job = 1;
+    }
+  }
+  pthread_mutex_unlock(&sync->job_mutex);
+  return got_job;
+}
+
+static int pickrst_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  PickRstWorkerData *const wd = (PickRstWorkerData *)arg1;
+  PickRstMtSync *const sync = wd->sync;
+  const AV1_COMMON *const cm = sync->cm;
+  const int highbd = cm->seq_params->use_highbitdepth;
+  const bool *const disable_lr_filter = sync->disable_lr_filter;
+  const bool run_sgr_in_phase_a =
+      !disable_lr_filter[RESTORE_SGRPROJ] &&
+      (disable_lr_filter[RESTORE_WIENER] ||
+       sync->lpf_sf->prune_sgr_based_on_wiener == 0);
+  struct aom_internal_error_info *const error_info = &wd->error_info;
+
+  if (setjmp(error_info->jmp)) {
+    error_info->setjmp = 0;
+    pthread_mutex_lock(&sync->job_mutex);
+    sync->mt_exit = true;
+    pthread_mutex_unlock(&sync->job_mutex);
+    return 0;
+  }
+  error_info->setjmp = 1;
+
+  int job_idx = 0;
+  while (pickrst_get_next_job(sync, &job_idx)) {
+    PickRstJob *const job = &sync->jobs[job_idx];
+    RestSearchCtxt *const rsc = &wd->rsc[job->plane];
+    RestUnitSearchInfo *const rusi = &rsc->rusi[job->unit_idx];
+    rsc->current_job_idx = job_idx;
+
+    if (sync->phase == 0) {
+      if (!disable_lr_filter[RESTORE_NONE]) {
+        job->sse[RESTORE_NONE] = sse_restoration_unit(
+            &job->limits, sync->src, &cm->cur_frame->buf, job->plane, highbd);
+      } else {
+        job->sse[RESTORE_NONE] = 0;
+      }
+      if (!disable_lr_filter[RESTORE_WIENER]) {
+        job->wiener_pruned =
+            search_wiener_unit(rsc, &job->limits, rusi, job->sse[RESTORE_NONE],
+                               &job->sse[RESTORE_WIENER]);
+      } else {
+        job->wiener_pruned = 1;
+        job->sse[RESTORE_WIENER] = INT64_MAX;
+      }
+      if (run_sgr_in_phase_a) {
+        job->sse[RESTORE_SGRPROJ] = search_sgrproj_unit(
+            rsc, &job->limits, rusi, wd->rst_tmpbuf, error_info);
+      } else {
+        job->sse[RESTORE_SGRPROJ] = INT64_MAX;
+      }
+    } else {
+      job->sse[RESTORE_SGRPROJ] = search_sgrproj_unit(
+          rsc, &job->limits, rusi, wd->rst_tmpbuf, error_info);
+    }
+  }
+
+  error_info->setjmp = 0;
+  return 1;
+}
+
+static int pickrst_run_phase(MultiThreadInfo *mt_info, PickRstMtSync *sync,
+                             PickRstWorkerData *worker_data, int num_workers,
+                             int phase, int num_items,
+                             struct aom_internal_error_info *error_out) {
+  const AVxWorkerInterface *const winterface = aom_get_worker_interface();
+  const int active_workers = AOMMIN(num_workers, num_items);
+  sync->phase = phase;
+  sync->next_job = 0;
+  sync->mt_exit = false;
+  for (int w = 0; w < active_workers; ++w) {
+    worker_data[w].loaded_job_idx = -1;
+  }
+
+  if (active_workers <= 1) {
+    AVxWorker *const worker0 = &mt_info->workers[0];
+    worker0->hook = pickrst_worker_hook;
+    worker0->data1 = &worker_data[0];
+    worker0->data2 = NULL;
+    worker0->had_error = 0;
+    winterface->execute(worker0);
+    if (worker0->had_error) {
+      *error_out = worker_data[0].error_info;
+      return 1;
+    }
+    return 0;
+  }
+
+  for (int i = active_workers - 1; i >= 0; --i) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    worker->hook = pickrst_worker_hook;
+    worker->data1 = &worker_data[i];
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    if (i == 0)
+      winterface->execute(worker);
+    else
+      winterface->launch(worker);
+  }
+
+  int had_error = mt_info->workers[0].had_error;
+  if (had_error) *error_out = worker_data[0].error_info;
+
+  for (int i = active_workers - 1; i > 0; --i) {
+    if (!winterface->sync(&mt_info->workers[i])) {
+      had_error = 1;
+      *error_out = worker_data[i].error_info;
+    }
+  }
+  return had_error;
+}
+
+static int pickrst_collect_jobs(const AV1_COMMON *cm, int plane_start,
+                                int plane_end, PickRstJob *jobs, int max_jobs) {
+  const BLOCK_SIZE sb_size = cm->seq_params->sb_size;
+  const int mib_size_log2 = cm->seq_params->mib_size_log2;
+  const CommonTileParams *tiles = &cm->tiles;
+  int num_jobs = 0;
+
+  for (int plane = plane_start; plane <= plane_end; ++plane) {
+    const int is_uv = plane > 0;
+    const int ss_y = is_uv && cm->seq_params->subsampling_y;
+    const RestorationInfo *rsi = &cm->rst_info[plane];
+    const int ru_size = rsi->restoration_unit_size;
+    const int ext_size = ru_size * 3 / 2;
+    const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
+
+    int plane_w, plane_h;
+    av1_get_upsampled_plane_size(cm, is_uv, &plane_w, &plane_h);
+
+    for (int tile_row = 0; tile_row < tiles->rows; tile_row++) {
+      const int sb_row_start = tiles->row_start_sb[tile_row];
+      const int sb_row_end = tiles->row_start_sb[tile_row + 1];
+      for (int tile_col = 0; tile_col < tiles->cols; tile_col++) {
+        const int sb_col_start = tiles->col_start_sb[tile_col];
+        const int sb_col_end = tiles->col_start_sb[tile_col + 1];
+        const int tile_id = tile_row * tiles->cols + tile_col;
+
+        for (int sb_row = sb_row_start; sb_row < sb_row_end; sb_row++) {
+          const int mi_row = sb_row << mib_size_log2;
+          for (int sb_col = sb_col_start; sb_col < sb_col_end; sb_col++) {
+            const int mi_col = sb_col << mib_size_log2;
+            int rcol0, rcol1, rrow0, rrow1;
+            if (!av1_loop_restoration_corners_in_sb(cm, plane, mi_row, mi_col,
+                                                    sb_size, &rcol0, &rcol1,
+                                                    &rrow0, &rrow1)) {
+              continue;
+            }
+
+            RestorationTileLimits limits;
+            for (int rrow = rrow0; rrow < rrow1; rrow++) {
+              const int y0 = rrow * ru_size;
+              const int remaining_h = plane_h - y0;
+              const int h = (remaining_h < ext_size) ? remaining_h : ru_size;
+              limits.v_start = AOMMAX(0, y0 - voffset);
+              limits.v_end = y0 + h;
+              assert(limits.v_end <= plane_h);
+              if (limits.v_end < plane_h) limits.v_end -= voffset;
+
+              for (int rcol = rcol0; rcol < rcol1; rcol++) {
+                const int x0 = rcol * ru_size;
+                const int remaining_w = plane_w - x0;
+                const int w = (remaining_w < ext_size) ? remaining_w : ru_size;
+                limits.h_start = x0;
+                limits.h_end = x0 + w;
+                assert(limits.h_end <= plane_w);
+
+                assert(num_jobs < max_jobs);
+                PickRstJob *const job = &jobs[num_jobs++];
+                job->limits = limits;
+                job->plane = plane;
+                job->tile_id = tile_id;
+                job->unit_idx = rrow * rsi->horz_units + rcol;
+                job->wiener_pruned = 1;
+                job->skip_sgr_eval = 0;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  (void)max_jobs;
+  return num_jobs;
+}
+
+static inline size_t align_size_32(size_t size) {
+  return (size + 31) & ~(size_t)31;
+}
+
+static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
+                              int plane_start, int plane_end,
+                              int min_lr_unit_size, int max_lr_unit_size,
+                              const bool *disable_lr_filter, int num_workers,
+                              int16_t *dgd_avg0, int16_t *src_avg0,
+                              bool allocate_avg_bufs) {
+  AV1_COMMON *const cm = &cpi->common;
+  MACROBLOCK *const x = &cpi->td.mb;
+  const LOOP_FILTER_SPEED_FEATURES *lpf_sf = &cpi->sf.lpf_sf;
+  const int highbd = cm->seq_params->use_highbitdepth;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV1LrSync *const lr_sync = &mt_info->lr_row_sync;
+
+  int max_jobs = 0;
+  for (int plane = plane_start; plane <= plane_end; ++plane) {
+    const int is_uv = plane > 0;
+    int plane_w, plane_h;
+    av1_get_upsampled_plane_size(cm, is_uv, &plane_w, &plane_h);
+    max_jobs += av1_lr_count_units(min_lr_unit_size, plane_w) *
+                av1_lr_count_units(min_lr_unit_size, plane_h);
+  }
+  if (max_jobs == 0) {
+    for (int plane = 0; plane < av1_num_planes(cm); ++plane) {
+      set_restoration_unit_size(cm, &cm->rst_info[plane], plane > 0,
+                                max_lr_unit_size);
+    }
+    return;
+  }
+
+  const size_t worker_data_bytes =
+      align_size_32((size_t)num_workers * sizeof(PickRstWorkerData));
+  const size_t jobs_bytes =
+      align_size_32((size_t)max_jobs * sizeof(PickRstJob));
+  const size_t sgr_idx_bytes = align_size_32((size_t)max_jobs * sizeof(int));
+  const size_t one_buf_bytes =
+      align_size_32((size_t)PICKRST_MT_BUF_PELS << highbd);
+  const size_t all_dgd_bytes = (size_t)num_workers * one_buf_bytes;
+  const size_t all_dst_bytes = (size_t)num_workers * one_buf_bytes;
+  const size_t dgd_avg_stride_elems =
+      (size_t)6 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
+  const size_t one_avg_bytes =
+      align_size_32(sizeof(int16_t) * dgd_avg_stride_elems);
+  const size_t extra_avg_bytes =
+      allocate_avg_bufs ? (size_t)(num_workers - 1) * one_avg_bytes : 0;
+
+  // pickrst_mt_search runs before av1_loop_restoration_frame, so workers >= 1
+  // can safely reuse lrworkerdata[w - 1].rst_tmpbuf when non-NULL and distinct
+  // from cm->rst_tmpbuf (no concurrent consumer).
+  int num_missing_tmpbufs = 0;
+  if (!disable_lr_filter[RESTORE_SGRPROJ]) {
+    if (cm->rst_tmpbuf == NULL) ++num_missing_tmpbufs;
+    for (int w = 1; w < num_workers; ++w) {
+      if (lr_sync->lrworkerdata == NULL || w - 1 >= lr_sync->num_workers - 1 ||
+          lr_sync->lrworkerdata[w - 1].rst_tmpbuf == NULL ||
+          lr_sync->lrworkerdata[w - 1].rst_tmpbuf == cm->rst_tmpbuf) {
+        ++num_missing_tmpbufs;
+      }
+    }
+  }
+  const size_t one_tmpbuf_bytes =
+      align_size_32((size_t)RESTORATION_TMPBUF_SIZE);
+  const size_t extra_tmpbuf_bytes =
+      (size_t)num_missing_tmpbufs * one_tmpbuf_bytes;
+
+  const size_t total_bytes = worker_data_bytes + jobs_bytes + sgr_idx_bytes +
+                             all_dgd_bytes + all_dst_bytes + extra_avg_bytes +
+                             extra_tmpbuf_bytes;
+
+  if (cpi->pick_lr_ctxt.mt_buf == NULL ||
+      cpi->pick_lr_ctxt.mt_buf_size < total_bytes) {
+    aom_free(cpi->pick_lr_ctxt.mt_buf);
+    cpi->pick_lr_ctxt.mt_buf = NULL;
+    cpi->pick_lr_ctxt.mt_buf_size = 0;
+    CHECK_MEM_ERROR(cm, cpi->pick_lr_ctxt.mt_buf,
+                    (uint8_t *)aom_memalign(32, total_bytes));
+    cpi->pick_lr_ctxt.mt_buf_size = total_bytes;
+    memset(cpi->pick_lr_ctxt.mt_buf, 0, total_bytes);
+  }
+
+  uint8_t *ptr = cpi->pick_lr_ctxt.mt_buf;
+  PickRstWorkerData *const worker_data = (PickRstWorkerData *)ptr;
+  ptr += worker_data_bytes;
+  PickRstJob *const jobs = (PickRstJob *)ptr;
+  ptr += jobs_bytes;
+  int *const sgr_job_indices = (int *)ptr;
+  ptr += sgr_idx_bytes;
+  uint8_t *const dgd_buf_pool = ptr;
+  ptr += all_dgd_bytes;
+  uint8_t *const dst_buf_pool = ptr;
+  ptr += all_dst_bytes;
+  uint8_t *const avg_buf_pool = ptr;
+  ptr += extra_avg_bytes;
+  uint8_t *tmpbuf_ptr = ptr;
+
+  PickRstMtSync sync;
+  sync.cm = cm;
+  sync.src = src;
+  sync.x = x;
+  sync.lpf_sf = lpf_sf;
+  sync.disable_lr_filter = disable_lr_filter;
+  sync.jobs = jobs;
+  sync.sgr_job_indices = sgr_job_indices;
+  sync.num_jobs = 0;
+  sync.num_sgr_jobs = 0;
+  sync.next_job = 0;
+  sync.phase = 0;
+  sync.mt_exit = false;
+
+  for (int w = 0; w < num_workers; ++w) {
+    PickRstWorkerData *const wd = &worker_data[w];
+    wd->sync = &sync;
+    uint8_t *const raw_dgd = dgd_buf_pool + (size_t)w * one_buf_bytes;
+    uint8_t *const raw_dst = dst_buf_pool + (size_t)w * one_buf_bytes;
+#if CONFIG_AV1_HIGHBITDEPTH
+    wd->dgd_buf = highbd ? CONVERT_TO_BYTEPTR((uint16_t *)raw_dgd) : raw_dgd;
+    wd->dst_buf = highbd ? CONVERT_TO_BYTEPTR((uint16_t *)raw_dst) : raw_dst;
+#else
+    wd->dgd_buf = raw_dgd;
+    wd->dst_buf = raw_dst;
+#endif
+    if (disable_lr_filter[RESTORE_SGRPROJ]) {
+      wd->rst_tmpbuf = NULL;
+    } else if (w == 0) {
+      if (cm->rst_tmpbuf != NULL) {
+        wd->rst_tmpbuf = cm->rst_tmpbuf;
+      } else {
+        wd->rst_tmpbuf = (int32_t *)tmpbuf_ptr;
+        tmpbuf_ptr += one_tmpbuf_bytes;
+      }
+    } else if (lr_sync->lrworkerdata != NULL &&
+               w - 1 < lr_sync->num_workers - 1 &&
+               lr_sync->lrworkerdata[w - 1].rst_tmpbuf != NULL &&
+               lr_sync->lrworkerdata[w - 1].rst_tmpbuf != cm->rst_tmpbuf) {
+      wd->rst_tmpbuf = lr_sync->lrworkerdata[w - 1].rst_tmpbuf;
+    } else {
+      wd->rst_tmpbuf = (int32_t *)tmpbuf_ptr;
+      tmpbuf_ptr += one_tmpbuf_bytes;
+    }
+
+    if (!allocate_avg_bufs) {
+      wd->dgd_avg = NULL;
+      wd->src_avg = NULL;
+    } else if (w == 0) {
+      wd->dgd_avg = dgd_avg0;
+      wd->src_avg = src_avg0;
+    } else {
+      wd->dgd_avg = (int16_t *)(avg_buf_pool + (size_t)(w - 1) * one_avg_bytes);
+      wd->src_avg =
+          wd->dgd_avg + 3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
+    }
+    wd->loaded_job_idx = -1;
+    memset(&wd->error_info, 0, sizeof(wd->error_info));
+  }
+
+  pthread_mutex_init(&sync.job_mutex, NULL);
+
+  const bool run_sgr_phase_b = !disable_lr_filter[RESTORE_SGRPROJ] &&
+                               !disable_lr_filter[RESTORE_WIENER] &&
+                               lpf_sf->prune_sgr_based_on_wiener != 0;
+
+  int had_error = 0;
+  struct aom_internal_error_info err_info;
+  memset(&err_info, 0, sizeof(err_info));
+  double best_cost = DBL_MAX;
+  int best_luma_unit_size = max_lr_unit_size;
+  for (int luma_unit_size = max_lr_unit_size;
+       luma_unit_size >= min_lr_unit_size; luma_unit_size >>= 1) {
+    for (int plane = plane_start; plane <= plane_end; ++plane) {
+      set_restoration_unit_size(cm, &cm->rst_info[plane], plane > 0,
+                                luma_unit_size);
+      for (int w = 0; w < num_workers; ++w) {
+        PickRstWorkerData *const wd = &worker_data[w];
+        RestSearchCtxt *const wrsc = &wd->rsc[plane];
+        init_rsc(src, cm, x, lpf_sf, plane, cpi->pick_lr_ctxt.rusi[plane], NULL,
+                 wrsc);
+        wrsc->dgd_avg = wd->dgd_avg;
+        wrsc->src_avg = wd->src_avg;
+        wrsc->worker_dgd_buf = wd->dgd_buf;
+        wrsc->worker_dst_buf = wd->dst_buf;
+        wrsc->worker_rst_tmpbuf = wd->rst_tmpbuf;
+        wrsc->worker_rlbs = &wd->rlbs;
+        wrsc->error_info = &wd->error_info;
+        wrsc->worker_loaded_job_idx = &wd->loaded_job_idx;
+      }
+    }
+
+    const int num_jobs =
+        pickrst_collect_jobs(cm, plane_start, plane_end, jobs, max_jobs);
+    sync.num_jobs = num_jobs;
+    sync.num_sgr_jobs = 0;
+
+    if (num_jobs > 0 &&
+        pickrst_run_phase(mt_info, &sync, worker_data, num_workers, 0, num_jobs,
+                          &err_info)) {
+      had_error = 1;
+      break;
+    }
+
+    int64_t wiener_total_bits[MAX_MB_PLANE] = { 0 };
+    int64_t wiener_total_sse[MAX_MB_PLANE] = { 0 };
+    RestSearchCtxt cost_rsc;
+    if (run_sgr_phase_b && num_jobs > 0) {
+      int prev_plane = -1;
+      int prev_tile = -1;
+      for (int k = 0; k < num_jobs; ++k) {
+        PickRstJob *const job = &jobs[k];
+        if (k == 0 || job->plane != prev_plane) {
+          if (prev_plane != -1) {
+            wiener_total_bits[prev_plane] = cost_rsc.total_bits[RESTORE_WIENER];
+            wiener_total_sse[prev_plane] = cost_rsc.total_sse[RESTORE_WIENER];
+          }
+          init_rsc(src, cm, x, lpf_sf, job->plane,
+                   cpi->pick_lr_ctxt.rusi[job->plane], NULL, &cost_rsc);
+          reset_rsc(&cost_rsc);
+          prev_plane = job->plane;
+          prev_tile = -1;
+        }
+        if (k == 0 || job->tile_id != prev_tile) {
+          rsc_on_tile(&cost_rsc);
+          prev_tile = job->tile_id;
+        }
+        cost_rsc.skip_sgr_eval = 0;
+        cost_wiener_unit(&cost_rsc, job->unit_idx,
+                         &cost_rsc.rusi[job->unit_idx], job->sse[RESTORE_NONE],
+                         job->sse[RESTORE_WIENER], job->wiener_pruned);
+        job->skip_sgr_eval = cost_rsc.skip_sgr_eval;
+        if (!job->skip_sgr_eval) {
+          sgr_job_indices[sync.num_sgr_jobs++] = k;
+        }
+      }
+      if (prev_plane != -1) {
+        wiener_total_bits[prev_plane] = cost_rsc.total_bits[RESTORE_WIENER];
+        wiener_total_sse[prev_plane] = cost_rsc.total_sse[RESTORE_WIENER];
+      }
+
+      if (sync.num_sgr_jobs > 0 &&
+          pickrst_run_phase(mt_info, &sync, worker_data, num_workers, 1,
+                            sync.num_sgr_jobs, &err_info)) {
+        had_error = 1;
+        break;
+      }
+    }
+
+    int64_t bits_this_size = 0;
+    int64_t sse_this_size = 0;
+    RestorationType best_rtype[MAX_MB_PLANE] = { RESTORE_NONE, RESTORE_NONE,
+                                                 RESTORE_NONE };
+    {
+      int prev_plane = -1;
+      int prev_tile = -1;
+      for (int k = 0; k < num_jobs; ++k) {
+        const PickRstJob *const job = &jobs[k];
+        if (k == 0 || job->plane != prev_plane) {
+          if (prev_plane != -1) {
+            best_rtype[prev_plane] = select_best_rtype_for_plane(
+                cm, x, lpf_sf, &cost_rsc, disable_lr_filter, prev_plane);
+            bits_this_size += cost_rsc.total_bits[best_rtype[prev_plane]];
+            sse_this_size += cost_rsc.total_sse[best_rtype[prev_plane]];
+          }
+          init_rsc(src, cm, x, lpf_sf, job->plane,
+                   cpi->pick_lr_ctxt.rusi[job->plane], NULL, &cost_rsc);
+          reset_rsc(&cost_rsc);
+          if (run_sgr_phase_b) {
+            cost_rsc.total_bits[RESTORE_WIENER] = wiener_total_bits[job->plane];
+            cost_rsc.total_sse[RESTORE_WIENER] = wiener_total_sse[job->plane];
+          }
+          prev_plane = job->plane;
+          prev_tile = -1;
+        }
+        if (k == 0 || job->tile_id != prev_tile) {
+          rsc_on_tile(&cost_rsc);
+          prev_tile = job->tile_id;
+        }
+
+        const int plane_num_units = cm->rst_info[job->plane].num_rest_units;
+        const RestorationType num_rtypes =
+            (plane_num_units > 1) ? RESTORE_TYPES : RESTORE_SWITCHABLE_TYPES;
+        RestUnitSearchInfo *const rusi = &cost_rsc.rusi[job->unit_idx];
+
+        cost_rsc.sse[RESTORE_NONE] = job->sse[RESTORE_NONE];
+        cost_rsc.sse[RESTORE_WIENER] = job->sse[RESTORE_WIENER];
+        cost_rsc.sse[RESTORE_SGRPROJ] = job->sse[RESTORE_SGRPROJ];
+
+        if (!disable_lr_filter[RESTORE_NONE]) {
+          cost_rsc.total_sse[RESTORE_NONE] += job->sse[RESTORE_NONE];
+        }
+        if (!disable_lr_filter[RESTORE_WIENER] && !run_sgr_phase_b) {
+          cost_rsc.skip_sgr_eval = 0;
+          cost_wiener_unit(&cost_rsc, job->unit_idx, rusi,
+                           job->sse[RESTORE_NONE], job->sse[RESTORE_WIENER],
+                           job->wiener_pruned);
+        }
+        if (!disable_lr_filter[RESTORE_SGRPROJ]) {
+          cost_sgrproj_unit(&cost_rsc, job->unit_idx, rusi,
+                            job->sse[RESTORE_NONE], job->sse[RESTORE_SGRPROJ],
+                            run_sgr_phase_b ? job->skip_sgr_eval : 0);
+        }
+        if (num_rtypes > RESTORE_SWITCHABLE &&
+            !disable_lr_filter[RESTORE_SWITCHABLE]) {
+          search_switchable(&job->limits, job->unit_idx, &cost_rsc, NULL, NULL,
+                            cm->error);
+        }
+      }
+      if (prev_plane != -1) {
+        best_rtype[prev_plane] = select_best_rtype_for_plane(
+            cm, x, lpf_sf, &cost_rsc, disable_lr_filter, prev_plane);
+        bits_this_size += cost_rsc.total_bits[best_rtype[prev_plane]];
+        sse_this_size += cost_rsc.total_sse[best_rtype[prev_plane]];
+      }
+    }
+
+    double cost_this_size = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        x->rdmult, bits_this_size >> 4, sse_this_size,
+        cm->seq_params->bit_depth);
+
+    if (cost_this_size < best_cost) {
+      best_cost = cost_this_size;
+      best_luma_unit_size = luma_unit_size;
+      bool all_none = true;
+      for (int plane = plane_start; plane <= plane_end; ++plane) {
+        cm->rst_info[plane].frame_restoration_type = best_rtype[plane];
+        if (best_rtype[plane] != RESTORE_NONE) {
+          all_none = false;
+          const int plane_num_units = cm->rst_info[plane].num_rest_units;
+          for (int u = 0; u < plane_num_units; ++u) {
+            copy_unit_info(best_rtype[plane], &cpi->pick_lr_ctxt.rusi[plane][u],
+                           &cm->rst_info[plane].unit_info[u]);
+          }
+        }
+      }
+      if (all_none) {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+
+  pthread_mutex_destroy(&sync.job_mutex);
+  if (had_error) aom_internal_error_copy(cm->error, &err_info);
+
+  for (int plane = 0; plane < av1_num_planes(cm); ++plane) {
+    set_restoration_unit_size(cm, &cm->rst_info[plane], plane > 0,
+                              best_luma_unit_size);
+  }
+}
+#endif  // CONFIG_MULTITHREAD
+
 void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   AV1_COMMON *const cm = &cpi->common;
   MACROBLOCK *const x = &cpi->td.mb;
@@ -2065,62 +2964,6 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
       AOMMAX(min_lr_unit_size, block_size_wide[cm->seq_params->sb_size]);
 
   max_lr_unit_size = AOMMAX(min_lr_unit_size, max_lr_unit_size);
-
-  for (int plane = 0; plane < num_planes; ++plane) {
-    cpi->pick_lr_ctxt.rusi[plane] = allocate_search_structs(
-        cm, &cm->rst_info[plane], plane > 0, min_lr_unit_size);
-  }
-
-  x->rdmult = cpi->rd.RDMULT;
-
-  // Allocate the frame buffer trial_frame_rst, which is used to temporarily
-  // store the loop restored frame.
-  if (aom_realloc_frame_buffer(
-          &cpi->trial_frame_rst, cm->superres_upscaled_width,
-          cm->superres_upscaled_height, seq_params->subsampling_x,
-          seq_params->subsampling_y, highbd, AOM_RESTORATION_FRAME_BORDER,
-          cm->features.byte_alignment, NULL, NULL, NULL, false, 0))
-    aom_internal_error(cm->error, AOM_CODEC_MEM_ERROR,
-                       "Failed to allocate trial restored frame buffer");
-
-  RestSearchCtxt rsc;
-
-  // The buffers 'src_avg' and 'dgd_avg' are used to compute H and M buffers.
-  // These buffers are only required for the AVX2 and NEON implementations of
-  // av1_compute_stats. The buffer size required is calculated based on maximum
-  // width and height of the LRU (i.e., from foreach_rest_unit_in_plane() 1.5
-  // times the RESTORATION_UNITSIZE_MAX) allowed for Wiener filtering. The width
-  // and height aligned to multiple of 16 is considered for intrinsic purpose.
-  rsc.dgd_avg = NULL;
-  rsc.src_avg = NULL;
-#if HAVE_AVX2 || HAVE_NEON || HAVE_SVE
-  // The buffers allocated below are used during Wiener filter processing.
-  // Hence, allocate the same when Wiener filter is enabled. Make sure to
-  // allocate these buffers only for the SIMD extensions that make use of them
-  // (i.e. AVX2 for low bitdepth and NEON and SVE for low and high bitdepth).
-#if HAVE_AVX2
-  bool allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
-#elif HAVE_NEON || HAVE_SVE
-  bool allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter;
-#endif
-  if (allocate_buffers) {
-    const int buf_size = sizeof(*cpi->pick_lr_ctxt.dgd_avg) * 6 *
-                         RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
-    CHECK_MEM_ERROR(cm, cpi->pick_lr_ctxt.dgd_avg,
-                    (int16_t *)aom_memalign(32, buf_size));
-
-    rsc.dgd_avg = cpi->pick_lr_ctxt.dgd_avg;
-    // When LRU width isn't multiple of 16, the 256 bits load instruction used
-    // in AVX2 intrinsic can read data beyond valid LRU. Hence, in order to
-    // silence Valgrind warning this buffer is initialized with zero. Overhead
-    // due to this initialization is negligible since it is done at frame level.
-    memset(rsc.dgd_avg, 0, buf_size);
-    rsc.src_avg =
-        rsc.dgd_avg + 3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
-    // Asserts the starting address of src_avg is always 32-bytes aligned.
-    assert(!((intptr_t)rsc.src_avg % 32));
-  }
-#endif
 
   // Initialize all planes, so that any planes we skip searching will still have
   // valid data
@@ -2148,6 +2991,85 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   bool disable_lr_filter[RESTORE_TYPES] = { false };
   av1_derive_flags_for_lr_processing(lpf_sf, disable_lr_filter);
 
+  const bool has_enabled_filter = !disable_lr_filter[RESTORE_WIENER] ||
+                                  !disable_lr_filter[RESTORE_SGRPROJ] ||
+                                  !disable_lr_filter[RESTORE_SWITCHABLE];
+  if (plane_start > plane_end || !has_enabled_filter) {
+    for (int plane = 0; plane < num_planes; ++plane) {
+      set_restoration_unit_size(cm, &cm->rst_info[plane], plane > 0,
+                                max_lr_unit_size);
+    }
+    return;
+  }
+
+  for (int plane = 0; plane < num_planes; ++plane) {
+    cpi->pick_lr_ctxt.rusi[plane] = allocate_search_structs(
+        cm, &cm->rst_info[plane], plane > 0, min_lr_unit_size);
+  }
+
+  x->rdmult = cpi->rd.RDMULT;
+
+#if CONFIG_MULTITHREAD
+  const int num_workers = (cpi->mt_info.workers != NULL)
+                              ? AOMMIN(cpi->mt_info.num_mod_workers[MOD_LR],
+                                       cpi->mt_info.num_workers)
+                              : 1;
+#else
+  const int num_workers = 1;
+#endif  // CONFIG_MULTITHREAD
+
+  if (num_workers <= 1) {
+    // Allocate the frame buffer trial_frame_rst, which is used to temporarily
+    // store the loop restored frame.
+    if (aom_realloc_frame_buffer(
+            &cpi->trial_frame_rst, cm->superres_upscaled_width,
+            cm->superres_upscaled_height, seq_params->subsampling_x,
+            seq_params->subsampling_y, highbd, AOM_RESTORATION_FRAME_BORDER,
+            cm->features.byte_alignment, NULL, NULL, NULL, false, 0))
+      aom_internal_error(cm->error, AOM_CODEC_MEM_ERROR,
+                         "Failed to allocate trial restored frame buffer");
+  }
+
+  RestSearchCtxt rsc;
+
+  // The buffers 'src_avg' and 'dgd_avg' are used to compute H and M buffers.
+  // These buffers are only required for the AVX2 and NEON implementations of
+  // av1_compute_stats. The buffer size required is calculated based on maximum
+  // width and height of the LRU (i.e., from foreach_rest_unit_in_plane() 1.5
+  // times the RESTORATION_UNITSIZE_MAX) allowed for Wiener filtering. The width
+  // and height aligned to multiple of 16 is considered for intrinsic purpose.
+  rsc.dgd_avg = NULL;
+  rsc.src_avg = NULL;
+  bool allocate_buffers = false;
+#if HAVE_AVX2 || HAVE_NEON || HAVE_SVE
+  // The buffers allocated below are used during Wiener filter processing.
+  // Hence, allocate the same when Wiener filter is enabled. Make sure to
+  // allocate these buffers only for the SIMD extensions that make use of them
+  // (i.e. AVX2 for low bitdepth and NEON and SVE for low and high bitdepth).
+#if HAVE_AVX2
+  allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
+#elif HAVE_NEON || HAVE_SVE
+  allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter;
+#endif
+  if (allocate_buffers) {
+    const int buf_size = sizeof(*cpi->pick_lr_ctxt.dgd_avg) * 6 *
+                         RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
+    CHECK_MEM_ERROR(cm, cpi->pick_lr_ctxt.dgd_avg,
+                    (int16_t *)aom_memalign(32, buf_size));
+
+    rsc.dgd_avg = cpi->pick_lr_ctxt.dgd_avg;
+    // When LRU width isn't multiple of 16, the 256 bits load instruction used
+    // in AVX2 intrinsic can read data beyond valid LRU. Hence, in order to
+    // silence Valgrind warning this buffer is initialized with zero. Overhead
+    // due to this initialization is negligible since it is done at frame level.
+    memset(rsc.dgd_avg, 0, buf_size);
+    rsc.src_avg =
+        rsc.dgd_avg + 3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
+    // Asserts the starting address of src_avg is always 32-bytes aligned.
+    assert(!((intptr_t)rsc.src_avg % 32));
+  }
+#endif
+
   for (int plane = plane_start; plane <= plane_end; plane++) {
     const YV12_BUFFER_CONFIG *dgd = &cm->cur_frame->buf;
     const int is_uv = plane != AOM_PLANE_Y;
@@ -2156,6 +3078,15 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
     av1_extend_frame(dgd->buffers[plane], plane_w, plane_h, dgd->strides[is_uv],
                      RESTORATION_BORDER, RESTORATION_BORDER, highbd);
   }
+
+#if CONFIG_MULTITHREAD
+  if (num_workers > 1) {
+    pickrst_mt_search(src, cpi, plane_start, plane_end, min_lr_unit_size,
+                      max_lr_unit_size, disable_lr_filter, num_workers,
+                      rsc.dgd_avg, rsc.src_avg, allocate_buffers);
+    goto cleanup_lr;
+  }
+#endif  // CONFIG_MULTITHREAD
 
   double best_cost = DBL_MAX;
   int best_luma_unit_size = max_lr_unit_size;
@@ -2173,30 +3104,8 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
 
       restoration_search(cm, plane, &rsc, disable_lr_filter);
 
-      const int plane_num_units = cm->rst_info[plane].num_rest_units;
-      const RestorationType num_rtypes =
-          (plane_num_units > 1) ? RESTORE_TYPES : RESTORE_SWITCHABLE_TYPES;
-      double best_cost_this_plane = DBL_MAX;
-      for (RestorationType r = 0; r < num_rtypes; ++r) {
-        // Disable Loop restoration filter based on the flags set using speed
-        // feature 'disable_wiener_filter' and 'disable_sgr_filter'.
-        if (disable_lr_filter[r]) continue;
-
-        // Restrict loop restoration search to RESTORE_SWITCHABLE by skipping
-        // WIENER and SGRPROJ.
-        if (lpf_sf->switchable_lr_with_bias_level > 0 &&
-            (r == RESTORE_WIENER || r == RESTORE_SGRPROJ))
-          continue;
-
-        double cost_this_plane = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-            x->rdmult, rsc.total_bits[r] >> 4, rsc.total_sse[r],
-            cm->seq_params->bit_depth);
-
-        if (cost_this_plane < best_cost_this_plane) {
-          best_cost_this_plane = cost_this_plane;
-          best_rtype[plane] = r;
-        }
-      }
+      best_rtype[plane] = select_best_rtype_for_plane(cm, x, lpf_sf, &rsc,
+                                                      disable_lr_filter, plane);
 
       bits_this_size += rsc.total_bits[best_rtype[plane]];
       sse_this_size += rsc.total_sse[best_rtype[plane]];
@@ -2230,8 +3139,8 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
         break;
       }
     } else {
-      // Heuristic: If this size is worse than the previous (larger) size, then
-      // the next size down will likely be even worse, so skip
+      // Heuristic: If this size is worse than the previous (larger) size,
+      // then the next size down will likely be even worse, so skip
       break;
     }
   }
@@ -2245,17 +3154,13 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
                               best_luma_unit_size);
   }
 
-#if HAVE_AVX2 || HAVE_NEON || HAVE_SVE
-#if HAVE_AVX2
-  bool free_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
-#elif HAVE_NEON || HAVE_SVE
-  bool free_buffers = !cpi->sf.lpf_sf.disable_wiener_filter;
+#if CONFIG_MULTITHREAD
+cleanup_lr:
 #endif
-  if (free_buffers) {
+  if (allocate_buffers) {
     aom_free(cpi->pick_lr_ctxt.dgd_avg);
     cpi->pick_lr_ctxt.dgd_avg = NULL;
   }
-#endif
   for (int plane = 0; plane < num_planes; plane++) {
     aom_free(cpi->pick_lr_ctxt.rusi[plane]);
     cpi->pick_lr_ctxt.rusi[plane] = NULL;

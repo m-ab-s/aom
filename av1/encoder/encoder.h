@@ -1722,6 +1722,16 @@ typedef struct {
    * Buffer used to hold dgd-avg data during SIMD call of Wiener filter.
    */
   int16_t *dgd_avg;
+
+  /*!
+   * Scratch buffer for multi-threaded loop restoration search.
+   */
+  uint8_t *mt_buf;
+
+  /*!
+   * Allocated byte size of 'mt_buf'.
+   */
+  size_t mt_buf_size;
 } AV1LrPickStruct;
 
 /*!
