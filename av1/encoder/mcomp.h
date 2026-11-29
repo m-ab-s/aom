@@ -12,11 +12,19 @@
 #ifndef AOM_AV1_ENCODER_MCOMP_H_
 #define AOM_AV1_ENCODER_MCOMP_H_
 
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "aom_dsp/aom_dsp_common.h"
+#include "aom_dsp/variance.h"
+#include "aom_ports/mem.h"
+#include "av1/common/entropymv.h"
 #include "av1/common/mv.h"
 #include "av1/encoder/block.h"
+#include "av1/encoder/cost.h"
 #include "av1/encoder/rd.h"
-
-#include "aom_dsp/variance.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -91,8 +99,10 @@ static inline void av1_set_ms_compound_refs(MSBuffers *ms_buffers,
 // =============================================================================
 // This struct holds fullpixel motion search parameters that should be constant
 // during the search
-typedef struct {
+typedef struct FULLPEL_MOTION_SEARCH_PARAMS {
   BLOCK_SIZE bsize;
+  uint8_t is_hbd;
+  uint8_t bit_depth;
   // A function pointer to the simd function for fast computation
   const aom_variance_fn_ptr_t *vfp;
 
@@ -273,6 +283,55 @@ static inline int av1_is_fullmv_in_range(const FullMvLimits *mv_limits,
   return (mv.col >= mv_limits->col_min) && (mv.col <= mv_limits->col_max) &&
          (mv.row >= mv_limits->row_min) && (mv.row <= mv_limits->row_max);
 }
+
+// L1 regularization multipliers used during full-pixel SAD motion search when
+// mv_cost_type is MV_COST_L1_*.
+#define SAD_LAMBDA_LOWRES 32
+#define SAD_LAMBDA_MIDRES 15
+#define SAD_LAMBDA_HDRES 8
+
+static inline int av1_diamond_l1_lambda(MV_COST_TYPE mv_cost_type) {
+  switch (mv_cost_type) {
+    case MV_COST_L1_LOWRES: return SAD_LAMBDA_LOWRES;
+    case MV_COST_L1_MIDRES: return SAD_LAMBDA_MIDRES;
+    case MV_COST_L1_HDRES: return SAD_LAMBDA_HDRES;
+    case MV_COST_NONE: return 0;
+    case MV_COST_ENTROPY: return 0;
+    default: assert(0 && "Invalid mv_cost_type"); return 0;
+  }
+}
+
+static inline int av1_diamond_mv_rate(int diff_row, int diff_col,
+                                      const MV_COST_PARAMS *mv_cost_params) {
+  assert(abs(diff_row) <= MV_MAX / 8 && abs(diff_col) <= MV_MAX / 8);
+  const MV diff = { (int16_t)GET_MV_SUBPEL(diff_row),
+                    (int16_t)GET_MV_SUBPEL(diff_col) };
+  return mv_cost_params->mvjcost[av1_get_mv_joint(&diff)] +
+         mv_cost_params->mvcost[0][diff.row] +
+         mv_cost_params->mvcost[1][diff.col];
+}
+
+static inline unsigned int av1_diamond_mvsad_cost(
+    int diff_row, int diff_col, const MV_COST_PARAMS *mv_cost_params,
+    bool is_entropy, int l1_lambda) {
+  if (is_entropy) {
+    const int rate = av1_diamond_mv_rate(diff_row, diff_col, mv_cost_params);
+    return ROUND_POWER_OF_TWO(
+        (unsigned int)rate * (unsigned int)mv_cost_params->sad_per_bit,
+        AV1_PROB_COST_SHIFT);
+  }
+  return (unsigned int)(l1_lambda * (abs(diff_row) + abs(diff_col)));
+}
+
+static inline int av1_compute_mv_margin(const FULLPEL_MV *mv,
+                                        const FullMvLimits *mv_limits) {
+  const int row_margin =
+      AOMMIN(mv->row - mv_limits->row_min, mv_limits->row_max - mv->row);
+  const int col_margin =
+      AOMMIN(mv->col - mv_limits->col_min, mv_limits->col_max - mv->col);
+  return AOMMIN(row_margin, col_margin);
+}
+
 // =============================================================================
 //  Subpixel Motion Search
 // =============================================================================

@@ -23,6 +23,7 @@ print <<EOF
 #include "av1/common/convolve.h"
 #include "av1/common/enums.h"
 #include "av1/common/filter.h"
+#include "av1/common/mv.h"
 #include "av1/common/quant_common.h"
 #include "av1/common/restoration.h"
 
@@ -38,6 +39,7 @@ struct txfm_param;
 struct OptimizeTxb2dParams;
 struct aom_variance_vtable;
 struct search_site_config;
+struct FULLPEL_MOTION_SEARCH_PARAMS;
 struct yv12_buffer_config;
 #if CONFIG_PYRAMID_ME
 struct PmeMvCost;
@@ -477,6 +479,11 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   #
   # Motion search
   #
+  # Single-prediction full-pixel diamond search
+  # (ms_params->ms_buffers.second_pred == NULL).
+  add_proto qw/int av1_diamond_search_sad/, "FULLPEL_MV start_mv, unsigned int start_mv_sad, const struct FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00, FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv";
+  specialize qw/av1_diamond_search_sad avx2/;
+
   if (aom_config("CONFIG_REALTIME_ONLY") ne "yes") {
     add_proto qw/void av1_apply_temporal_filter/, "const struct yv12_buffer_config *frame_to_filter, const struct macroblockd *mbd, const BLOCK_SIZE block_size, const int mb_row, const int mb_col, const int num_planes, const double *noise_levels, const MV *subblock_mvs, const int *subblock_mses, const int q_factor, const int filter_strength, int tf_wgt_calc_lvl, const uint8_t *pred, uint32_t *accum, uint16_t *count";
     specialize qw/av1_apply_temporal_filter sse2 avx2 neon neon_dotprod/;

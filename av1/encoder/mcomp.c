@@ -18,6 +18,7 @@
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
+#include "config/av1_rtcd.h"
 
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_mem/aom_mem.h"
@@ -83,6 +84,8 @@ void av1_make_default_fullpel_ms_params(
 
   // High level params
   ms_params->bsize = bsize;
+  ms_params->is_hbd = cpi->common.seq_params->use_highbitdepth;
+  ms_params->bit_depth = (uint8_t)cpi->common.seq_params->bit_depth;
   ms_params->vfp = &cpi->ppi->fn_ptr[bsize];
 
   init_ms_buffers(&ms_params->ms_buffers, x);
@@ -284,14 +287,11 @@ int av1_init_search_range(int size) {
 // These are multiplier used to perform regularization in motion compensation
 // when x->mv_cost_type is set to MV_COST_L1.
 // LOWRES
-#define SSE_LAMBDA_LOWRES 2   // Used by mv_cost_err_fn
-#define SAD_LAMBDA_LOWRES 32  // Used by mvsad_err_cost during full pixel search
+#define SSE_LAMBDA_LOWRES 2  // Used by mv_cost_err_fn
 // MIDRES
-#define SSE_LAMBDA_MIDRES 0   // Used by mv_cost_err_fn
-#define SAD_LAMBDA_MIDRES 15  // Used by mvsad_err_cost during full pixel search
+#define SSE_LAMBDA_MIDRES 0  // Used by mv_cost_err_fn
 // HDRES
 #define SSE_LAMBDA_HDRES 1  // Used by mv_cost_err_fn
-#define SAD_LAMBDA_HDRES 8  // Used by mvsad_err_cost during full pixel search
 
 // Returns the rate of encoding the current motion vector based on the
 // joint_cost and comp_cost. joint_costs covers the cost of transmitting
@@ -1303,30 +1303,6 @@ static int fast_bigdia_search(const FULLPEL_MV start_mv,
                        do_init_search, cost_list, best_mv, best_mv_stats);
 }
 
-static inline unsigned int diamond_mvsad_cost(
-    int diff_row, int diff_col, const MV_COST_PARAMS *mv_cost_params,
-    bool is_entropy, int l1_lambda) {
-  if (is_entropy) {
-    assert(abs(diff_row) <= MV_MAX / 8 && abs(diff_col) <= MV_MAX / 8);
-    const MV diff = { (int16_t)GET_MV_SUBPEL(diff_row),
-                      (int16_t)GET_MV_SUBPEL(diff_col) };
-    const int rate =
-        mv_cost(&diff, mv_cost_params->mvjcost, mv_cost_params->mvcost);
-    return ROUND_POWER_OF_TWO((unsigned)rate * mv_cost_params->sad_per_bit,
-                              AV1_PROB_COST_SHIFT);
-  }
-  return (unsigned int)(l1_lambda * (abs(diff_row) + abs(diff_col)));
-}
-
-static inline int compute_mv_margin(const FULLPEL_MV *mv,
-                                    const FullMvLimits *mv_limits) {
-  const int row_margin =
-      AOMMIN(mv->row - mv_limits->row_min, mv_limits->row_max - mv->row);
-  const int col_margin =
-      AOMMIN(mv->col - mv_limits->col_min, mv_limits->col_max - mv->col);
-  return AOMMIN(row_margin, col_margin);
-}
-
 // Compound diamond search when second_pred is active.
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-slp-vectorize")))
@@ -1422,7 +1398,7 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
 
   int diff_row = cur_best_mv.row - mv_cost_params->full_ref_mv.row;
   int diff_col = cur_best_mv.col - mv_cost_params->full_ref_mv.col;
-  int mv_margin = compute_mv_margin(&cur_best_mv, mv_limits);
+  int mv_margin = av1_compute_mv_margin(&cur_best_mv, mv_limits);
 
   for (int step = tot_steps - 1; step >= 0; --step) {
     const search_site *const site = cfg->site[step];
@@ -1452,9 +1428,9 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
             const int cand_diff_row = diff_row + s[k].mv.row;
             const int cand_diff_col = diff_col + s[k].mv.col;
             const unsigned int thissad =
-                sads[k] + diamond_mvsad_cost(cand_diff_row, cand_diff_col,
-                                             mv_cost_params, is_entropy,
-                                             l1_lambda);
+                sads[k] + av1_diamond_mvsad_cost(cand_diff_row, cand_diff_col,
+                                                 mv_cost_params, is_entropy,
+                                                 l1_lambda);
             if (thissad < bestsad) {
               bestsad = thissad;
               best_site = &s[k];
@@ -1475,8 +1451,8 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
             const int cand_diff_row = diff_row + s->mv.row;
             const int cand_diff_col = diff_col + s->mv.col;
             thissad +=
-                diamond_mvsad_cost(cand_diff_row, cand_diff_col, mv_cost_params,
-                                   is_entropy, l1_lambda);
+                av1_diamond_mvsad_cost(cand_diff_row, cand_diff_col,
+                                       mv_cost_params, is_entropy, l1_lambda);
             if (thissad < bestsad) {
               bestsad = thissad;
               best_site = s;
@@ -1493,7 +1469,7 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
       diff_row += best_site->mv.row;
       diff_col += best_site->mv.col;
       best_address += best_site->offset;
-      mv_margin = compute_mv_margin(&cur_best_mv, mv_limits);
+      mv_margin = av1_compute_mv_margin(&cur_best_mv, mv_limits);
       is_off_center = 1;
     }
 
@@ -1519,51 +1495,31 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
 
 // Disable GCC's basic-block SLP vectorizer for this function. With SLP enabled
 // (observed in GCC 13-15 at -O3), GCC vectorizes the four strided
-// `site[idx + k].offset + best_address` pointer additions into an SSE2
-// gather/sign-extend sequence and two 16-byte stores to `block_offset`, which
-// causes store-to-load forwarding stalls on the four 8-byte scalar pointer
-// loads in `ms_params->sdx4df()` (~0.7-1.6% end-to-end slowdown in --good
+// `s[k].offset + best_address` pointer additions in `diamond_search_sad_core()`
+// into an SSE2 gather/sign-extend sequence and two 16-byte stores to
+// `block_offset`, causing store-to-load forwarding stalls on the four 8-byte
+// scalar pointer loads in `sdx4df()` (~0.7-1.6% end-to-end slowdown in --good
 // mode). Disabling SLP emits straightforward scalar pointer setup (matching
-// Clang) and prevents GCC from keeping `tmp_second_best_mv` (packed alongside
-// the 2x16-bit `best_mv` update in `UPDATE_SEARCH_STEP`) in a caller-saved XMM
-// register spilled across `get_mvpred_compound_sad()` calls.
+// Clang).
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-slp-vectorize")))
 #endif
-static int diamond_search_sad_entropy(
-    FULLPEL_MV start_mv, unsigned int start_mv_sad,
-    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
-    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
-  assert(ms_params->mv_cost_params.mvjcost != NULL &&
-         ms_params->mv_cost_params.mvcost[0] != NULL &&
-         ms_params->mv_cost_params.mvcost[1] != NULL);
-  return diamond_search_sad_core(start_mv, start_mv_sad, ms_params, tot_steps,
-                                 num00, best_mv, second_best_mv,
-                                 /*is_entropy=*/true, /*l1_lambda=*/0);
-}
-
-// L1/zero-cost or compound diamond search (used by temporal filter / TPL /
-// compound mode).
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("no-tree-slp-vectorize")))
-#endif
-static int diamond_search_sad_other(
-    FULLPEL_MV start_mv, unsigned int start_mv_sad,
-    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
-    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
-  if (ms_params->ms_buffers.second_pred) {
-    return diamond_search_sad_compound(start_mv, start_mv_sad, ms_params,
-                                       tot_steps, num00, best_mv,
-                                       second_best_mv);
+int av1_diamond_search_sad_c(FULLPEL_MV start_mv, unsigned int start_mv_sad,
+                             const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                             int tot_steps, int *num00, FULLPEL_MV *best_mv,
+                             FULLPEL_MV *second_best_mv) {
+  assert(ms_params != NULL && num00 != NULL && best_mv != NULL);
+  assert(ms_params->ms_buffers.second_pred == NULL);
+  if (ms_params->mv_cost_params.mv_cost_type == MV_COST_ENTROPY) {
+    assert(ms_params->mv_cost_params.mvjcost != NULL &&
+           ms_params->mv_cost_params.mvcost[0] != NULL &&
+           ms_params->mv_cost_params.mvcost[1] != NULL);
+    return diamond_search_sad_core(start_mv, start_mv_sad, ms_params, tot_steps,
+                                   num00, best_mv, second_best_mv,
+                                   /*is_entropy=*/true, /*l1_lambda=*/0);
   }
-  int l1_lambda = 0;
-  switch (ms_params->mv_cost_params.mv_cost_type) {
-    case MV_COST_L1_LOWRES: l1_lambda = SAD_LAMBDA_LOWRES; break;
-    case MV_COST_L1_MIDRES: l1_lambda = SAD_LAMBDA_MIDRES; break;
-    case MV_COST_L1_HDRES: l1_lambda = SAD_LAMBDA_HDRES; break;
-    case MV_COST_NONE: l1_lambda = 0; break;
-    default: assert(0 && "Invalid mv_cost_type"); break;
-  }
+  const int l1_lambda =
+      av1_diamond_l1_lambda(ms_params->mv_cost_params.mv_cost_type);
   return diamond_search_sad_core(start_mv, start_mv_sad, ms_params, tot_steps,
                                  num00, best_mv, second_best_mv,
                                  /*is_entropy=*/false, l1_lambda);
@@ -1574,14 +1530,13 @@ static inline int diamond_search_sad(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int search_step, int *num00,
     FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
   const int tot_steps = ms_params->search_sites->num_search_steps - search_step;
-  if (!ms_params->ms_buffers.second_pred &&
-      ms_params->mv_cost_params.mv_cost_type == MV_COST_ENTROPY) {
-    return diamond_search_sad_entropy(start_mv, start_mv_sad, ms_params,
-                                      tot_steps, num00, best_mv,
-                                      second_best_mv);
+  if (ms_params->ms_buffers.second_pred) {
+    return diamond_search_sad_compound(start_mv, start_mv_sad, ms_params,
+                                       tot_steps, num00, best_mv,
+                                       second_best_mv);
   }
-  return diamond_search_sad_other(start_mv, start_mv_sad, ms_params, tot_steps,
-                                  num00, best_mv, second_best_mv);
+  return av1_diamond_search_sad(start_mv, start_mv_sad, ms_params, tot_steps,
+                                num00, best_mv, second_best_mv);
 }
 
 static inline unsigned int get_start_mvpred_sad_cost(

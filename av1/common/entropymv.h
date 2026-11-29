@@ -45,6 +45,14 @@ static inline int mv_joint_horizontal(MV_JOINT_TYPE type) {
   return type == MV_JOINT_HNZVZ || type == MV_JOINT_HNZVNZ;
 }
 
+static inline MV_JOINT_TYPE av1_get_mv_joint(const MV *mv) {
+  // row:  Z  col:  Z  | MV_JOINT_ZERO   (0)
+  // row:  Z  col: NZ  | MV_JOINT_HNZVZ  (1)
+  // row: NZ  col:  Z  | MV_JOINT_HZVNZ  (2)
+  // row: NZ  col: NZ  | MV_JOINT_HNZVNZ (3)
+  return (MV_JOINT_TYPE)((!!mv->col) | ((!!mv->row) << 1));
+}
+
 /* Symbols for coding magnitude class of nonzero components */
 #define MV_CLASSES 11
 enum {

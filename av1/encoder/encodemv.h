@@ -12,6 +12,7 @@
 #ifndef AOM_AV1_ENCODER_ENCODEMV_H_
 #define AOM_AV1_ENCODER_ENCODEMV_H_
 
+#include "av1/common/entropymv.h"
 #include "av1/encoder/encoder.h"
 
 #ifdef __cplusplus
@@ -45,14 +46,6 @@ void av1_find_best_ref_mvs_from_stack(int allow_hp,
                                       MV_REFERENCE_FRAME ref_frame,
                                       int_mv *nearest_mv, int_mv *near_mv,
                                       int is_integer);
-
-static inline MV_JOINT_TYPE av1_get_mv_joint(const MV *mv) {
-  // row:  Z  col:  Z  | MV_JOINT_ZERO   (0)
-  // row:  Z  col: NZ  | MV_JOINT_HNZVZ  (1)
-  // row: NZ  col:  Z  | MV_JOINT_HZVNZ  (2)
-  // row: NZ  col: NZ  | MV_JOINT_HNZVNZ (3)
-  return (!!mv->col) | ((!!mv->row) << 1);
-}
 
 static inline int av1_mv_class_base(MV_CLASS_TYPE c) {
   return c ? CLASS0_SIZE << (c + 2) : 0;
