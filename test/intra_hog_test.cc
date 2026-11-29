@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -24,6 +26,9 @@
 #include "config/av1_rtcd.h"
 
 #include "aom_mem/aom_mem.h"
+#if CONFIG_AV1_HIGHBITDEPTH && HAVE_AVX2
+#include "aom_ports/x86.h"
+#endif  // CONFIG_AV1_HIGHBITDEPTH && HAVE_AVX2
 #include "av1/common/blockd.h"
 #include "av1/encoder/block.h"
 #include "av1/encoder/intra_mode_search.h"
@@ -238,6 +243,9 @@ TEST(IntraHogRefTest, HighbdGenerateHogMatchesTextbookOracle) {
   // (via patch[5]=64 or patch[3]=64, leaving dy=0) and even dy values sweep
   // across each boundary (via patch[7]=dy/2 or patch[1]=-dy/2, leaving dx
   // unchanged).
+#if HAVE_AVX2
+  const bool has_avx2 = (x86_simd_caps() & HAS_AVX2) != 0;
+#endif  // HAVE_AVX2
   for (int t = 0; t < kHogBins - 1; ++t) {
     for (int sign_dx : { 1, -1 }) {
       const int dx = sign_dx * 128;
@@ -268,6 +276,30 @@ TEST(IntraHogRefTest, HighbdGenerateHogMatchesTextbookOracle) {
                                      hist_sse2);
         ExpectHogNear(hist_ref, hist_sse2, 3, 3, 3, 12);
 #endif  // HAVE_SSE2
+#if HAVE_AVX2
+        if (has_avx2) {
+          float hist_avx2_3x3[kHogBins] = { 0.0f };
+          API_REGISTER_STATE_CHECK(av1_highbd_generate_hog_avx2(
+              CONVERT_TO_BYTEPTR(patch), 3, 3, 3, hist_avx2_3x3));
+          ExpectHogNear(hist_ref, hist_avx2_3x3, 3, 3, 3, 12);
+
+          // Embed at cols 0..2 and 8..10 so AVX2 enters both the 8-pixel and
+          // 6-pixel loops with non-zero gradients (center at c=1 and c=9).
+          uint16_t patch_3x16_avx2[3 * 16] = { 0 };
+          for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+              patch_3x16_avx2[r * 16 + c] = patch[r * 3 + c];
+              patch_3x16_avx2[r * 16 + 8 + c] = patch[r * 3 + c];
+            }
+          }
+          float hist_ref_3x16_avx2[kHogBins] = { 0.0f };
+          float hist_avx2_3x16[kHogBins] = { 0.0f };
+          RefGenerateHog(patch_3x16_avx2, 16, 3, 16, hist_ref_3x16_avx2);
+          API_REGISTER_STATE_CHECK(av1_highbd_generate_hog_avx2(
+              CONVERT_TO_BYTEPTR(patch_3x16_avx2), 16, 3, 16, hist_avx2_3x16));
+          ExpectHogNear(hist_ref_3x16_avx2, hist_avx2_3x16, 3, 16, 16, 12);
+        }
+#endif  // HAVE_AVX2
 #if HAVE_NEON
         float hist_neon_3x3[kHogBins] = { 0.0f };
         av1_highbd_generate_hog_neon(CONVERT_TO_BYTEPTR(patch), 3, 3, 3,
@@ -290,6 +322,43 @@ TEST(IntraHogRefTest, HighbdGenerateHogMatchesTextbookOracle) {
       }
     }
   }
+#if HAVE_AVX2
+  // Probe threshold boundaries on the |dx| > 1609 64-bit AVX2 path (dx =
+  // +/-2048 at 12-bit for thresholds where |dy| <= 8190).
+  if (has_avx2) {
+    for (int t = 0; t < kHogBins - 1; ++t) {
+      for (int sign_dx : { 1, -1 }) {
+        const int dx = sign_dx * 2048;
+        const int center_dy =
+            static_cast<int>((static_cast<int64_t>(kHogThresholds[t]) * dx) /
+                             (1 << kFixPrecBits));
+        for (int delta = -2; delta <= 2; ++delta) {
+          const int dy = center_dy + delta;
+          if (std::abs(dy) > 8190 || (dy & 1) != 0) continue;
+          uint16_t patch_3x16[3 * 16] = { 0 };
+          for (int col_off : { 0, 8 }) {
+            if (dx > 0) {
+              patch_3x16[1 * 16 + col_off + 2] = 1024;
+            } else {
+              patch_3x16[1 * 16 + col_off] = 1024;
+            }
+            if (dy >= 0) {
+              patch_3x16[2 * 16 + col_off + 1] = static_cast<uint16_t>(dy / 2);
+            } else {
+              patch_3x16[0 * 16 + col_off + 1] = static_cast<uint16_t>(-dy / 2);
+            }
+          }
+          float hist_ref[kHogBins] = { 0.0f };
+          float hist_avx2[kHogBins] = { 0.0f };
+          RefGenerateHog(patch_3x16, 16, 3, 16, hist_ref);
+          API_REGISTER_STATE_CHECK(av1_highbd_generate_hog_avx2(
+              CONVERT_TO_BYTEPTR(patch_3x16), 16, 3, 16, hist_avx2));
+          EXPECT_EQ(std::memcmp(hist_ref, hist_avx2, sizeof(hist_ref)), 0);
+        }
+      }
+    }
+  }
+#endif  // HAVE_AVX2
 }
 #endif  // CONFIG_AV1_HIGHBITDEPTH
 
@@ -329,6 +398,21 @@ TEST_P(LowbdIntraHogSimdTest, GenerateHogMatchesC) {
         }
       }
     }
+  }
+
+  // Verify bit-exact equivalence with C for non-zero initial hist[].
+  {
+    constexpr int kDim = 64;
+    std::vector<uint8_t> buf(kDim * kDim);
+    FillPattern(buf.data(), kDim, kDim, kDim, 8, Pattern::kGradientRamp, &rnd);
+    float hist_ref[kHogBins];
+    float hist_tst[kHogBins];
+    for (int b = 0; b < kHogBins; ++b) {
+      hist_ref[b] = hist_tst[b] = 500.0f * (b + 1);
+    }
+    av1_lowbd_generate_hog_c(buf.data(), kDim, kDim, kDim, hist_ref);
+    API_REGISTER_STATE_CHECK(test_fn(buf.data(), kDim, kDim, kDim, hist_tst));
+    EXPECT_EQ(std::memcmp(hist_ref, hist_tst, sizeof(hist_ref)), 0);
   }
 }
 
@@ -490,6 +574,13 @@ INSTANTIATE_TEST_SUITE_P(SSE2, LowbdIntraHogSimdTest,
                              &av1_lowbd_compute_gradient_info_sb_sse2)));
 #endif  // HAVE_SSE2
 
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(AVX2, LowbdIntraHogSimdTest,
+                         ::testing::Values(std::make_tuple(
+                             &av1_lowbd_generate_hog_avx2,
+                             &av1_lowbd_compute_gradient_info_sb_avx2)));
+#endif  // HAVE_AVX2
+
 #if HAVE_NEON
 INSTANTIATE_TEST_SUITE_P(NEON, LowbdIntraHogSimdTest,
                          ::testing::Values(std::make_tuple(
@@ -526,6 +617,55 @@ TEST_P(HighbdIntraHogSimdTest, GenerateHogMatchesC) {
           const uint8_t *const src8 = CONVERT_TO_BYTEPTR(buf.data());
           av1_highbd_generate_hog_c(src8, stride, rows, cols, hist_ref);
           API_REGISTER_STATE_CHECK(test_fn(src8, stride, rows, cols, hist_tst));
+          ExpectHogNear(hist_ref, hist_tst, rows, cols, stride, bd);
+        }
+      }
+    }
+  }
+
+  // Verify bit-exact equivalence with C on large high-contrast and
+  // 1-bit-jittered stripes (where bins can exceed 2^24 at 10/12-bit), plus
+  // non-zero initial hist[].
+  if (bd >= 10) {
+    constexpr std::pair<int, int> kLargeDims[] = {
+      { 64, 64 }, { 64, 128 }, { 128, 64 }, { 128, 128 }
+    };
+    const uint16_t max_val = static_cast<uint16_t>((1 << bd) - 1);
+    for (const auto &dim : kLargeDims) {
+      const int rows = dim.first;
+      const int cols = dim.second;
+      const int stride = cols + 7;
+      std::vector<uint16_t> buf(static_cast<size_t>(rows * stride), 0);
+      for (int mode = 0; mode < 4; ++mode) {
+        for (int r = 0; r < rows; ++r) {
+          for (int c = 0; c < cols; ++c) {
+            if (mode == 0) {
+              buf[r * stride + c] = (c & 2) ? max_val : 0;
+            } else if (mode == 1) {
+              buf[r * stride + c] = (r & 2) ? max_val : 0;
+            } else if (mode == 2) {
+              buf[r * stride + c] =
+                  (c & 2) ? static_cast<uint16_t>(max_val - (r & 1)) : 0;
+            } else {
+              buf[r * stride + c] =
+                  (r & 2) ? static_cast<uint16_t>(max_val - (c & 1)) : 0;
+            }
+          }
+        }
+        for (bool nonzero_init : { false, true }) {
+          float hist_ref[kHogBins] = { 0.0f };
+          float hist_tst[kHogBins] = { 0.0f };
+          if (nonzero_init) {
+            for (int b = 0; b < kHogBins; ++b) {
+              hist_ref[b] = hist_tst[b] = 1000.0f * (b + 1);
+            }
+          }
+          const uint8_t *const src8 = CONVERT_TO_BYTEPTR(buf.data());
+          av1_highbd_generate_hog_c(src8, stride, rows, cols, hist_ref);
+          API_REGISTER_STATE_CHECK(test_fn(src8, stride, rows, cols, hist_tst));
+          EXPECT_EQ(std::memcmp(hist_ref, hist_tst, sizeof(hist_ref)), 0)
+              << "bd=" << bd << " rows=" << rows << " cols=" << cols
+              << " mode=" << mode << " nonzero_init=" << nonzero_init;
           ExpectHogNear(hist_ref, hist_tst, rows, cols, stride, bd);
         }
       }
@@ -590,6 +730,90 @@ TEST_P(HighbdIntraHogSimdTest, ComputeGradientInfoSbMatchesC) {
   }
 }
 
+TEST_P(HighbdIntraHogSimdTest, EdgeDxOver1609DxZeroAndOddDims) {
+  const GenerateHogFunc hog_fn = std::get<0>(GetParam());
+  const ComputeGradSbFunc grad_fn = std::get<1>(GetParam());
+  const int bd = std::get<2>(GetParam());
+  const int max_val = (1 << bd) - 1;
+
+  // Verify odd-dimension highbd HoG with mixed dx == 0 horizontal bands and
+  // steep step edges (|dx| > 1609 at 10-bit and 12-bit).
+  constexpr std::pair<int, int> kOddDims[] = { { 74, 98 }, { 73, 97 } };
+  for (const auto &dim : kOddDims) {
+    const int rows = dim.first;
+    const int cols = dim.second;
+    const int stride = cols + 5;
+    std::vector<uint16_t> buf(static_cast<size_t>(rows * stride), 0);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        if (c < cols / 2) {
+          buf[r * stride + c] = (r & 2) ? static_cast<uint16_t>(max_val) : 0;
+        } else {
+          buf[r * stride + c] =
+              (((r * 3 + c * 5) & 7) >= 4) ? static_cast<uint16_t>(max_val) : 0;
+        }
+      }
+    }
+    float hist_ref[kHogBins] = { 0.0f };
+    float hist_tst[kHogBins] = { 0.0f };
+    const uint8_t *const src8 = CONVERT_TO_BYTEPTR(buf.data());
+    av1_highbd_generate_hog_c(src8, stride, rows, cols, hist_ref);
+    API_REGISTER_STATE_CHECK(hog_fn(src8, stride, rows, cols, hist_tst));
+    EXPECT_EQ(std::memcmp(hist_ref, hist_tst, sizeof(hist_ref)), 0)
+        << "bd=" << bd << " rows=" << rows << " cols=" << cols;
+    ExpectHogNear(hist_ref, hist_tst, rows, cols, stride, bd);
+  }
+
+  // Verify compute_gradient_info_sb for 4:4:4 planes with explicit dx == 0 and
+  // |dx| > 1609 transitions, plus valid [0..kHogBins] bin range.
+  const size_t grad_count = PLANE_TYPES * MAX_SB_SQUARE;
+  std::vector<PixelLevelGradientInfo> grad_ref(grad_count);
+  std::vector<PixelLevelGradientInfo> grad_tst(grad_count);
+  for (PLANE_TYPE plane : { PLANE_TYPE_Y, PLANE_TYPE_UV }) {
+    const BLOCK_SIZE sb_size = BLOCK_64X64;
+    const int sb_h = block_size_high[sb_size];
+    const int sb_w = block_size_wide[sb_size];
+    const int stride = sb_w + 7;
+    std::vector<uint16_t> buf(static_cast<size_t>(sb_h * stride), 0);
+    for (int r = 0; r < sb_h; ++r) {
+      for (int c = 0; c < sb_w; ++c) {
+        if (c < 16) {
+          buf[r * stride + c] = (r & 2) ? static_cast<uint16_t>(max_val) : 0;
+        } else {
+          buf[r * stride + c] =
+              ((c & 3) >= 2) ? static_cast<uint16_t>(max_val) : 0;
+        }
+      }
+    }
+    const PixelLevelGradientInfo kCanary = { 0x5a5a, 0x5a, true };
+    std::fill(grad_ref.begin(), grad_ref.end(), kCanary);
+    std::fill(grad_tst.begin(), grad_tst.end(), kCanary);
+
+    auto x = std::make_unique<MACROBLOCK>();
+    memset(x.get(), 0, sizeof(*x));
+    x->plane[plane].src.buf = CONVERT_TO_BYTEPTR(buf.data());
+    x->plane[plane].src.stride = stride;
+    x->e_mbd.bd = bd;
+    x->pixel_gradient_info = grad_ref.data();
+    av1_highbd_compute_gradient_info_sb_c(x.get(), sb_size, plane);
+
+    x->pixel_gradient_info = grad_tst.data();
+    API_REGISTER_STATE_CHECK(grad_fn(x.get(), sb_size, plane));
+
+    ExpectGradInfoEq(grad_ref.data(), grad_tst.data(), grad_count, sb_size,
+                     plane, 0, 0, stride, bd);
+    const PixelLevelGradientInfo *const tst_sb =
+        grad_tst.data() + plane * MAX_SB_SQUARE;
+    for (int r = 1; r < sb_h - 1; ++r) {
+      for (int c = 1; c < sb_w - 1; ++c) {
+        const uint8_t b =
+            static_cast<uint8_t>(tst_sb[r * sb_w + c].hist_bin_idx);
+        ASSERT_LE(b, static_cast<uint8_t>(kHogBins));
+      }
+    }
+  }
+}
+
 #if HAVE_SSE2
 INSTANTIATE_TEST_SUITE_P(
     SSE2, HighbdIntraHogSimdTest,
@@ -598,6 +822,15 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(&av1_highbd_compute_gradient_info_sb_sse2),
         ::testing::Values(8, 10, 12)));
 #endif  // HAVE_SSE2
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, HighbdIntraHogSimdTest,
+    ::testing::Combine(
+        ::testing::Values(&av1_highbd_generate_hog_avx2),
+        ::testing::Values(&av1_highbd_compute_gradient_info_sb_avx2),
+        ::testing::Values(8, 10, 12)));
+#endif  // HAVE_AVX2
 
 #if HAVE_NEON
 INSTANTIATE_TEST_SUITE_P(

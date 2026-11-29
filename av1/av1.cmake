@@ -399,6 +399,7 @@ list(APPEND AOM_AV1_ENCODER_INTRIN_AVX2
             "${AOM_ROOT}/av1/encoder/x86/temporal_filter_avx2.c"
             "${AOM_ROOT}/av1/encoder/x86/pickcdef_avx2.c"
             "${AOM_ROOT}/av1/encoder/x86/tx_search_avx2.c"
+            "${AOM_ROOT}/av1/encoder/x86/intra_mode_search_avx2.c"
             "${AOM_ROOT}/av1/encoder/x86/pickrst_avx2.c")
 
 # The functions defined in these files are removed from rtcd when

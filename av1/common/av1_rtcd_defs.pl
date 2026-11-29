@@ -606,10 +606,10 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   specialize qw/av1_interp_cubic_rate_dist sse2/;
 
   add_proto qw/void av1_lowbd_generate_hog/, "const uint8_t *src, int stride, int rows, int cols, float *hist";
-  specialize qw/av1_lowbd_generate_hog sse2 neon/;
+  specialize qw/av1_lowbd_generate_hog sse2 avx2 neon/;
 
   add_proto qw/void av1_lowbd_compute_gradient_info_sb/, "struct macroblock *const x, BLOCK_SIZE sb_size, PLANE_TYPE plane";
-  specialize qw/av1_lowbd_compute_gradient_info_sb sse2 neon/;
+  specialize qw/av1_lowbd_compute_gradient_info_sb sse2 avx2 neon/;
 
   if (aom_config("CONFIG_REALTIME_ONLY") ne "yes") {
     add_proto qw/void av1_sub_block_4x4_var_lbd/, "const uint8_t *src, int src_stride, int bw, int bh, int *vars, int var_stride, int *min_var, int *max_var";
@@ -618,10 +618,10 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
 
   if (aom_config("CONFIG_AV1_HIGHBITDEPTH") eq "yes") {
     add_proto qw/void av1_highbd_generate_hog/, "const uint8_t *src8, int stride, int rows, int cols, float *hist";
-    specialize qw/av1_highbd_generate_hog sse2 neon/;
+    specialize qw/av1_highbd_generate_hog sse2 avx2 neon/;
 
     add_proto qw/void av1_highbd_compute_gradient_info_sb/, "struct macroblock *const x, BLOCK_SIZE sb_size, PLANE_TYPE plane";
-    specialize qw/av1_highbd_compute_gradient_info_sb sse2 neon/;
+    specialize qw/av1_highbd_compute_gradient_info_sb sse2 avx2 neon/;
   }
 
   add_proto qw/void av1_nn_predict/, "const float *input_nodes, const NN_CONFIG *const nn_config, int reduce_prec, float *const output";
