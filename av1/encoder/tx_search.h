@@ -197,6 +197,9 @@ int av1_txfm_search(const AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
                     RD_STATS *rd_stats, RD_STATS *rd_stats_y,
                     RD_STATS *rd_stats_uv, int mode_rate, int64_t ref_best_rd);
 
+/*!\brief Precomputes cpi->tx_type_prune_mask[] for the current frame. */
+void av1_init_tx_type_prune_mask(AV1_COMP *cpi);
+
 #if defined(AOM_INTERNAL_HIDDEN_VISIBILITY) && defined(__ELF__) && \
     (defined(__GNUC__) || defined(__clang__))
 #pragma GCC visibility pop

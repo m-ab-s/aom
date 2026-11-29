@@ -3392,6 +3392,12 @@ typedef struct AV1_COMP {
   int keep_comp_ref_frame_mask;
 
   /*!
+   * Bit i set: tx_type i is pruned (tx_type_probs < thresh). Only valid when
+   * sf.tx_sf.tx_type_search.prune_tx_type_using_stats != 0.
+   */
+  uint16_t tx_type_prune_mask[TX_SIZES_ALL];
+
+  /*!
    * Loop Restoration context.
    */
   AV1LrStruct lr_ctxt;

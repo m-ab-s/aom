@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <inttypes.h>
 
 #include "config/av1_rtcd.h"
@@ -1758,6 +1759,30 @@ static inline const int *get_tx_type_probs(const AV1_COMP *cpi,
   return cpi->ppi->frame_probs.tx_type_probs[update_type][tx_size];
 }
 
+void av1_init_tx_type_prune_mask(AV1_COMP *cpi) {
+  const int prune_stats =
+      cpi->sf.tx_sf.tx_type_search.prune_tx_type_using_stats;
+  if (!prune_stats) return;
+  const AV1_PRIMARY *const ppi = cpi->ppi;
+  const FRAME_UPDATE_TYPE update_type =
+      get_frame_update_type(&ppi->gf_group, cpi->gf_frame_index);
+  static const int thresh_arr[2][FRAME_UPDATE_TYPES] = {
+    { 10, 15, 15, 10, 15, 15, 15 }, { 10, 17, 17, 10, 17, 17, 17 }
+  };
+  assert((unsigned)update_type < FRAME_UPDATE_TYPES);
+  assert(prune_stats == 1 || prune_stats == 2);
+  const int thresh = thresh_arr[prune_stats - 1][update_type];
+  for (int tx_size = 0; tx_size < TX_SIZES_ALL; ++tx_size) {
+    const int *const tx_type_probs =
+        get_tx_type_probs(cpi, update_type, (TX_SIZE)tx_size);
+    uint16_t prune = 0;
+    for (int i = 0; i < TX_TYPES; ++i) {
+      if (tx_type_probs[i] < thresh) prune |= (uint16_t)(1u << i);
+    }
+    cpi->tx_type_prune_mask[tx_size] = prune;
+  }
+}
+
 static inline uint16_t get_tx_mask(
     const AV1_COMP *cpi, MACROBLOCK *x, int plane, int block, int blk_row,
     int blk_col, BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
@@ -1859,27 +1884,28 @@ static inline uint16_t get_tx_mask(
     int i;
 
     if (cpi->sf.tx_sf.tx_type_search.prune_tx_type_using_stats) {
-      const FRAME_UPDATE_TYPE update_type =
-          get_frame_update_type(&cpi->ppi->gf_group, cpi->gf_frame_index);
-      const int *const tx_type_probs =
-          get_tx_type_probs(cpi, update_type, tx_size);
-      static const int thresh_arr[2][7] = { { 10, 15, 15, 10, 15, 15, 15 },
-                                            { 10, 17, 17, 10, 17, 17, 17 } };
-      const int thresh =
-          thresh_arr[cpi->sf.tx_sf.tx_type_search.prune_tx_type_using_stats - 1]
-                    [update_type];
-      uint16_t prune = 0;
-      int max_prob = -1;
-      int max_idx = 0;
-      for (i = 0; i < TX_TYPES; i++) {
-        if (tx_type_probs[i] > max_prob && (allowed_tx_mask & (1 << i))) {
-          max_prob = tx_type_probs[i];
-          max_idx = i;
+      assert((unsigned)tx_size < TX_SIZES_ALL);
+      const uint16_t prune = cpi->tx_type_prune_mask[tx_size];
+      const uint16_t unpruned = allowed_tx_mask & (uint16_t)(~prune);
+      if (unpruned != 0) {
+        allowed_tx_mask = unpruned;
+      } else {
+        // If all allowed types are pruned, keep only the most probable allowed
+        // type (matches the previous per-block logic).
+        const FRAME_UPDATE_TYPE update_type =
+            get_frame_update_type(&cpi->ppi->gf_group, cpi->gf_frame_index);
+        const int *const tx_type_probs =
+            get_tx_type_probs(cpi, update_type, tx_size);
+        int max_prob = -1;
+        int max_idx = 0;
+        for (i = 0; i < TX_TYPES; i++) {
+          if (tx_type_probs[i] > max_prob && (allowed_tx_mask & (1 << i))) {
+            max_prob = tx_type_probs[i];
+            max_idx = i;
+          }
         }
-        if (tx_type_probs[i] < thresh) prune |= (1 << i);
+        allowed_tx_mask = (uint16_t)(1 << max_idx);
       }
-      if ((prune >> max_idx) & 0x01) prune &= ~(1 << max_idx);
-      allowed_tx_mask &= (~prune);
     }
 
     if (cpi->sf.tx_sf.tx_type_search.prune_tx_type_est_rd ||
