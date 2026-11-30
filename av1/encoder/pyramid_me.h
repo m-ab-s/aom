@@ -139,6 +139,18 @@ typedef struct {
   bool prune_ref;
 } PmeSbStats;
 
+// Best PME stats of a 64x64 block.
+typedef struct {
+  // Cost of block size 64x64 for best reference frame.
+  int b64_cost;
+  // Sum over the sub-blocks of each sub-block's best reference frame cost.
+  int b32_cost;
+  int b16_cost;
+  int b8_cost;
+  // Variance of the 64x64 block calculated from best cost of 8x8 sub-blocks.
+  int b8_cost_var;
+} PmeBestSbStats;
+
 // A frame of the sub-GOP, or a reference buffer, as used by the pyramid motion
 // estimation.
 typedef struct {
@@ -153,6 +165,8 @@ typedef struct {
   ImagePyramid *src_pyr;
   // PME stats of the frame.
   PmeSbStats (*stats)[INTER_REFS_PER_FRAME];
+  // Best PME stats of the frame.
+  PmeBestSbStats *best_stats;
   // Index in PmeParams::frame_stats_ptr of each reference frame type.
   int ref_map_index[INTER_REFS_PER_FRAME];
   // Display order index of the frame.
@@ -168,6 +182,11 @@ typedef struct PmeParams {
   // stats_pool[i][j][k] stores the stats of the jth block w.r.t. the kth
   // reference frame of the ith processed frame.
   PmeSbStats (*stats_pool[MAX_LAG_BUFFERS])[INTER_REFS_PER_FRAME];
+
+  // Best PME stats at 64x64 block granularity of the frames processed in a
+  // sub-GOP. best_stats_pool[i][j] stores the stats of the jth block of the ith
+  // processed frame.
+  PmeBestSbStats *best_stats_pool[MAX_LAG_BUFFERS];
 
   // Source pyramids: the first REF_FRAMES are for the reference buffers, the
   // rest for the frames processed in a sub-GOP.
@@ -287,6 +306,19 @@ void av1_free_pme_buffers(PmeParams *pme_data);
 // reference by the next sub-GOP. Called once per sub-GOP, when that frame is
 // encoded.
 void av1_compute_prev_gop_arf_pyramid(struct AV1_COMP *cpi);
+
+// Gets motion vector and cost of pyramid motion search for the given block size
+// and reference frame.
+int_mv av1_get_pme_mv(const PmeParams *const pme_data,
+                      const AV1_COMMON *const cm, int *cost, int frame_idx,
+                      int rf_idx, int mi_row, int mi_col, BLOCK_SIZE bsize);
+
+// Gets the best PME stats of a 64x64 block of given frame and 64x64 block
+// coordinates.
+const PmeBestSbStats *av1_get_best_pme_stats(const PmeParams *const pme_data,
+                                             const AV1_COMMON *const cm,
+                                             int frame_idx, int sb_row,
+                                             int sb_col);
 
 /*!\endcond */
 

@@ -178,6 +178,10 @@ void av1_alloc_pme_buffers(AV1_COMP *cpi) {
         aom_calloc(num_sb_row * num_sb_col * INTER_REFS_PER_FRAME,
                    sizeof(pme_data->stats_pool[0][0][0])));
 
+    AOM_CHECK_MEM_ERROR(&ppi->error, pme_data->best_stats_pool[frame],
+                        aom_calloc(num_sb_row * num_sb_col,
+                                   sizeof(pme_data->best_stats_pool[0][0])));
+
     if (alloc_pme_pyramid_layers(&pme_data->src_pyr_pool[REF_FRAMES + frame],
                                  layers, layer_offset, buffer_size))
       aom_internal_error(&ppi->error, AOM_CODEC_MEM_ERROR,
@@ -208,15 +212,132 @@ void av1_free_pme_buffers(PmeParams *pme_data) {
   for (int frame = 0; frame < MAX_LAG_BUFFERS; ++frame) {
     aom_free(pme_data->stats_pool[frame]);
     pme_data->stats_pool[frame] = NULL;
+    aom_free(pme_data->best_stats_pool[frame]);
+    pme_data->best_stats_pool[frame] = NULL;
   }
   // The frames point to the freed buffers until the next sub-GOP is set up.
   for (int i = 0; i < MAX_LENGTH_PME_FRAME_STATS; ++i) {
     pme_data->pme_frame[i].src_pyr = NULL;
     pme_data->pme_frame[i].stats = NULL;
+    pme_data->pme_frame[i].best_stats = NULL;
   }
   av1_init_pme_stats(pme_data);
   pme_data->alloc_width = 0;
   pme_data->alloc_height = 0;
+}
+
+// Convert mi co-ordinates to block index in Z-scan order.
+static AOM_FORCE_INLINE int get_pme_blk_idx(int mi_row, int mi_col,
+                                            BLOCK_SIZE bsize) {
+  assert(block_size_wide[bsize] == block_size_high[bsize]);
+  int blk_idx;
+  assert(bsize == BLOCK_64X64 || bsize == BLOCK_32X32 || bsize == BLOCK_16X16 ||
+         bsize == BLOCK_8X8);
+
+  if (bsize == BLOCK_64X64) return 0;
+
+  const int col32 = (mi_col & 15) >> 3;
+  const int row32 = (mi_row & 15) >> 3;
+  // Calculate 32x32 block index in SB 64x64.
+  if (bsize == BLOCK_32X32) {
+    blk_idx = row32 * 2 + col32;
+    assert(blk_idx < 4);
+    return blk_idx;
+  }
+
+  const int col16 = (mi_col & 7) >> 2;
+  const int row16 = (mi_row & 7) >> 2;
+  // Calculate 16x16 block index in SB 64x64.
+  if (bsize == BLOCK_16X16) {
+    blk_idx = (row32 << 3) + (col32 << 2) + (row16 << 1) + col16;
+    assert(blk_idx < 16);
+    return blk_idx;
+  }
+
+  const int col8 = (mi_col & 3) >> 1;
+  const int row8 = (mi_row & 3) >> 1;
+  assert(bsize == BLOCK_8X8);
+  // Calculate 8x8 block index in SB 64x64.
+  blk_idx = (row32 << 5) + (col32 << 4) + (row16 << 3) + (col16 << 2) +
+            (row8 << 1) + col8;
+  assert(blk_idx < 64);
+  return blk_idx;
+}
+
+// Get Pyramid ME SB stats for the given frame index, SB coordinates and
+// reference frame index.
+static AOM_FORCE_INLINE const PmeSbStats *get_pme_sb_stats(
+    const PmeParams *const pme_data, const AV1_COMMON *const cm, int frame_idx,
+    int rf_idx, int mi_row, int mi_col) {
+  const int sb_col = mi_col / MI_SIZE_64X64;
+  const int sb_row = mi_row / MI_SIZE_64X64;
+  const int sb_cols =
+      (cm->mi_params.mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int sb_rows =
+      (cm->mi_params.mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int sb_idx = sb_row * sb_cols + sb_col;
+
+  (void)sb_rows;
+  assert(sb_col >= 0 && sb_col < sb_cols);
+  assert(sb_row >= 0 && sb_row < sb_rows);
+
+  PmeSbStats(*const pme_sb_stats)[INTER_REFS_PER_FRAME] =
+      &pme_data->frame_stats_ptr[frame_idx].stats[sb_idx];
+  return &(*pme_sb_stats)[rf_idx];
+}
+
+int_mv av1_get_pme_mv(const PmeParams *const pme_data,
+                      const AV1_COMMON *const cm, int *cost, int frame_idx,
+                      int rf_idx, int mi_row, int mi_col, BLOCK_SIZE bsize) {
+  assert(rf_idx >= 0 && rf_idx < INTER_REFS_PER_FRAME);
+  assert(av1_pme_stats_ready(pme_data, frame_idx));
+  const PmeSbStats *const this_sb_stats =
+      get_pme_sb_stats(pme_data, cm, frame_idx, rf_idx, mi_row, mi_col);
+  int_mv invalid_mv;
+  MARK_MV_INVALID(&invalid_mv);
+  if (cost) *cost = INT_MAX;
+
+  if (this_sb_stats->prune_ref) return invalid_mv;
+
+  assert(block_size_wide[bsize] == block_size_high[bsize]);
+  if (bsize == BLOCK_8X8) {
+    const int blk_idx = get_pme_blk_idx(mi_row, mi_col, BLOCK_8X8);
+    if (cost) *cost = this_sb_stats->post_pme_stats_b8[blk_idx].cost;
+    return this_sb_stats->post_pme_stats_b8[blk_idx].mv;
+  } else if (bsize == BLOCK_16X16) {
+    const int blk_idx = get_pme_blk_idx(mi_row, mi_col, BLOCK_16X16);
+    if (cost) *cost = this_sb_stats->post_pme_stats_b16[blk_idx].cost;
+    return this_sb_stats->post_pme_stats_b16[blk_idx].mv;
+  } else if (bsize == BLOCK_32X32) {
+    const int blk_idx = get_pme_blk_idx(mi_row, mi_col, BLOCK_32X32);
+    if (cost) *cost = this_sb_stats->post_pme_stats_b32[blk_idx].cost;
+    return this_sb_stats->post_pme_stats_b32[blk_idx].mv;
+  } else if (bsize == BLOCK_64X64) {
+    if (cost) *cost = this_sb_stats->post_pme_stats_b64.cost;
+    return this_sb_stats->post_pme_stats_b64.mv;
+  }
+  // Unsupported block size.
+  return invalid_mv;
+}
+
+const PmeBestSbStats *av1_get_best_pme_stats(const PmeParams *const pme_data,
+                                             const AV1_COMMON *const cm,
+                                             int frame_idx, int sb_row,
+                                             int sb_col) {
+  assert(av1_pme_stats_ready(pme_data, frame_idx));
+  const int sb_cols =
+      (cm->mi_params.mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int sb_rows =
+      (cm->mi_params.mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int sb_idx = sb_row * sb_cols + sb_col;
+
+  (void)sb_rows;
+  assert(sb_col >= 0 && sb_col < sb_cols);
+  assert(sb_row >= 0 && sb_row < sb_rows);
+
+  const PmeFrameStats *const frame_stats =
+      &pme_data->frame_stats_ptr[frame_idx];
+  return &frame_stats->best_stats[sb_idx];
 }
 
 // Returns true if the pyramid is allocated for the size of 'frame'.
@@ -1565,6 +1686,95 @@ static MvStats prepare_best_pme_stats(
   return best_stats;
 }
 
+// Aggregates the best cost of each reference frame into a single best cost for
+// all block sizes.
+static void decide_best_pme_sb_stats(
+    ImagePyramid *const ref_pyr[INTER_REFS_PER_FRAME],
+    const PmeSbStats (*const pme_sb_stats)[INTER_REFS_PER_FRAME],
+    PmeBestSbStats *best_pme_sb_stats) {
+  int best_b64_cost = INT_MAX;
+  int best_b32_cost[4];
+  int best_b16_cost[16];
+  int best_b8_cost[64];
+  const int b8_count = 8 * 8;
+
+  // Initialize best cost.
+  for (int blk_idx = 0; blk_idx < 4; ++blk_idx)
+    best_b32_cost[blk_idx] = INT_MAX;
+  for (int blk_idx = 0; blk_idx < 16; ++blk_idx)
+    best_b16_cost[blk_idx] = INT_MAX;
+  for (int blk_idx = 0; blk_idx < 64; ++blk_idx)
+    best_b8_cost[blk_idx] = INT_MAX;
+
+  // Calculate best cost among all reference frames.
+  for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
+    if (ref_pyr[rf_idx] == NULL) continue;
+
+    const PmeSbStats *const this_sb_stats = &(*pme_sb_stats)[rf_idx];
+    if (this_sb_stats->prune_ref ||
+        this_sb_stats->post_pme_stats_b64.cost == INT_MAX)
+      continue;
+
+    // best 64x64 block cost
+    best_b64_cost =
+        AOMMIN(best_b64_cost, this_sb_stats->post_pme_stats_b64.cost);
+
+    // best 32x32 block cost
+    for (int blk_idx = 0; blk_idx < 4; ++blk_idx)
+      best_b32_cost[blk_idx] =
+          AOMMIN(best_b32_cost[blk_idx],
+                 this_sb_stats->post_pme_stats_b32[blk_idx].cost);
+
+    // best 16x16 block cost
+    for (int blk_idx = 0; blk_idx < 16; ++blk_idx)
+      best_b16_cost[blk_idx] =
+          AOMMIN(best_b16_cost[blk_idx],
+                 this_sb_stats->post_pme_stats_b16[blk_idx].cost);
+
+    // best 8x8 block cost
+    for (int blk_idx = 0; blk_idx < 64; ++blk_idx)
+      best_b8_cost[blk_idx] =
+          AOMMIN(best_b8_cost[blk_idx],
+                 this_sb_stats->post_pme_stats_b8[blk_idx].cost);
+  }
+  // Aggregate best cost for block 64x64.
+  best_pme_sb_stats->b64_cost = best_b64_cost;
+  if (best_b64_cost == INT_MAX) {
+    best_pme_sb_stats->b32_cost = INT_MAX;
+    best_pme_sb_stats->b16_cost = INT_MAX;
+    best_pme_sb_stats->b8_cost = INT_MAX;
+    best_pme_sb_stats->b8_cost_var = INT_MAX;
+    return;
+  }
+
+  best_pme_sb_stats->b32_cost = 0;
+  for (int blk_idx = 0; blk_idx < 4; ++blk_idx) {
+    assert(best_b32_cost[blk_idx] != INT_MAX);
+    best_pme_sb_stats->b32_cost += best_b32_cost[blk_idx];
+  }
+
+  best_pme_sb_stats->b16_cost = 0;
+  for (int blk_idx = 0; blk_idx < 16; ++blk_idx) {
+    assert(best_b16_cost[blk_idx] != INT_MAX);
+    best_pme_sb_stats->b16_cost += best_b16_cost[blk_idx];
+  }
+
+  best_pme_sb_stats->b8_cost = 0;
+  for (int blk_idx = 0; blk_idx < 64; ++blk_idx) {
+    assert(best_b8_cost[blk_idx] != INT_MAX);
+    best_pme_sb_stats->b8_cost += best_b8_cost[blk_idx];
+  }
+
+  const int b8_mean_cost = best_pme_sb_stats->b8_cost / b8_count;
+  uint64_t sum_sqr_diff = 0;
+  for (int blk_idx = 0; blk_idx < 64; ++blk_idx) {
+    const int64_t cost_diff =
+        (int64_t)best_b8_cost[blk_idx] - (int64_t)b8_mean_cost;
+    sum_sqr_diff += cost_diff * cost_diff;
+  }
+  best_pme_sb_stats->b8_cost_var = (int)(sum_sqr_diff / b8_count);
+}
+
 // Runs the pyramid ME stages on each 64x64 block of the frame: zero MV SAD,
 // pre pyramid ME, levels 2, 1 and 0, then post pyramid ME at full resolution
 // around the best MV found.
@@ -1572,7 +1782,7 @@ static void pyramid_me(AV1_COMP *const cpi, const AV1_COMMON *const cm,
                        ImagePyramid *cur_pyr,
                        ImagePyramid *ref_pyr[INTER_REFS_PER_FRAME],
                        PmeSbStats (*pme_stats)[INTER_REFS_PER_FRAME],
-                       int qindex) {
+                       PmeBestSbStats *best_sb_stats, int qindex) {
   PyramidLayer *const cur_lyr = cur_pyr->layers;
 
   const int num_sb_cols =
@@ -1661,6 +1871,10 @@ static void pyramid_me(AV1_COMP *const cpi, const AV1_COMMON *const cm,
       post_pyramid_me(cpi, cur_pyr, ref_pyr, &pme_stats[sb_idx],
                       best_pme_stats.cost, pos_x, pos_y, &post_search_window,
                       mv_cost);
+
+      // Decide best pme stats for this SB.
+      decide_best_pme_sb_stats(ref_pyr, &pme_stats[sb_idx],
+                               &best_sb_stats[sb_idx]);
 
       ++sb_idx;
     }  // sb_col
@@ -1804,6 +2018,7 @@ static void init_gop_frames_for_pme(
         frame_update_type != INTNL_OVERLAY_UPDATE) {
       frame_stats->buf_id = frame_stats;
       frame_stats->stats = pme_data->stats_pool[process_frame_count];
+      frame_stats->best_stats = pme_data->best_stats_pool[process_frame_count];
       ++process_frame_count;
     }
 
@@ -1849,6 +2064,7 @@ static void init_gop_frames_for_pme(
     frame_stats->src = &buf->img;
     frame_stats->buf_id = frame_stats;
     frame_stats->stats = pme_data->stats_pool[process_frame_count];
+    frame_stats->best_stats = pme_data->best_stats_pool[process_frame_count];
     frame_stats->src_pyr =
         &pme_data->src_pyr_pool[REF_FRAMES + process_frame_count];
     frame_stats->display_index =
@@ -2052,7 +2268,7 @@ void av1_pyramid_me_setup(AV1_COMP *cpi,
     const int qindex = init_frame_for_pme(cpi, frame_idx);
     // TODO(apurve.pandey): Implement multithread support for pyramid_me()
     pyramid_me(cpi, cm, frame_stats->src_pyr, pme_data->ref_src_pyr,
-               frame_stats->stats, qindex);
+               frame_stats->stats, frame_stats->best_stats, qindex);
     frame_stats->is_valid = true;
   }
   pme_data->pme_stats_ready = true;
