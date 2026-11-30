@@ -455,6 +455,7 @@ typedef struct {
   int sr_update_lag;
 
 // First-pass thresholds for identifying static screen-content KF groups.
+#define STATIC_SC_KF_MIN_FRAMES 45
 #define STATIC_SC_KF_MEAN_ZM_THRESH 0.90
 #define STATIC_SC_KF_RATIO_THRESH 0.75
 #define STATIC_SC_KF_INTRA_SKIP_THRESH 0.15

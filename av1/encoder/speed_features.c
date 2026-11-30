@@ -906,7 +906,6 @@ static void set_good_speed_feature_framesize_dependent(
     sf->inter_sf.skip_cmp_using_top_cmp_avg_est_rd_lvl = 3;
 
     if (is_480p_or_larger) {
-      sf->tx_sf.tx_type_search.prune_tx_type_using_stats = 1;
       if (use_hbd) sf->tx_sf.prune_tx_size_level = 2;
     } else {
       if (use_hbd) sf->tx_sf.prune_tx_size_level = 3;
@@ -927,6 +926,14 @@ static void set_good_speed_feature_framesize_dependent(
       sf->inter_sf.disable_interinter_wedge_newmv_search =
           is_boosted_arf2_bwd_type ? 0 : 1;
       sf->inter_sf.enable_fast_wedge_mask_search = 1;
+    }
+  }
+
+  if (speed == 2) {
+    const int low_q = get_mode_q_level(cpi) <= 96;
+    if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
+      sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+      sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
     }
   }
 
@@ -974,8 +981,8 @@ static void set_good_speed_feature_framesize_dependent(
 
     if (is_480p_or_larger) {
       sf->part_sf.early_term_after_none_split = 1;
-      if (low_q && !boosted)
-        sf->tx_sf.tx_type_search.prune_tx_type_using_stats = 2;
+      sf->tx_sf.tx_type_search.prune_tx_type_using_stats =
+          (low_q && !boosted) ? 2 : 1;
     } else {
       sf->part_sf.early_term_after_none_split = 0;
     }
@@ -1403,6 +1410,26 @@ static void set_good_speed_features_framesize_independent(
     sf->tpl_sf.prune_ref_frames_in_tpl = 1;
 
     sf->tx_sf.prune_inter_tx_split_rd_eval_lvl = 2;
+  }
+
+  if (speed == 2) {
+    const int is_lf_frame =
+        gf_group->update_type[cpi->gf_frame_index] == LF_UPDATE;
+    // Limit motion-mode winner candidates and prune winner-mode evaluation on
+    // non-boosted frames while preserving full evaluation on boosted frames.
+    sf->winner_mode_sf.motion_mode_for_winner_cand =
+        boosted ? 0 : (is_lf_frame ? 2 : 1);
+    sf->winner_mode_sf.prune_winner_mode_eval_level =
+        boosted ? 0 : (is_lf_frame ? 4 : 2);
+    sf->mv_sf.prune_mesh_search = PRUNE_MESH_SEARCH_LVL_1;
+    // Use faster motion search on non-reference leaf frames.
+    if (is_lf_frame) {
+      sf->mv_sf.subpel_search_method = SUBPEL_TREE_PRUNED;
+      sf->mv_sf.reduce_search_range_using_tpl = 2;
+      if (get_mode_q_level(cpi) <= 96) {
+        sf->mv_sf.warp_search_method = WARP_SEARCH_DIAMOND;
+      }
+    }
   }
 
   if (speed >= 3) {
@@ -3354,6 +3381,19 @@ void av1_set_speed_features_qindex_dependent(AV1_COMP *cpi, int speed) {
       }
     }
     sf->part_sf.less_rectangular_check_level = 1;
+  }
+
+  if (cpi->oxcf.mode == GOOD && speed == 2) {
+    const int is_lf_frame =
+        cpi->ppi->gf_group.update_type[cpi->gf_frame_index] == LF_UPDATE;
+    sf->winner_mode_sf.prune_winner_mode_eval_level =
+        (boosted || cm->quant_params.base_qindex <= 70) ? 0
+                                                        : (is_lf_frame ? 4 : 2);
+    if (is_lf_frame && !frame_is_intra_only(cm) &&
+        !is_stat_generation_stage(cpi) &&
+        sf->mv_sf.search_method != CLAMPED_DIAMOND) {
+      sf->mv_sf.search_method = DIAMOND;
+    }
   }
 
   if (speed == 3) {

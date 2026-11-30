@@ -3343,7 +3343,7 @@ static double get_kf_boost_score(AV1_COMP *cpi, double kf_raw_err,
   // Flag the KF group as static screen content if frames are predominantly
   // zero-motion with significant flat/skip intra regions.
   if (!use_avg_stat) {
-    if (total_zm_frames >= 10) {
+    if (total_zm_frames >= STATIC_SC_KF_MIN_FRAMES) {
       const double mean_zm = sum_zm / total_zm_frames;
       const double static_ratio = (double)static_frame_count / total_zm_frames;
       const double mean_intra_skip = sum_intra_skip / total_zm_frames;
