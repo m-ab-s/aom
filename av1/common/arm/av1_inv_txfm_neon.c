@@ -3801,11 +3801,21 @@ static inline void lowbd_inv_txfm_dc_only_4xn_neon(uint8_t *output, int stride,
 
 static AOM_FORCE_INLINE int16x8_t narrow_inv_txfm4_out_neon(int32x4_t lo,
                                                             int32x4_t hi,
-                                                            int out_rshift) {
+                                                            int out_rshift,
+                                                            int clamp_stage3) {
   if (out_rshift == 4) {
+    // out_rshift == 4 is only used on column transforms feeding 8-bit [0, 255]
+    // pixel reconstruction clipping, where any overflow past int16_t saturates
+    // past +-2048 to 0 or 255 either way.
     return vcombine_s16(vqrshrn_n_s32(lo, 4), vqrshrn_n_s32(hi, 4));
   }
   if (out_rshift == 1) {
+    if (clamp_stage3) {
+      // av1_idct4() clamps stage 3 to [-32768, 32767] before shifting right
+      // by out_rshift.
+      const int16x8_t sat = vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi));
+      return vrshrq_n_s16(sat, 1);
+    }
     return vcombine_s16(vqrshrn_n_s32(lo, 1), vqrshrn_n_s32(hi, 1));
   }
   assert(out_rshift == 0);
@@ -3851,13 +3861,13 @@ static AOM_FORCE_INLINE void idct4_s16x8_neon(const int16x8_t *in,
                    INV_COS_BIT);
 
   out[0] = narrow_inv_txfm4_out_neon(vaddq_s32(s0_lo, s3_lo),
-                                     vaddq_s32(s0_hi, s3_hi), out_rshift);
+                                     vaddq_s32(s0_hi, s3_hi), out_rshift, 1);
   out[1] = narrow_inv_txfm4_out_neon(vaddq_s32(s1_lo, s2_lo),
-                                     vaddq_s32(s1_hi, s2_hi), out_rshift);
+                                     vaddq_s32(s1_hi, s2_hi), out_rshift, 1);
   out[2] = narrow_inv_txfm4_out_neon(vsubq_s32(s1_lo, s2_lo),
-                                     vsubq_s32(s1_hi, s2_hi), out_rshift);
+                                     vsubq_s32(s1_hi, s2_hi), out_rshift, 1);
   out[3] = narrow_inv_txfm4_out_neon(vsubq_s32(s0_lo, s3_lo),
-                                     vsubq_s32(s0_hi, s3_hi), out_rshift);
+                                     vsubq_s32(s0_hi, s3_hi), out_rshift, 1);
 }
 
 static AOM_FORCE_INLINE void iadst4_s16x8_neon(const int16x8_t *in,
@@ -3909,10 +3919,10 @@ static AOM_FORCE_INLINE void iadst4_s16x8_neon(const int16x8_t *in,
   const int32x4_t y3_hi =
       vrshrq_n_s32(vsubq_s32(vaddq_s32(s0_hi, s1_hi), s3_hi), INV_COS_BIT);
 
-  out[0] = narrow_inv_txfm4_out_neon(y0_lo, y0_hi, out_rshift);
-  out[1] = narrow_inv_txfm4_out_neon(y1_lo, y1_hi, out_rshift);
-  out[2] = narrow_inv_txfm4_out_neon(y2_lo, y2_hi, out_rshift);
-  out[3] = narrow_inv_txfm4_out_neon(y3_lo, y3_hi, out_rshift);
+  out[0] = narrow_inv_txfm4_out_neon(y0_lo, y0_hi, out_rshift, 0);
+  out[1] = narrow_inv_txfm4_out_neon(y1_lo, y1_hi, out_rshift, 0);
+  out[2] = narrow_inv_txfm4_out_neon(y2_lo, y2_hi, out_rshift, 0);
+  out[3] = narrow_inv_txfm4_out_neon(y3_lo, y3_hi, out_rshift, 0);
 }
 
 static AOM_FORCE_INLINE void apply_txfm4_s16x8_neon(int16x8_t *a,

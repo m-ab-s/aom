@@ -363,6 +363,76 @@ TEST_P(AV1LbdInvTxfm2d, gt_int16) {
   }
 }
 
+TEST_P(AV1LbdInvTxfm2d, Stage3Clamp) {
+  const LbdInvTxfm2dFunc target_func = GET_PARAM(0);
+  if (target_func == nullptr) return;
+  const int bd = 8;
+  const int kStride = 64;
+  const int kBlkSize = kStride * kStride;
+  DECLARE_ALIGNED(32, int32_t, inv_input[kBlkSize]);
+  DECLARE_ALIGNED(16, uint8_t, output[kBlkSize]);
+  DECLARE_ALIGNED(16, uint16_t, ref_output[kBlkSize]);
+
+  auto reset_input = [&]() {
+    for (int i = 0; i < kBlkSize; ++i) {
+      inv_input[i] = 0;
+    }
+  };
+
+  auto run_case = [&](TX_TYPE tx_type, TX_SIZE tx_size, int eob,
+                      uint8_t init_pred, const char *label) {
+    InvTxfm2dFunc ref_func = libaom_test::inv_txfm_func_ls[tx_size];
+    if (ref_func == nullptr) return;
+    const int rows = tx_size_high[tx_size];
+    const int cols = tx_size_wide[tx_size];
+    for (int i = 0; i < kBlkSize; ++i) {
+      output[i] = init_pred;
+      ref_output[i] = init_pred;
+    }
+    ref_func(inv_input, ref_output, kStride, tx_type, bd);
+    target_func(inv_input, output, kStride, tx_type, tx_size, eob);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        const uint8_t ref_value =
+            static_cast<uint8_t>(ref_output[r * kStride + c]);
+        ASSERT_EQ(ref_value, output[r * kStride + c])
+            << label << " [" << r << "," << c << "] tx_size=" << cols << "x"
+            << rows << " tx_type=" << tx_type_name[tx_type] << " eob=" << eob;
+      }
+    }
+  };
+
+  // Regression vector from Argon profile0_core/test10072_2027.obu (TX_4X16):
+  // For x = [0, 32767, 3021, 2014] in row idct4 with out_rshift=1:
+  // s0 = round_shift(3021 * 2896, 12) = 2136,
+  // s3 = round_shift(32767 * 3784 + 2014 * 1567, 12) = 31042,
+  // s0 + s3 = 33178 > INT16_MAX, which C clamps to 32767 before >> 1 -> 16384.
+  for (int sign : { 1, -1 }) {
+    reset_input();
+    inv_input[24] = sign * 32767;
+    inv_input[40] = sign * 3021;
+    inv_input[56] = sign * 2014;
+    ASSERT_NO_FATAL_FAILURE(
+        run_case(ADST_DCT, TX_4X16, 41, 128, "test10072_row8"));
+  }
+
+  // Stage-3 int16 saturation before out_rshift=1 across TX_4X16 IDCT row
+  // types, plus IADST row types verifying C stage-3 parity on conformant
+  // extremes.
+  static const TX_TYPE kTx4x16Types[] = { DCT_DCT, ADST_DCT, FLIPADST_DCT,
+                                          DCT_ADST, ADST_ADST };
+  for (TX_TYPE tx_type : kTx4x16Types) {
+    for (int sign : { 1, -1 }) {
+      reset_input();
+      inv_input[16] = sign * 32767;
+      inv_input[32] = sign * 3021;
+      inv_input[48] = sign * 2014;
+      ASSERT_NO_FATAL_FAILURE(
+          run_case(tx_type, TX_4X16, 64, 128, "stage3_4x16_row0"));
+    }
+  }
+}
+
 TEST_P(AV1LbdInvTxfm2d, DISABLED_Speed) {
   for (int j = 1; j < (int)(TX_SIZES_ALL); ++j) {
     for (int i = 0; i < (int)TX_TYPES; ++i) {
