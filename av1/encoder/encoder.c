@@ -4381,7 +4381,7 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
 #if !CONFIG_REALTIME_ONLY
     if (cpi->use_ducky_encode) {
       PSNR_STATS psnr;
-      aom_calc_psnr(cpi->source, &cpi->common.cur_frame->buf, &psnr);
+      aom_calc_psnr(cpi->source, &cm->cur_frame->buf, &psnr);
       DuckyEncodeFrameResult *frame_result =
           &cpi->ducky_encode_info.frame_result;
       frame_result->global_order_idx = cm->cur_frame->display_order_hint;
@@ -4398,29 +4398,28 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
   }
 
   // Work out whether to force_integer_mv this frame
-  if (!is_stat_generation_stage(cpi) &&
-      cpi->common.features.allow_screen_content_tools &&
+  if (!is_stat_generation_stage(cpi) && features->allow_screen_content_tools &&
       !frame_is_intra_only(cm) && !cpi->sf.rt_sf.use_nonrd_pick_mode) {
-    if (cpi->common.seq_params->force_integer_mv == 2) {
+    assert(seq_params->force_integer_mv <= 2);
+    if (seq_params->force_integer_mv == 2) {
       // Adaptive mode: see what previous frame encoded did
       if (cpi->unscaled_last_source != NULL) {
         features->cur_frame_force_integer_mv = av1_is_integer_mv(
             cpi->source, cpi->unscaled_last_source, &cpi->force_intpel_info);
       } else {
-        cpi->common.features.cur_frame_force_integer_mv = 0;
+        features->cur_frame_force_integer_mv = false;
       }
     } else {
-      cpi->common.features.cur_frame_force_integer_mv =
-          cpi->common.seq_params->force_integer_mv;
+      features->cur_frame_force_integer_mv = seq_params->force_integer_mv;
     }
   } else {
-    cpi->common.features.cur_frame_force_integer_mv = 0;
+    features->cur_frame_force_integer_mv = false;
   }
 
   // This is used by av1_pack_bitstream. So this needs to be set in case of
   // row-mt where the encoding code will use a temporary structure.
   cpi->td.mb.e_mbd.cur_frame_force_integer_mv =
-      cpi->common.features.cur_frame_force_integer_mv;
+      features->cur_frame_force_integer_mv;
 
   // Set default state for segment based loop filter update flags.
   cm->lf.mode_ref_delta_update = 0;
@@ -4449,8 +4448,7 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
     // Always drop for spatial enhancement layer if layer bandwidth is 0.
     // Otherwise check for frame-dropping based on buffer level in
     // av1_rc_drop_frame().
-    if ((cpi->svc.spatial_layer_id > 0 &&
-         cpi->oxcf.rc_cfg.target_bandwidth == 0) ||
+    if ((cpi->svc.spatial_layer_id > 0 && oxcf->rc_cfg.target_bandwidth == 0) ||
         av1_rc_drop_frame(cpi)) {
       cpi->is_dropped_frame = true;
     }
@@ -4498,13 +4496,13 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
   }
 #endif
 
-  if (cpi->oxcf.q_cfg.deltaq_mode == DELTA_Q_PERCEPTUAL_AI &&
+  if (oxcf->q_cfg.deltaq_mode == DELTA_Q_PERCEPTUAL_AI &&
       cpi->sf.rt_sf.use_nonrd_pick_mode == 0) {
     av1_init_mb_wiener_var_buffer(cpi);
     av1_set_mb_wiener_variance(cpi);
   }
 
-  if (cpi->oxcf.q_cfg.deltaq_mode == DELTA_Q_USER_RATING_BASED) {
+  if (oxcf->q_cfg.deltaq_mode == DELTA_Q_USER_RATING_BASED) {
     av1_init_mb_ur_var_buffer(cpi);
     av1_set_mb_ur_variance(cpi);
   }
@@ -4578,7 +4576,7 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
   }
 
 #if !CONFIG_REALTIME_ONLY
-  if (cpi->oxcf.tool_cfg.enable_global_motion && !frame_is_intra_only(cm)) {
+  if (oxcf->tool_cfg.enable_global_motion && !frame_is_intra_only(cm)) {
     // Flush any stale global motion information, which may be left over
     // from a previous frame
     aom_invalidate_pyramid(cpi->source->y_pyramid);
@@ -4594,7 +4592,7 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
     }
   } else {
     const aom_superres_mode orig_superres_mode = cpi->superres_mode;  // save
-    cpi->superres_mode = cpi->oxcf.superres_cfg.superres_mode;
+    cpi->superres_mode = oxcf->superres_cfg.superres_mode;
     if (encode_with_recode_loop_and_filter(cpi, size, dest, dest_size, NULL,
                                            NULL,
                                            &largest_tile_id) != AOM_CODEC_OK) {
@@ -4620,7 +4618,7 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
   av1_dump_filtered_recon_frames(cpi);
 #endif  // DUMP_RECON_FRAMES
 
-  if (cm->seg.enabled && cm->seg.update_map == 0) {
+  if (seg->enabled && seg->update_map == 0) {
     const size_t seg_map_size = cm->cur_frame->mi_cols *
                                 cm->cur_frame->mi_rows *
                                 sizeof(*cm->cur_frame->seg_map);
@@ -4673,7 +4671,7 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
 
   cpi->last_frame_type = current_frame->frame_type;
 
-  if (cm->features.disable_cdf_update) {
+  if (features->disable_cdf_update) {
     cpi->frames_since_last_update++;
   } else {
     cpi->frames_since_last_update = 1;
@@ -4686,8 +4684,8 @@ static int encode_frame_to_data_rate(AV1_COMP *cpi, size_t *size, uint8_t *dest,
 
   // Clear the one shot update flags for segmentation map and mode/ref loop
   // filter deltas.
-  cm->seg.update_map = 0;
-  cm->seg.update_data = 0;
+  seg->update_map = 0;
+  seg->update_data = 0;
   cm->lf.mode_ref_delta_update = 0;
 
   if (cm->show_frame) {

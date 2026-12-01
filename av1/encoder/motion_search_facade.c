@@ -422,7 +422,7 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
   }
 
   const int use_fractional_mv =
-      bestsme < INT_MAX && cpi->common.features.cur_frame_force_integer_mv == 0;
+      bestsme < INT_MAX && !cpi->common.features.cur_frame_force_integer_mv;
   int best_mv_rate = 0;
   int mv_rate_calculated = 0;
   if (use_fractional_mv) {
@@ -766,8 +766,7 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
     if (cpi->common.features.cur_frame_force_integer_mv) {
       convert_fullmv_to_mv(&best_mv);
     }
-    if (bestsme < INT_MAX &&
-        cpi->common.features.cur_frame_force_integer_mv == 0) {
+    if (bestsme < INT_MAX && !cpi->common.features.cur_frame_force_integer_mv) {
       int dis; /* TODO: use dis in distortion calculation later. */
       unsigned int sse;
       SUBPEL_MOTION_SEARCH_PARAMS ms_params;
@@ -912,7 +911,7 @@ int av1_compound_single_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
     convert_fullmv_to_mv(&best_mv);
   }
   const int use_fractional_mv =
-      bestsme < INT_MAX && cpi->common.features.cur_frame_force_integer_mv == 0;
+      bestsme < INT_MAX && !cpi->common.features.cur_frame_force_integer_mv;
   if (use_fractional_mv) {
     int dis; /* TODO: use dis in distortion calculation later. */
     unsigned int sse;

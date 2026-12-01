@@ -4734,13 +4734,14 @@ static int read_uncompressed_header(AV1Decoder *pbi,
   }
 
   if (features->allow_screen_content_tools) {
+    assert(seq_params->force_integer_mv <= 2);
     if (seq_params->force_integer_mv == 2) {
       features->cur_frame_force_integer_mv = aom_rb_read_bit(rb);
     } else {
       features->cur_frame_force_integer_mv = seq_params->force_integer_mv;
     }
   } else {
-    features->cur_frame_force_integer_mv = 0;
+    features->cur_frame_force_integer_mv = false;
   }
 
   int frame_size_override_flag = 0;

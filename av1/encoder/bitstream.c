@@ -2702,6 +2702,7 @@ static inline void write_sequence_header(const SequenceHeader *const seq_params,
       aom_wb_write_bit(wb, seq_params->force_screen_content_tools);
     }
     if (seq_params->force_screen_content_tools > 0) {
+      assert(seq_params->force_integer_mv <= 2);
       if (seq_params->force_integer_mv == 2) {
         aom_wb_write_bit(wb, 1);
       } else {
@@ -2975,6 +2976,7 @@ static inline void write_uncompressed_header_obu(
   }
 
   if (features->allow_screen_content_tools) {
+    assert(seq_params->force_integer_mv <= 2);
     if (seq_params->force_integer_mv == 2) {
       aom_wb_write_bit(wb, features->cur_frame_force_integer_mv);
     } else {
@@ -2982,7 +2984,7 @@ static inline void write_uncompressed_header_obu(
              seq_params->force_integer_mv);
     }
   } else {
-    assert(features->cur_frame_force_integer_mv == 0);
+    assert(!features->cur_frame_force_integer_mv);
   }
 
   int frame_size_override_flag = 0;
