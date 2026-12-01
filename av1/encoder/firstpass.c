@@ -922,9 +922,10 @@ static void update_firstpass_stats(AV1_COMP *cpi,
                                    const int64_t ts_duration,
                                    const BLOCK_SIZE fp_block_size) {
   TWO_PASS *twopass = &cpi->ppi->twopass;
+  STATS_BUFFER_CTX *const stats_buf_ctx = twopass->stats_buf_ctx;
   AV1_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
-  FIRSTPASS_STATS *this_frame_stats = twopass->stats_buf_ctx->stats_in_end;
+  FIRSTPASS_STATS *this_frame_stats = stats_buf_ctx->stats_in_end;
   FIRSTPASS_STATS fps;
   // The minimum error here insures some bit allocation to frames even
   // in static regions. The allocation per MB declines for larger formats
@@ -1004,30 +1005,29 @@ static void update_firstpass_stats(AV1_COMP *cpi,
   if (cpi->ppi->twopass.stats_buf_ctx->total_stats != NULL) {
     av1_accumulate_stats(cpi->ppi->twopass.stats_buf_ctx->total_stats, &fps);
   }
-  twopass->stats_buf_ctx->stats_in_end++;
+  stats_buf_ctx->stats_in_end++;
   // When ducky encode is on, we always use linear buffer for stats_buf_ctx.
   if (cpi->use_ducky_encode == 0) {
     // TODO(angiebird): Figure out why first pass uses circular buffer.
     /* In the case of two pass, first pass uses it as a circular buffer,
      * when LAP is enabled it is used as a linear buffer*/
     if ((cpi->oxcf.pass == AOM_RC_FIRST_PASS) &&
-        (twopass->stats_buf_ctx->stats_in_end >=
-         twopass->stats_buf_ctx->stats_in_buf_end)) {
-      twopass->stats_buf_ctx->stats_in_end =
-          twopass->stats_buf_ctx->stats_in_start;
-    } else if (cpi->ppi->lap_enabled &&
-               (twopass->stats_buf_ctx->stats_in_end >=
-                twopass->stats_buf_ctx->stats_in_buf_end)) {
-      const int num_valid = (int)(twopass->stats_buf_ctx->stats_in_end -
-                                  cpi->twopass_frame.stats_in);
-      if (num_valid > 0) {
-        memmove(twopass->stats_buf_ctx->stats_in_start,
-                cpi->twopass_frame.stats_in,
-                num_valid * sizeof(FIRSTPASS_STATS));
+        (stats_buf_ctx->stats_in_end >= stats_buf_ctx->stats_in_buf_end)) {
+      stats_buf_ctx->stats_in_end = stats_buf_ctx->stats_in_start;
+    } else if (cpi->ppi->lap_enabled && (stats_buf_ctx->stats_in_end >=
+                                         stats_buf_ctx->stats_in_buf_end)) {
+      // Shift out the oldest stats entry so stats_in_end remains strictly
+      // before stats_in_buf_end, while preserving the last slot for callers
+      // that read this_frame_stats.
+      const int buf_size = (int)(stats_buf_ctx->stats_in_buf_end -
+                                 stats_buf_ctx->stats_in_start);
+      assert(buf_size > 0);
+      if (buf_size > 1) {
+        memmove(stats_buf_ctx->stats_in_start,
+                stats_buf_ctx->stats_in_start + 1,
+                (size_t)(buf_size - 1) * sizeof(FIRSTPASS_STATS));
       }
-      cpi->twopass_frame.stats_in = twopass->stats_buf_ctx->stats_in_start;
-      twopass->stats_buf_ctx->stats_in_end =
-          twopass->stats_buf_ctx->stats_in_start + num_valid;
+      stats_buf_ctx->stats_in_end = stats_buf_ctx->stats_in_buf_end - 1;
     }
   }
 }

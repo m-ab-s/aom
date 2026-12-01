@@ -24,8 +24,7 @@ aom_codec_err_t av1_create_context_and_bufferpool(AV1_PRIMARY *ppi,
                                                   AV1_COMP **p_cpi,
                                                   BufferPool **p_buffer_pool,
                                                   const AV1EncoderConfig *oxcf,
-                                                  COMPRESSOR_STAGE stage,
-                                                  int lap_lag_in_frames);
+                                                  COMPRESSOR_STAGE stage);
 
 void av1_destroy_context_and_bufferpool(AV1_COMP *cpi,
                                         BufferPool **p_buffer_pool);

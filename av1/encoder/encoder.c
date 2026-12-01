@@ -909,15 +909,12 @@ void av1_change_config(struct AV1_COMP *cpi, const AV1EncoderConfig *oxcf,
   FeatureFlags *const features = &cm->features;
   const int is_highbitdepth = seq_params->use_highbitdepth;
 
-  // in case of LAP, lag in frames is set according to number of lap buffers
-  // calculated at init time. This stores and restores LAP's lag in frames to
-  // prevent override by new cfg.
-  int lap_lag_in_frames = -1;
-  if (cpi->ppi->lap_enabled && cpi->compressor_stage == LAP_STAGE) {
-    lap_lag_in_frames = cpi->oxcf.gf_cfg.lag_in_frames;
-  }
-
   cpi->oxcf = *oxcf;
+  if (cpi->compressor_stage == LAP_STAGE) {
+    // LAP_STAGE generates firstpass stats frame by frame without lookahead lag
+    // of its own; num_lap_buffers provides the lookahead for ENCODE_STAGE.
+    cpi->oxcf.gf_cfg.lag_in_frames = 0;
+  }
 
 #if !CONFIG_REALTIME_ONLY
   av1_update_film_grain_parameters(cpi, oxcf);
@@ -1146,11 +1143,6 @@ void av1_change_config(struct AV1_COMP *cpi, const AV1EncoderConfig *oxcf,
     av1_update_layer_context_change_config(cpi, rc_cfg->target_bandwidth);
 
   check_reset_rc_flag(cpi);
-
-  // restore the value of lag_in_frame for LAP stage.
-  if (lap_lag_in_frames != -1) {
-    cpi->oxcf.gf_cfg.lag_in_frames = lap_lag_in_frames;
-  }
 
 #if CONFIG_REALTIME_ONLY
   assert(!oxcf->tool_cfg.enable_global_motion);
@@ -1530,8 +1522,8 @@ AV1_PRIMARY *av1_create_primary_compressor(
 }
 
 AV1_COMP *av1_create_compressor(AV1_PRIMARY *ppi, const AV1EncoderConfig *oxcf,
-                                BufferPool *const pool, COMPRESSOR_STAGE stage,
-                                int lap_lag_in_frames) {
+                                BufferPool *const pool,
+                                COMPRESSOR_STAGE stage) {
   AV1_COMP *volatile const cpi = aom_memalign(32, sizeof(AV1_COMP));
 
   if (!cpi) return NULL;
@@ -1584,9 +1576,6 @@ AV1_COMP *av1_create_compressor(AV1_PRIMARY *ppi, const AV1EncoderConfig *oxcf,
   cpi->common.buffer_pool = pool;
 
   init_config(cpi, oxcf);
-  if (cpi->compressor_stage == LAP_STAGE) {
-    cpi->oxcf.gf_cfg.lag_in_frames = lap_lag_in_frames;
-  }
 
   RATE_CONTROL *const rc = &cpi->rc;
   av1_rc_init(&cpi->oxcf, rc);

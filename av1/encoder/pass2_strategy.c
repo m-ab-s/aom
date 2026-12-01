@@ -4462,8 +4462,7 @@ void av1_twopass_postencode_update(AV1_COMP *cpi) {
                                      DUCKY_ENCODE_GOP_MODE_RCL) &&
       (cpi->gf_frame_index < cpi->ppi->gf_group.size ||
        rc->frames_to_key == 0)) {
-    const int update_type = cpi->ppi->gf_group.update_type[cpi->gf_frame_index];
-    if (update_type != ARF_UPDATE && update_type != INTNL_ARF_UPDATE) {
+    if (cpi->common.show_frame) {
       FIRSTPASS_STATS this_frame;
       assert(cpi->twopass_frame.stats_in >
              twopass->stats_buf_ctx->stats_in_start);

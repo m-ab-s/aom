@@ -7246,6 +7246,140 @@ TEST(EncodeAPI, ScreenContentForceIntegerMvTemporalFilter) {
   EXPECT_EQ(encoded_frames, kFrames);
   ASSERT_EQ(aom_codec_destroy(enc.release()), AOM_CODEC_OK);
 }
-#endif  // !CONFIG_REALTIME_ONLY
 
+// Regression test for b/591907115: one-pass good-quality encoding with small
+// kf_max_dist and large g_lag_in_frames used to trigger the LAP stats buffer
+// full path in update_firstpass_stats(), which subtracted the LAP stage's NULL
+// twopass_frame.stats_in pointer and either segfaulted or returned
+// AOM_CODEC_MEM_ERROR.
+TEST(EncodeAPI, LapStatsBufferFull) {
+  struct Config {
+    unsigned int kf_max_dist;
+    unsigned int lag_in_frames;  // 0 means keep default (35).
+    int num_frames;
+    int speed;  // -1 means keep default.
+  };
+  const Config configs[] = {
+    { /*kf_max_dist=*/0, /*lag_in_frames=*/0, /*num_frames=*/40, /*speed=*/-1 },
+    { /*kf_max_dist=*/1, /*lag_in_frames=*/0, /*num_frames=*/40, /*speed=*/6 },
+    { /*kf_max_dist=*/2, /*lag_in_frames=*/0, /*num_frames=*/40, /*speed=*/6 },
+    { /*kf_max_dist=*/15, /*lag_in_frames=*/48, /*num_frames=*/55,
+      /*speed=*/6 },
+  };
+
+  for (const auto &c : configs) {
+    SCOPED_TRACE(testing::Message() << "kf_max_dist=" << c.kf_max_dist
+                                    << " lag_in_frames=" << c.lag_in_frames);
+    aom_codec_iface_t *iface = aom_codec_av1_cx();
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+              AOM_CODEC_OK);
+    cfg.g_w = 64;
+    cfg.g_h = 64;
+    cfg.kf_max_dist = c.kf_max_dist;
+    if (c.lag_in_frames > 0) {
+      cfg.g_lag_in_frames = c.lag_in_frames;
+    }
+
+    aom_codec_ctx_t enc;
+    ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+    if (c.speed >= 0) {
+      ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, c.speed),
+                AOM_CODEC_OK);
+    }
+
+    aom_image_t *image =
+        aom_img_alloc(nullptr, AOM_IMG_FMT_I420, cfg.g_w, cfg.g_h, 1);
+    ASSERT_NE(image, nullptr);
+    FillImage(image, 128);
+
+    int frames_out = 0;
+    auto drain_packets = [&]() {
+      aom_codec_iter_t iter = nullptr;
+      const aom_codec_cx_pkt_t *pkt;
+      while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+        if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+          ++frames_out;
+        }
+      }
+    };
+
+    for (int i = 0; i < c.num_frames; ++i) {
+      SCOPED_TRACE(i);
+      ASSERT_EQ(aom_codec_encode(&enc, image, i, 1, 0), AOM_CODEC_OK)
+          << aom_codec_error_detail(&enc);
+      drain_packets();
+    }
+
+    // Flush remaining frames.
+    for (;;) {
+      ASSERT_EQ(aom_codec_encode(&enc, nullptr, 0, 1, 0), AOM_CODEC_OK)
+          << aom_codec_error_detail(&enc);
+      const int prev = frames_out;
+      drain_packets();
+      if (frames_out == prev) break;
+    }
+    EXPECT_EQ(frames_out, c.num_frames);
+
+    aom_img_free(image);
+    ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  }
+}
+
+// External refresh flags (AOM_EFLAG_NO_UPD_LAST | AOM_EFLAG_NO_UPD_GF)
+// overwrite gf_group->update_type on visible frames. In LAP mode,
+// av1_twopass_postencode_update() must still consume the frame's first-pass
+// stats entry so repeated frames do not leak and overflow the stats buffer.
+TEST(EncodeAPI, LapNoUpdateFlagsStatsLeak) {
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+            AOM_CODEC_OK);
+  cfg.g_w = 64;
+  cfg.g_h = 64;
+  cfg.g_lag_in_frames = 1;
+  cfg.g_error_resilient = 0;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 6), AOM_CODEC_OK);
+
+  aom_image_t *image =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, cfg.g_w, cfg.g_h, 1);
+  ASSERT_NE(image, nullptr);
+  FillImage(image, 128);
+
+  constexpr int kNumFrames = 25;
+  int frames_out = 0;
+  auto drain_packets = [&]() {
+    aom_codec_iter_t iter = nullptr;
+    const aom_codec_cx_pkt_t *pkt;
+    while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        ++frames_out;
+      }
+    }
+  };
+
+  for (int i = 0; i < kNumFrames; ++i) {
+    SCOPED_TRACE(i);
+    const aom_enc_frame_flags_t flags =
+        (i == 0) ? 0 : (AOM_EFLAG_NO_UPD_LAST | AOM_EFLAG_NO_UPD_GF);
+    ASSERT_EQ(aom_codec_encode(&enc, image, i, 1, flags), AOM_CODEC_OK)
+        << aom_codec_error_detail(&enc);
+    drain_packets();
+  }
+  for (;;) {
+    ASSERT_EQ(aom_codec_encode(&enc, nullptr, 0, 1, 0), AOM_CODEC_OK)
+        << aom_codec_error_detail(&enc);
+    const int prev = frames_out;
+    drain_packets();
+    if (frames_out == prev) break;
+  }
+  EXPECT_EQ(frames_out, kNumFrames);
+
+  aom_img_free(image);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+#endif  // !CONFIG_REALTIME_ONLY
 }  // namespace

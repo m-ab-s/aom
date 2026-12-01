@@ -3028,8 +3028,7 @@ aom_codec_err_t av1_create_context_and_bufferpool(AV1_PRIMARY *ppi,
                                                   AV1_COMP **p_cpi,
                                                   BufferPool **p_buffer_pool,
                                                   const AV1EncoderConfig *oxcf,
-                                                  COMPRESSOR_STAGE stage,
-                                                  int lap_lag_in_frames) {
+                                                  COMPRESSOR_STAGE stage) {
   aom_codec_err_t res = AOM_CODEC_OK;
   BufferPool *buffer_pool = *p_buffer_pool;
 
@@ -3056,8 +3055,7 @@ aom_codec_err_t av1_create_context_and_bufferpool(AV1_PRIMARY *ppi,
 #endif
     *p_buffer_pool = buffer_pool;
   }
-  *p_cpi =
-      av1_create_compressor(ppi, oxcf, buffer_pool, stage, lap_lag_in_frames);
+  *p_cpi = av1_create_compressor(ppi, oxcf, buffer_pool, stage);
   if (*p_cpi == NULL) res = AOM_CODEC_MEM_ERROR;
 
   return res;
@@ -3076,7 +3074,7 @@ static aom_codec_err_t ctrl_set_fp_mt(aom_codec_alg_priv_t *ctx, va_list args) {
       for (i = 1; i < num_fp_contexts; i++) {
         int res = av1_create_context_and_bufferpool(
             ctx->ppi, &ctx->ppi->parallel_cpi[i], &ctx->buffer_pool, &ctx->oxcf,
-            ENCODE_STAGE, -1);
+            ENCODE_STAGE);
         if (res != AOM_CODEC_OK) {
           return res;
         }
@@ -3143,7 +3141,6 @@ static aom_codec_err_t encoder_init(aom_codec_ctx_t *ctx) {
 
     if (res == AOM_CODEC_OK) {
       int *num_lap_buffers = &priv->num_lap_buffers;
-      int lap_lag_in_frames = 0;
       *num_lap_buffers = 0;
       priv->timestamp_ratio.den = priv->cfg.g_timebase.den;
       priv->timestamp_ratio.num =
@@ -3165,10 +3162,6 @@ static aom_codec_err_t encoder_init(aom_codec_ctx_t *ctx) {
             AOMMIN(lag_in_frames,
                    AOMMIN(MAX_LAP_BUFFERS, priv->oxcf.kf_cfg.key_freq_max +
                                                SCENE_CUT_KEY_TEST_INTERVAL));
-        if ((int)priv->cfg.g_lag_in_frames - (*num_lap_buffers) >=
-            LAP_LAG_IN_FRAMES) {
-          lap_lag_in_frames = LAP_LAG_IN_FRAMES;
-        }
       }
       priv->oxcf.use_highbitdepth =
           (ctx->init_flags & AOM_CODEC_USE_HIGHBITDEPTH) ? 1 : 0;
@@ -3195,7 +3188,7 @@ static aom_codec_err_t encoder_init(aom_codec_ctx_t *ctx) {
       assert(priv->ppi->num_fp_contexts >= 1);
       res = av1_create_context_and_bufferpool(
           priv->ppi, &priv->ppi->parallel_cpi[0], &priv->buffer_pool,
-          &priv->oxcf, ENCODE_STAGE, -1);
+          &priv->oxcf, ENCODE_STAGE);
       if (res != AOM_CODEC_OK) {
         priv->base.err_detail = "av1_create_context_and_bufferpool() failed";
         return res;
@@ -3208,9 +3201,9 @@ static aom_codec_err_t encoder_init(aom_codec_ctx_t *ctx) {
 
       // Create another compressor if look ahead is enabled
       if (res == AOM_CODEC_OK && *num_lap_buffers) {
-        res = av1_create_context_and_bufferpool(
-            priv->ppi, &priv->ppi->cpi_lap, &priv->buffer_pool_lap, &priv->oxcf,
-            LAP_STAGE, clamp(lap_lag_in_frames, 0, MAX_LAG_BUFFERS));
+        res = av1_create_context_and_bufferpool(priv->ppi, &priv->ppi->cpi_lap,
+                                                &priv->buffer_pool_lap,
+                                                &priv->oxcf, LAP_STAGE);
       }
     }
   }
