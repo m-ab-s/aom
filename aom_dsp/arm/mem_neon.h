@@ -20,9 +20,11 @@
 #define ARM_32_BIT
 #endif
 
+// Clang <= 6 (or <= 7 on Android) lacks xN Neon intrinsics, and Clang 7..19
+// emits over-aligned hints (e.g., [r0:256]) on xN vld1/vst1 builtins, which
+// SIGBUS on unaligned pointers (fixed in LLVM 20).
 // DEFICIENT_CLANG_32_BIT includes clang-cl.
-#if defined(__clang__) && defined(ARM_32_BIT) && \
-    (__clang_major__ <= 6 || (defined(__ANDROID__) && __clang_major__ <= 7))
+#if defined(__clang__) && defined(ARM_32_BIT) && __clang_major__ < 20
 #define DEFICIENT_CLANG_32_BIT
 #endif
 
@@ -31,8 +33,22 @@
 #define DEFICIENT_GCC_32_BIT
 #endif
 
-// Support for xN Neon intrinsics is lacking in some compilers.
+// Support for xN Neon intrinsics is lacking or unsafe on some 32-bit compilers.
 #if defined(DEFICIENT_CLANG_32_BIT) || defined(DEFICIENT_GCC_32_BIT)
+#if defined(DEFICIENT_CLANG_32_BIT)
+// Override <arm_neon.h> macros so single-vector loads/stores are emitted
+// without over-aligned hints.
+#undef vld1q_u8_x3
+#undef vld1q_u8_x2
+#undef vld1q_u16_x2
+#undef vld1q_u16_x4
+#undef vld1q_s16_x2
+#undef vld1q_s16_x4
+#undef vst1_u8_x2
+#undef vst1_u8_x4
+#undef vst1q_u16_x2
+#undef vst1q_u16_x4
+#endif  // defined(DEFICIENT_CLANG_32_BIT)
 
 static inline uint8x16x3_t vld1q_u8_x3(const uint8_t *ptr) {
   uint8x16x3_t res = { { vld1q_u8(ptr + 0 * 16), vld1q_u8(ptr + 1 * 16),

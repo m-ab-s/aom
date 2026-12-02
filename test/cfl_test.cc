@@ -23,6 +23,7 @@
 #include "config/av1_rtcd.h"
 
 #include "aom_ports/aom_timer.h"
+#include "aom_ports/mem.h"
 #include "test/util.h"
 #include "test/acm_random.h"
 #if CONFIG_AV1_ENCODER && !CONFIG_REALTIME_ONLY
@@ -75,10 +76,11 @@ using libaom_test::ACMRandom;
 namespace {
 
 template <typename A>
-static void assert_eq(const A *a, const A *b, int width, int height) {
+static void assert_eq(const A *a, const A *b, int width, int height,
+                      int stride = CFL_BUF_LINE) {
   for (int j = 0; j < height; j++) {
     for (int i = 0; i < width; i++) {
-      ASSERT_EQ(a[j * CFL_BUF_LINE + i], b[j * CFL_BUF_LINE + i]);
+      ASSERT_EQ(a[j * stride + i], b[j * stride + i]);
     }
   }
 }
@@ -182,6 +184,41 @@ class CFLTestWithAlignedData : public CFLTest {
         sub_luma_pels_ref[j * CFL_BUF_LINE + i] =
             sub_luma_pels[j * CFL_BUF_LINE + i] = this->rnd(1 << (bd + 3));
       }
+    }
+  }
+
+  template <typename PredictFn, typename RefFn>
+  void runUnalignedPredictTest(int bd, PredictFn fn, RefFn ref_fn) {
+    constexpr int kOffset = 1;
+    constexpr int kDstStride = CFL_BUF_LINE + 1;
+    constexpr int kChromaSize = kDstStride * CFL_BUF_LINE + kOffset;
+    constexpr I kSentinel = static_cast<I>(sizeof(I) == 1 ? 0x5A : 0x5A5A);
+    DECLARE_ALIGNED(32, int16_t, sub_buf[CFL_BUF_SQUARE + kOffset]) = {};
+    DECLARE_ALIGNED(32, I, chroma_buf[kChromaSize]);
+    DECLARE_ALIGNED(32, I, chroma_ref_buf[kChromaSize]);
+    int16_t *const sub = sub_buf + kOffset;
+    I *const chroma = chroma_buf + kOffset;
+    I *const chroma_ref = chroma_ref_buf + kOffset;
+    for (int it = 0; it < NUM_ITERATIONS; it++) {
+      for (int k = 0; k < kChromaSize; k++) {
+        chroma_buf[k] = kSentinel;
+        chroma_ref_buf[k] = kSentinel;
+      }
+      alpha_q3 = this->rnd(33) - 16;
+      dc = this->rnd(1 << bd);
+      for (int j = 0; j < this->height; j++) {
+        for (int i = 0; i < this->width; i++) {
+          chroma[j * kDstStride + i] = dc;
+          chroma_ref[j * kDstStride + i] = dc;
+          sub[j * CFL_BUF_LINE + i] =
+              this->rnd(1 << (bd + 3)) - (1 << (bd + 2));
+        }
+      }
+      fn(sub, chroma, kDstStride);
+      ref_fn(sub, chroma_ref, kDstStride);
+      ASSERT_EQ(chroma_buf[0], kSentinel);
+      ASSERT_NO_FATAL_FAILURE(assert_eq<I>(chroma, chroma_ref, kDstStride,
+                                           CFL_BUF_LINE, kDstStride));
     }
   }
 };
@@ -540,6 +577,17 @@ TEST_P(CFLPredictTest, PredictSignedAndStrideTest) {
   }
 }
 
+TEST_P(CFLPredictTest, PredictUnalignedTest) {
+  runUnalignedPredictTest(
+      8,
+      [&](const int16_t *sub, uint8_t *chroma, int stride) {
+        predict(sub, chroma, stride, alpha_q3);
+      },
+      [&](const int16_t *sub, uint8_t *chroma, int stride) {
+        predict_ref(sub, chroma, stride, alpha_q3);
+      });
+}
+
 TEST_P(CFLPredictTest, DISABLED_PredictSpeedTest) {
   aom_usec_timer ref_timer;
   aom_usec_timer timer;
@@ -590,6 +638,19 @@ TEST_P(CFLPredictHBDTest, PredictHBDTest) {
     assert_eq<uint16_t>(chroma_pels, chroma_pels_ref, width, height);
   }
 }
+
+TEST_P(CFLPredictHBDTest, PredictHBDUnalignedTest) {
+  const int bd = 12;
+  runUnalignedPredictTest(
+      bd,
+      [&](const int16_t *sub, uint16_t *chroma, int stride) {
+        predict(sub, chroma, stride, alpha_q3, bd);
+      },
+      [&](const int16_t *sub, uint16_t *chroma, int stride) {
+        predict_ref(sub, chroma, stride, alpha_q3, bd);
+      });
+}
+
 TEST_P(CFLPredictHBDTest, DISABLED_PredictHBDSpeedTest) {
   aom_usec_timer ref_timer;
   aom_usec_timer timer;
