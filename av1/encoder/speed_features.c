@@ -1451,12 +1451,15 @@ static void set_good_speed_features_framesize_independent(
     sf->mv_sf.prune_mesh_search = PRUNE_MESH_SEARCH_LVL_1;
     // Use faster motion search on non-reference leaf frames.
     if (is_lf_frame) {
-      sf->mv_sf.subpel_search_method = SUBPEL_TREE_PRUNED;
+      set_subpel_search_methods(sf->mv_sf.subpel_search_method,
+                                SUBPEL_TREE_PRUNED);
       sf->mv_sf.reduce_search_range_using_tpl = 2;
       if (get_mode_q_level(cpi) <= 96) {
         sf->mv_sf.warp_search_method = WARP_SEARCH_DIAMOND;
       }
     }
+    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TF] = SUBPEL_TREE;
+    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TPL] = SUBPEL_TREE;
   }
 
   if (speed >= 3) {
