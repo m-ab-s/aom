@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_TXB_RDOPT_H_
 #define AOM_AV1_ENCODER_TXB_RDOPT_H_
 
+#include "config/aom_config.h"
+
 #include "av1/common/blockd.h"
 #include "av1/common/txb_common.h"
 #include "av1/encoder/encoder.h"
@@ -26,6 +28,26 @@ int av1_optimize_txb_multi(const struct AV1_COMP *cpi, MACROBLOCK *x, int plane,
                            int block, TX_SIZE tx_size, TX_TYPE tx_type,
                            const TXB_CTX *const txb_ctx, int *rate_cost,
                            int sharpness);
+#if CONFIG_QUANT_MATRIX
+int av1_optimize_txb_multi_qm(const struct AV1_COMP *cpi, MACROBLOCK *x,
+                              int plane, int block, TX_SIZE tx_size,
+                              TX_TYPE tx_type, const TXB_CTX *const txb_ctx,
+                              int *rate_cost, int sharpness);
+
+static inline int av1_use_qm_txb_opt_2d(const struct AV1_COMP *cpi,
+                                        const MACROBLOCKD *xd, int plane,
+                                        TX_SIZE tx_size, TX_TYPE tx_type,
+                                        int sharpness) {
+  if (sharpness == 0 ||
+      cpi->oxcf.tune_cfg.dist_metric != AOM_DIST_METRIC_QM_PSNR ||
+      tx_type >= IDTX) {
+    return 0;
+  }
+  const int segment_id = xd->mi[0]->segment_id;
+  return xd->plane[plane].seg_iqmatrix[segment_id][tx_size] != NULL &&
+         xd->plane[plane].seg_qmatrix[segment_id][tx_size] != NULL;
+}
+#endif  // CONFIG_QUANT_MATRIX
 /*!\endcond */
 
 /*!\brief Adjust the magnitude of quantized coefficients to achieve better
@@ -79,9 +101,15 @@ static inline int av1_optimize_b(const struct AV1_COMP *cpi, MACROBLOCK *x,
   }
 
   if (eob > 1) {
+    const int sharpness = cpi->oxcf.algo_cfg.sharpness;
+#if CONFIG_QUANT_MATRIX
+    if (av1_use_qm_txb_opt_2d(cpi, xd, plane, tx_size, tx_type, sharpness)) {
+      return av1_optimize_txb_multi_qm(cpi, x, plane, block, tx_size, tx_type,
+                                       txb_ctx, rate_cost, sharpness);
+    }
+#endif  // CONFIG_QUANT_MATRIX
     return av1_optimize_txb_multi(cpi, x, plane, block, tx_size, tx_type,
-                                  txb_ctx, rate_cost,
-                                  cpi->oxcf.algo_cfg.sharpness);
+                                  txb_ctx, rate_cost, sharpness);
   }
   return av1_optimize_txb(cpi, x, plane, block, tx_size, tx_type, txb_ctx,
                           rate_cost, cpi->oxcf.algo_cfg.sharpness);
