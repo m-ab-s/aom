@@ -15,6 +15,7 @@
 
 #include "config/av1_rtcd.h"
 
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/x86/mem_sse2.h"
 #include "aom_dsp/x86/synonyms.h"
 #include "av1/common/cfl.h"
@@ -305,18 +306,20 @@ static inline void cfl_luma_subsampling_444_hbd_ssse3(const uint16_t *input,
 
 CFL_GET_SUBSAMPLE_FUNCTION(ssse3)
 
-static inline __m128i predict_unclipped_vec(__m128i ac_q3, __m128i alpha_q12,
-                                            __m128i alpha_sign, __m128i dc_q0) {
-  __m128i ac_sign = _mm_sign_epi16(alpha_sign, ac_q3);
-  __m128i scaled_luma_q0 = _mm_mulhrs_epi16(_mm_abs_epi16(ac_q3), alpha_q12);
+static AOM_FORCE_INLINE __m128i predict_unclipped_vec(const __m128i *ac_q3,
+                                                      const __m128i *alpha_q12,
+                                                      const __m128i *alpha_sign,
+                                                      const __m128i *dc_q0) {
+  __m128i ac_sign = _mm_sign_epi16(*alpha_sign, *ac_q3);
+  __m128i scaled_luma_q0 = _mm_mulhrs_epi16(_mm_abs_epi16(*ac_q3), *alpha_q12);
   scaled_luma_q0 = _mm_sign_epi16(scaled_luma_q0, ac_sign);
-  return _mm_add_epi16(scaled_luma_q0, dc_q0);
+  return _mm_add_epi16(scaled_luma_q0, *dc_q0);
 }
 
 static inline __m128i predict_unclipped(const __m128i *input, __m128i alpha_q12,
                                         __m128i alpha_sign, __m128i dc_q0) {
-  return predict_unclipped_vec(_mm_loadu_si128(input), alpha_q12, alpha_sign,
-                               dc_q0);
+  const __m128i ac_q3 = _mm_loadu_si128(input);
+  return predict_unclipped_vec(&ac_q3, &alpha_q12, &alpha_sign, &dc_q0);
 }
 
 static inline void cfl_predict_lbd_ssse3(const int16_t *pred_buf_q3,
@@ -332,7 +335,8 @@ static inline void cfl_predict_lbd_ssse3(const int16_t *pred_buf_q3,
   if (width == 4) {
     do {
       const __m128i ac_q3 = xx_loadu_2x64(row + CFL_BUF_LINE_I128, row);
-      __m128i res = predict_unclipped_vec(ac_q3, alpha_q12, alpha_sign, dc_q0);
+      __m128i res =
+          predict_unclipped_vec(&ac_q3, &alpha_q12, &alpha_sign, &dc_q0);
       res = _mm_packus_epi16(res, res);
       xx_storel_32(dst, res);
       xx_storel_32(dst + dst_stride, _mm_srli_si128(res, 4));

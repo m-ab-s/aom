@@ -2294,17 +2294,17 @@ static inline __m256i pair_set_w16x2_epi16(int16_t a, int16_t b, int16_t c,
   return _mm256_setr_epi32(lo, lo, lo, lo, hi, hi, hi, hi);
 }
 
-static AOM_FORCE_INLINE __m256i btf_16_w16_out0_avx2(const __m256i w,
-                                                     const __m256i in0,
-                                                     const __m256i in1,
-                                                     const __m256i r,
+static AOM_FORCE_INLINE __m256i btf_16_w16_out0_avx2(const __m256i *w,
+                                                     const __m256i *in0,
+                                                     const __m256i *in1,
+                                                     const __m256i *r,
                                                      const int32_t cos_bit) {
-  const __m256i t0 = _mm256_unpacklo_epi16(in0, in1);
-  const __m256i t1 = _mm256_unpackhi_epi16(in0, in1);
-  const __m256i u0 = _mm256_madd_epi16(t0, w);
-  const __m256i u1 = _mm256_madd_epi16(t1, w);
-  const __m256i c0 = _mm256_srai_epi32(_mm256_add_epi32(u0, r), cos_bit);
-  const __m256i c1 = _mm256_srai_epi32(_mm256_add_epi32(u1, r), cos_bit);
+  const __m256i t0 = _mm256_unpacklo_epi16(*in0, *in1);
+  const __m256i t1 = _mm256_unpackhi_epi16(*in0, *in1);
+  const __m256i u0 = _mm256_madd_epi16(t0, *w);
+  const __m256i u1 = _mm256_madd_epi16(t1, *w);
+  const __m256i c0 = _mm256_srai_epi32(_mm256_add_epi32(u0, *r), cos_bit);
+  const __m256i c1 = _mm256_srai_epi32(_mm256_add_epi32(u1, *r), cos_bit);
   return _mm256_packs_epi32(c0, c1);
 }
 
@@ -2351,9 +2351,9 @@ static AOM_FORCE_INLINE void fdct8x8_dual_avx2(const __m256i *p, __m256i *q) {
   // stage 2: e01 = [x2_0 | x2_1], e32 = [x2_3 | x2_2], x56 = [x2_5 | x2_6].
   const __m256i e01 = _mm256_adds_epi16(s01, s32);
   const __m256i e32 = _mm256_subs_epi16(s01, s32);
-  const __m256i x56 =
-      btf_16_w16_out0_avx2(w_s2, _mm256_permute2x128_si256(d45, d45, 0x11),
-                           _mm256_permute2x128_si256(d76, d76, 0x11), r, 13);
+  const __m256i in0_s2 = _mm256_permute2x128_si256(d45, d45, 0x11);
+  const __m256i in1_s2 = _mm256_permute2x128_si256(d76, d76, 0x11);
+  const __m256i x56 = btf_16_w16_out0_avx2(&w_s2, &in0_s2, &in1_s2, &r, 13);
 
   // stage 3
   __m256i in0 = _mm256_blend_epi32(e01, e32, 0xF0);         // [x2_0 | x2_2]
@@ -3473,15 +3473,18 @@ static inline void fidentity8x8_new_avx2(const __m256i *input, __m256i *output,
   output[7] = _mm256_adds_epi16(input[7], input[7]);
 }
 
-// Odd half of 16-point DCT on dual-lane inputs d0..d3:
-//   d0 = [x1_8 | x1_9], d1 = [x1_11 | x1_10],
-//   d2 = [x1_12 | x1_13], d3 = [x1_15 | x1_14].
+// Odd half of 16-point DCT on dual-lane inputs d[0..3]:
+//   d[0] = [x1_8 | x1_9], d[1] = [x1_11 | x1_10],
+//   d[2] = [x1_12 | x1_13], d[3] = [x1_15 | x1_14].
 // Outputs:
 //   q_odd[0] = [o1 | o9], q_odd[1] = [o15 | o7],
 //   q_odd[2] = [o5 | o13], q_odd[3] = [o11 | o3].
-static AOM_FORCE_INLINE void fdct8x16_odd_dual_avx2(__m256i d0, __m256i d1,
-                                                    __m256i d2, __m256i d3,
+static AOM_FORCE_INLINE void fdct8x16_odd_dual_avx2(const __m256i *d,
                                                     __m256i *q_odd) {
+  const __m256i d0 = d[0];
+  __m256i d1 = d[1];
+  __m256i d2 = d[2];
+  const __m256i d3 = d[3];
   const int32_t *cospi = cospi_arr(13);
   const __m256i r = _mm256_set1_epi32(1 << 12);
   const __m256i w0_s2 = pair_set_w16_epi16(-cospi[32], cospi[32]);
@@ -3548,14 +3551,16 @@ static inline void fdct8x16_new_avx2(const __m256i *input, __m256i *output,
   s[2] = _mm256_adds_epi16(x_4_5, x_11_10);
   s[3] = _mm256_adds_epi16(x_7_6, x_8_9);
 
-  const __m256i d0 = _mm256_subs_epi16(x_7_6, x_8_9);
-  const __m256i d1 = _mm256_subs_epi16(x_4_5, x_11_10);
-  const __m256i d2 = _mm256_subs_epi16(x_3_2, x_12_13);
-  const __m256i d3 = _mm256_subs_epi16(x_0_1, x_15_14);
+  const __m256i d[4] = {
+    _mm256_subs_epi16(x_7_6, x_8_9),
+    _mm256_subs_epi16(x_4_5, x_11_10),
+    _mm256_subs_epi16(x_3_2, x_12_13),
+    _mm256_subs_epi16(x_0_1, x_15_14),
+  };
 
   __m256i q_even[4], q_odd[4];
   fdct8x8_dual_avx2(s, q_even);
-  fdct8x16_odd_dual_avx2(d0, d1, d2, d3, q_odd);
+  fdct8x16_odd_dual_avx2(d, q_odd);
 
   output[0] = _mm256_permute2x128_si256(q_even[0], q_even[1], 0x20);
   output[1] = q_odd[0];
@@ -3831,14 +3836,16 @@ static void lowbd_fwd_txfm2d_8x16_avx2(const int16_t *input, int32_t *output,
   s[2] = _mm256_adds_epi16(x_4_5, x_11_10);
   s[3] = _mm256_adds_epi16(x_7_6, x_8_9);
 
-  const __m256i d0 = _mm256_subs_epi16(x_7_6, x_8_9);
-  const __m256i d1 = _mm256_subs_epi16(x_4_5, x_11_10);
-  const __m256i d2 = _mm256_subs_epi16(x_3_2, x_12_13);
-  const __m256i d3 = _mm256_subs_epi16(x_0_1, x_15_14);
+  const __m256i d[4] = {
+    _mm256_subs_epi16(x_7_6, x_8_9),
+    _mm256_subs_epi16(x_4_5, x_11_10),
+    _mm256_subs_epi16(x_3_2, x_12_13),
+    _mm256_subs_epi16(x_0_1, x_15_14),
+  };
 
   __m256i q_even[4], q_odd[4];
   fdct8x8_dual_avx2(s, q_even);
-  fdct8x16_odd_dual_avx2(d0, d1, d2, d3, q_odd);
+  fdct8x16_odd_dual_avx2(d, q_odd);
 
   const __m256i round2 = _mm256_set1_epi16(2);
   buf0[0] = _mm256_srai_epi16(
@@ -3928,14 +3935,16 @@ static void lowbd_fwd_txfm2d_16x8_avx2(const int16_t *input, int32_t *output,
   s[2] = _mm256_adds_epi16(x_4_5, x_11_10);
   s[3] = _mm256_adds_epi16(x_7_6, x_8_9);
 
-  const __m256i d0 = _mm256_subs_epi16(x_7_6, x_8_9);
-  const __m256i d1 = _mm256_subs_epi16(x_4_5, x_11_10);
-  const __m256i d2 = _mm256_subs_epi16(x_3_2, x_12_13);
-  const __m256i d3 = _mm256_subs_epi16(x_0_1, x_15_14);
+  const __m256i d[4] = {
+    _mm256_subs_epi16(x_7_6, x_8_9),
+    _mm256_subs_epi16(x_4_5, x_11_10),
+    _mm256_subs_epi16(x_3_2, x_12_13),
+    _mm256_subs_epi16(x_0_1, x_15_14),
+  };
 
   __m256i q_even[4], q_odd[4];
   fdct8x8_dual_avx2(s, q_even);
-  fdct8x16_odd_dual_avx2(d0, d1, d2, d3, q_odd);
+  fdct8x16_odd_dual_avx2(d, q_odd);
 
   store_rect_row_pair_16bit_to_32bit_avx2(q_even[0], output, 0, 4);
   store_rect_row_pair_16bit_to_32bit_avx2(q_even[1], output, 8, 12);

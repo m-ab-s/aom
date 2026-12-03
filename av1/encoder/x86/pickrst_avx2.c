@@ -10,6 +10,7 @@
  */
 
 #include <immintrin.h>  // AVX2
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/x86/mem_sse2.h"
 #include "aom_dsp/x86/synonyms.h"
 #include "aom_dsp/x86/synonyms_avx2.h"
@@ -1560,34 +1561,34 @@ static inline __m256i load_shuffled_u8_dual8_to_epi16(const uint8_t *ptrA,
   return _mm256_cvtepu8_epi16(shuffled);
 }
 
-static inline __m256i calc_proj_err_r0_r1_avx2(
-    const __m256i d0, const __m256i s0, const __m256i flt0_16b,
-    const __m256i flt1_16b, const __m256i xq_coeff, const __m256i rounding,
+static AOM_FORCE_INLINE __m256i calc_proj_err_r0_r1_avx2(
+    const __m256i *d0, const __m256i *s0, const __m256i *flt0_16b,
+    const __m256i *flt1_16b, const __m256i *xq_coeff, const __m256i *rounding,
     int shift) {
-  const __m256i u0 = _mm256_slli_epi16(d0, SGRPROJ_RST_BITS);
+  const __m256i u0 = _mm256_slli_epi16(*d0, SGRPROJ_RST_BITS);
   const __m256i v0 = _mm256_madd_epi16(
-      xq_coeff, _mm256_unpacklo_epi16(_mm256_sub_epi16(flt0_16b, u0),
-                                      _mm256_sub_epi16(flt1_16b, u0)));
+      *xq_coeff, _mm256_unpacklo_epi16(_mm256_sub_epi16(*flt0_16b, u0),
+                                       _mm256_sub_epi16(*flt1_16b, u0)));
   const __m256i v1 = _mm256_madd_epi16(
-      xq_coeff, _mm256_unpackhi_epi16(_mm256_sub_epi16(flt0_16b, u0),
-                                      _mm256_sub_epi16(flt1_16b, u0)));
+      *xq_coeff, _mm256_unpackhi_epi16(_mm256_sub_epi16(*flt0_16b, u0),
+                                       _mm256_sub_epi16(*flt1_16b, u0)));
   const __m256i vr = _mm256_packs_epi32(
-      _mm256_srai_epi32(_mm256_add_epi32(v0, rounding), shift),
-      _mm256_srai_epi32(_mm256_add_epi32(v1, rounding), shift));
-  return _mm256_add_epi16(vr, _mm256_sub_epi16(d0, s0));
+      _mm256_srai_epi32(_mm256_add_epi32(v0, *rounding), shift),
+      _mm256_srai_epi32(_mm256_add_epi32(v1, *rounding), shift));
+  return _mm256_add_epi16(vr, _mm256_sub_epi16(*d0, *s0));
 }
 
-static inline __m256i calc_proj_err_r0_or_r1_avx2(
-    const __m256i d0, const __m256i s0, const __m256i flt_16b,
-    const __m256i xq_coeff, const __m256i rounding, int shift) {
+static AOM_FORCE_INLINE __m256i calc_proj_err_r0_or_r1_avx2(
+    const __m256i *d0, const __m256i *s0, const __m256i *flt_16b,
+    const __m256i *xq_coeff, const __m256i *rounding, int shift) {
   const __m256i v0 =
-      _mm256_madd_epi16(xq_coeff, _mm256_unpacklo_epi16(flt_16b, d0));
+      _mm256_madd_epi16(*xq_coeff, _mm256_unpacklo_epi16(*flt_16b, *d0));
   const __m256i v1 =
-      _mm256_madd_epi16(xq_coeff, _mm256_unpackhi_epi16(flt_16b, d0));
+      _mm256_madd_epi16(*xq_coeff, _mm256_unpackhi_epi16(*flt_16b, *d0));
   const __m256i vr_16b = _mm256_packs_epi32(
-      _mm256_srai_epi32(_mm256_add_epi32(v0, rounding), shift),
-      _mm256_srai_epi32(_mm256_add_epi32(v1, rounding), shift));
-  return _mm256_add_epi16(vr_16b, _mm256_sub_epi16(d0, s0));
+      _mm256_srai_epi32(_mm256_add_epi32(v0, *rounding), shift),
+      _mm256_srai_epi32(_mm256_add_epi32(v1, *rounding), shift));
+  return _mm256_add_epi16(vr_16b, _mm256_sub_epi16(*d0, *s0));
 }
 
 int64_t av1_lowbd_pixel_proj_error_avx2(
@@ -1620,8 +1621,8 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
         const __m256i flt1_16b =
             _mm256_packs_epi32(yy_loadu_256(flt1), yy_loadu_256(flt1_rowB));
 
-        const __m256i e0 = calc_proj_err_r0_r1_avx2(d0, s0, flt0_16b, flt1_16b,
-                                                    xq_coeff, rounding, shift);
+        const __m256i e0 = calc_proj_err_r0_r1_avx2(
+            &d0, &s0, &flt0_16b, &flt1_16b, &xq_coeff, &rounding, shift);
         const __m256i err0 = _mm256_madd_epi16(e0, e0);
         sum32 = _mm256_add_epi32(sum32, err0);
 
@@ -1671,8 +1672,8 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
               _mm256_packs_epi32(yy_loadu_256(flt0), yy_loadu_256(flt0 + 8));
           const __m256i flt1_16b =
               _mm256_packs_epi32(yy_loadu_256(flt1), yy_loadu_256(flt1 + 8));
-          const __m256i e = calc_proj_err_r0_r1_avx2(d0, s0, flt0_16b, flt1_16b,
-                                                     xq_coeff, rounding, shift);
+          const __m256i e = calc_proj_err_r0_r1_avx2(
+              &d0, &s0, &flt0_16b, &flt1_16b, &xq_coeff, &rounding, shift);
           sum32_A = _mm256_add_epi32(sum32_A, _mm256_madd_epi16(e, e));
         }
         // Row B
@@ -1683,8 +1684,8 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
               yy_loadu_256(flt0_rowB), yy_loadu_256(flt0_rowB + 8));
           const __m256i flt1_16b = _mm256_packs_epi32(
               yy_loadu_256(flt1_rowB), yy_loadu_256(flt1_rowB + 8));
-          const __m256i e = calc_proj_err_r0_r1_avx2(d0, s0, flt0_16b, flt1_16b,
-                                                     xq_coeff, rounding, shift);
+          const __m256i e = calc_proj_err_r0_r1_avx2(
+              &d0, &s0, &flt0_16b, &flt1_16b, &xq_coeff, &rounding, shift);
           sum32_B = _mm256_add_epi32(sum32_B, _mm256_madd_epi16(e, e));
         }
         // Row C
@@ -1695,8 +1696,8 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
               yy_loadu_256(flt0_rowC), yy_loadu_256(flt0_rowC + 8));
           const __m256i flt1_16b = _mm256_packs_epi32(
               yy_loadu_256(flt1_rowC), yy_loadu_256(flt1_rowC + 8));
-          const __m256i e = calc_proj_err_r0_r1_avx2(d0, s0, flt0_16b, flt1_16b,
-                                                     xq_coeff, rounding, shift);
+          const __m256i e = calc_proj_err_r0_r1_avx2(
+              &d0, &s0, &flt0_16b, &flt1_16b, &xq_coeff, &rounding, shift);
           sum32_C = _mm256_add_epi32(sum32_C, _mm256_madd_epi16(e, e));
         }
         // Row D
@@ -1707,8 +1708,8 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
               yy_loadu_256(flt0_rowD), yy_loadu_256(flt0_rowD + 8));
           const __m256i flt1_16b = _mm256_packs_epi32(
               yy_loadu_256(flt1_rowD), yy_loadu_256(flt1_rowD + 8));
-          const __m256i e = calc_proj_err_r0_r1_avx2(d0, s0, flt0_16b, flt1_16b,
-                                                     xq_coeff, rounding, shift);
+          const __m256i e = calc_proj_err_r0_r1_avx2(
+              &d0, &s0, &flt0_16b, &flt1_16b, &xq_coeff, &rounding, shift);
           sum32_D = _mm256_add_epi32(sum32_D, _mm256_madd_epi16(e, e));
         }
 
@@ -1724,8 +1725,8 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
             _mm256_packs_epi32(yy_loadu_256(flt0), yy_loadu_256(flt0 + 8));
         const __m256i flt1_16b =
             _mm256_packs_epi32(yy_loadu_256(flt1), yy_loadu_256(flt1 + 8));
-        const __m256i e = calc_proj_err_r0_r1_avx2(d0, s0, flt0_16b, flt1_16b,
-                                                   xq_coeff, rounding, shift);
+        const __m256i e = calc_proj_err_r0_r1_avx2(
+            &d0, &s0, &flt0_16b, &flt1_16b, &xq_coeff, &rounding, shift);
         sum32_A = _mm256_add_epi32(sum32_A, _mm256_madd_epi16(e, e));
 
         dat += dat_stride;
@@ -1758,7 +1759,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
             const __m256i flt1_A = _mm256_packs_epi32(
                 yy_loadu_256(flt1 + j), yy_loadu_256(flt1 + j + 8));
             const __m256i e_A = calc_proj_err_r0_r1_avx2(
-                d_A, s_A, flt0_A, flt1_A, xq_coeff, rounding, shift);
+                &d_A, &s_A, &flt0_A, &flt1_A, &xq_coeff, &rounding, shift);
             sum32_A = _mm256_add_epi32(sum32_A, _mm256_madd_epi16(e_A, e_A));
 
             const __m256i d_B = load_shuffled_u8_to_epi16(dat + j + 16);
@@ -1768,7 +1769,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
             const __m256i flt1_B = _mm256_packs_epi32(
                 yy_loadu_256(flt1 + j + 16), yy_loadu_256(flt1 + j + 24));
             const __m256i e_B = calc_proj_err_r0_r1_avx2(
-                d_B, s_B, flt0_B, flt1_B, xq_coeff, rounding, shift);
+                &d_B, &s_B, &flt0_B, &flt1_B, &xq_coeff, &rounding, shift);
             sum32_B = _mm256_add_epi32(sum32_B, _mm256_madd_epi16(e_B, e_B));
           }
           dat += dat_stride;
@@ -1795,7 +1796,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
           const __m256i flt1_16b = _mm256_packs_epi32(
               yy_loadu_256(flt1 + j), yy_loadu_256(flt1 + j + 8));
           const __m256i e0 = calc_proj_err_r0_r1_avx2(
-              d0, s0, flt0_16b, flt1_16b, xq_coeff, rounding, shift);
+              &d0, &s0, &flt0_16b, &flt1_16b, &xq_coeff, &rounding, shift);
           sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(e0, e0));
         }
         for (k = j; k < width; ++k) {
@@ -1837,7 +1838,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
             _mm256_packs_epi32(yy_loadu_256(flt), yy_loadu_256(flt_rowB));
 
         const __m256i e0 = calc_proj_err_r0_or_r1_avx2(
-            d0, s0, flt_16b, xq_coeff, rounding, shift);
+            &d0, &s0, &flt_16b, &xq_coeff, &rounding, shift);
         const __m256i err0 = _mm256_madd_epi16(e0, e0);
         sum32 = _mm256_add_epi32(sum32, err0);
 
@@ -1882,7 +1883,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
           const __m256i flt_16b =
               _mm256_packs_epi32(yy_loadu_256(flt), yy_loadu_256(flt + 8));
           const __m256i e = calc_proj_err_r0_or_r1_avx2(
-              d0, s0, flt_16b, xq_coeff, rounding, shift);
+              &d0, &s0, &flt_16b, &xq_coeff, &rounding, shift);
           sum32_A = _mm256_add_epi32(sum32_A, _mm256_madd_epi16(e, e));
         }
         // Row B
@@ -1892,7 +1893,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
           const __m256i flt_16b = _mm256_packs_epi32(
               yy_loadu_256(flt_rowB), yy_loadu_256(flt_rowB + 8));
           const __m256i e = calc_proj_err_r0_or_r1_avx2(
-              d0, s0, flt_16b, xq_coeff, rounding, shift);
+              &d0, &s0, &flt_16b, &xq_coeff, &rounding, shift);
           sum32_B = _mm256_add_epi32(sum32_B, _mm256_madd_epi16(e, e));
         }
         // Row C
@@ -1902,7 +1903,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
           const __m256i flt_16b = _mm256_packs_epi32(
               yy_loadu_256(flt_rowC), yy_loadu_256(flt_rowC + 8));
           const __m256i e = calc_proj_err_r0_or_r1_avx2(
-              d0, s0, flt_16b, xq_coeff, rounding, shift);
+              &d0, &s0, &flt_16b, &xq_coeff, &rounding, shift);
           sum32_C = _mm256_add_epi32(sum32_C, _mm256_madd_epi16(e, e));
         }
         // Row D
@@ -1912,7 +1913,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
           const __m256i flt_16b = _mm256_packs_epi32(
               yy_loadu_256(flt_rowD), yy_loadu_256(flt_rowD + 8));
           const __m256i e = calc_proj_err_r0_or_r1_avx2(
-              d0, s0, flt_16b, xq_coeff, rounding, shift);
+              &d0, &s0, &flt_16b, &xq_coeff, &rounding, shift);
           sum32_D = _mm256_add_epi32(sum32_D, _mm256_madd_epi16(e, e));
         }
 
@@ -1925,8 +1926,8 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
         const __m256i s0 = load_shuffled_u8_to_epi16(src);
         const __m256i flt_16b =
             _mm256_packs_epi32(yy_loadu_256(flt), yy_loadu_256(flt + 8));
-        const __m256i e = calc_proj_err_r0_or_r1_avx2(d0, s0, flt_16b, xq_coeff,
-                                                      rounding, shift);
+        const __m256i e = calc_proj_err_r0_or_r1_avx2(
+            &d0, &s0, &flt_16b, &xq_coeff, &rounding, shift);
         sum32_A = _mm256_add_epi32(sum32_A, _mm256_madd_epi16(e, e));
 
         dat += dat_stride;
@@ -1956,7 +1957,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
             const __m256i flt_A = _mm256_packs_epi32(yy_loadu_256(flt + j),
                                                      yy_loadu_256(flt + j + 8));
             const __m256i e_A = calc_proj_err_r0_or_r1_avx2(
-                d_A, s_A, flt_A, xq_coeff, rounding, shift);
+                &d_A, &s_A, &flt_A, &xq_coeff, &rounding, shift);
             sum32_A = _mm256_add_epi32(sum32_A, _mm256_madd_epi16(e_A, e_A));
 
             const __m256i d_B = load_shuffled_u8_to_epi16(dat + j + 16);
@@ -1964,7 +1965,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
             const __m256i flt_B = _mm256_packs_epi32(
                 yy_loadu_256(flt + j + 16), yy_loadu_256(flt + j + 24));
             const __m256i e_B = calc_proj_err_r0_or_r1_avx2(
-                d_B, s_B, flt_B, xq_coeff, rounding, shift);
+                &d_B, &s_B, &flt_B, &xq_coeff, &rounding, shift);
             sum32_B = _mm256_add_epi32(sum32_B, _mm256_madd_epi16(e_B, e_B));
           }
           dat += dat_stride;
@@ -1988,7 +1989,7 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
           const __m256i flt_16b = _mm256_packs_epi32(yy_loadu_256(flt + j),
                                                      yy_loadu_256(flt + j + 8));
           const __m256i e0 = calc_proj_err_r0_or_r1_avx2(
-              d0, s0, flt_16b, xq_coeff, rounding, shift);
+              &d0, &s0, &flt_16b, &xq_coeff, &rounding, shift);
           sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(e0, e0));
         }
         for (k = j; k < width; ++k) {

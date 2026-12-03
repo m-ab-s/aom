@@ -1097,17 +1097,17 @@ void aom_smooth_predictor_64x64_ssse3(uint8_t *dst, ptrdiff_t stride,
 // Vertical, weights1 and weights2 are the same, and scaled_corner1 and
 // scaled_corner2 are the same.
 static AOM_FORCE_INLINE void write_smooth_directional_sum16(
-    uint8_t *LIBAOM_RESTRICT dst, const __m128i pixels1, const __m128i pixels2,
-    const __m128i weights1, const __m128i weights2,
-    const __m128i scaled_corner1, const __m128i scaled_corner2,
-    const __m128i round) {
-  const __m128i weighted_px1 = _mm_mullo_epi16(pixels1, weights1);
-  const __m128i weighted_px2 = _mm_mullo_epi16(pixels2, weights2);
-  const __m128i pred_sum1 = _mm_add_epi16(scaled_corner1, weighted_px1);
-  const __m128i pred_sum2 = _mm_add_epi16(scaled_corner2, weighted_px2);
+    uint8_t *LIBAOM_RESTRICT dst, const __m128i *pixels1,
+    const __m128i *pixels2, const __m128i *weights1, const __m128i *weights2,
+    const __m128i *scaled_corner1, const __m128i *scaled_corner2,
+    const __m128i *round) {
+  const __m128i weighted_px1 = _mm_mullo_epi16(*pixels1, *weights1);
+  const __m128i weighted_px2 = _mm_mullo_epi16(*pixels2, *weights2);
+  const __m128i pred_sum1 = _mm_add_epi16(*scaled_corner1, weighted_px1);
+  const __m128i pred_sum2 = _mm_add_epi16(*scaled_corner2, weighted_px2);
   // Equivalent to RightShiftWithRounding(pred[x][y], 8).
-  const __m128i pred1 = _mm_srli_epi16(_mm_add_epi16(pred_sum1, round), 8);
-  const __m128i pred2 = _mm_srli_epi16(_mm_add_epi16(pred_sum2, round), 8);
+  const __m128i pred1 = _mm_srli_epi16(_mm_add_epi16(pred_sum1, *round), 8);
+  const __m128i pred2 = _mm_srli_epi16(_mm_add_epi16(pred_sum2, *round), 8);
   StoreUnaligned16(dst, _mm_packus_epi16(pred1, pred2));
 }
 
@@ -1417,30 +1417,30 @@ void aom_smooth_v_predictor_16x4_ssse3(
   __m128i y_select = _mm_set1_epi32(0x01000100);
   __m128i weights_y = _mm_shuffle_epi8(weights, y_select);
   __m128i scaled_bottom_left_y = _mm_shuffle_epi8(scaled_bottom_left, y_select);
-  write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                 scaled_bottom_left_y, scaled_bottom_left_y,
-                                 round);
+  write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y, &weights_y,
+                                 &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                 &round);
   dst += stride;
   y_select = _mm_set1_epi32(0x03020302);
   weights_y = _mm_shuffle_epi8(weights, y_select);
   scaled_bottom_left_y = _mm_shuffle_epi8(scaled_bottom_left, y_select);
-  write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                 scaled_bottom_left_y, scaled_bottom_left_y,
-                                 round);
+  write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y, &weights_y,
+                                 &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                 &round);
   dst += stride;
   y_select = _mm_set1_epi32(0x05040504);
   weights_y = _mm_shuffle_epi8(weights, y_select);
   scaled_bottom_left_y = _mm_shuffle_epi8(scaled_bottom_left, y_select);
-  write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                 scaled_bottom_left_y, scaled_bottom_left_y,
-                                 round);
+  write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y, &weights_y,
+                                 &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                 &round);
   dst += stride;
   y_select = _mm_set1_epi32(0x07060706);
   weights_y = _mm_shuffle_epi8(weights, y_select);
   scaled_bottom_left_y = _mm_shuffle_epi8(scaled_bottom_left, y_select);
-  write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                 scaled_bottom_left_y, scaled_bottom_left_y,
-                                 round);
+  write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y, &weights_y,
+                                 &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                 &round);
 }
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 
@@ -1463,9 +1463,9 @@ void aom_smooth_v_predictor_16x8_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left, y_select);
-    write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -1496,9 +1496,9 @@ void aom_smooth_v_predictor_16x16_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights_lo, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left_lo, y_select);
-    write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1506,9 +1506,9 @@ void aom_smooth_v_predictor_16x16_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights_hi, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left_hi, y_select);
-    write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -1548,9 +1548,9 @@ void aom_smooth_v_predictor_16x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights1, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left1, y_select);
-    write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1558,9 +1558,9 @@ void aom_smooth_v_predictor_16x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights2, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left2, y_select);
-    write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1568,9 +1568,9 @@ void aom_smooth_v_predictor_16x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights3, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left3, y_select);
-    write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1578,9 +1578,9 @@ void aom_smooth_v_predictor_16x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights4, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left4, y_select);
-    write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -1614,9 +1614,9 @@ void aom_smooth_v_predictor_16x64_ssse3(
       const __m128i weights_y = _mm_shuffle_epi8(weights_lo, y_select);
       const __m128i scaled_bottom_left_y =
           _mm_shuffle_epi8(scaled_bottom_left_lo, y_select);
-      write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
+      write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
       dst += stride;
     }
     for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1624,9 +1624,9 @@ void aom_smooth_v_predictor_16x64_ssse3(
       const __m128i weights_y = _mm_shuffle_epi8(weights_hi, y_select);
       const __m128i scaled_bottom_left_y =
           _mm_shuffle_epi8(scaled_bottom_left_hi, y_select);
-      write_smooth_directional_sum16(dst, top_lo, top_hi, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
+      write_smooth_directional_sum16(dst, &top_lo, &top_hi, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
       dst += stride;
     }
   }
@@ -1655,12 +1655,12 @@ void aom_smooth_v_predictor_32x8_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -1694,12 +1694,12 @@ void aom_smooth_v_predictor_32x16_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights1, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left1, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1707,12 +1707,12 @@ void aom_smooth_v_predictor_32x16_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights2, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left2, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -1754,12 +1754,12 @@ void aom_smooth_v_predictor_32x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights1, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left1, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1767,12 +1767,12 @@ void aom_smooth_v_predictor_32x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights2, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left2, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1780,12 +1780,12 @@ void aom_smooth_v_predictor_32x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights3, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left3, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1793,12 +1793,12 @@ void aom_smooth_v_predictor_32x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights4, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left4, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -1834,12 +1834,12 @@ void aom_smooth_v_predictor_32x64_ssse3(
       const __m128i weights_y = _mm_shuffle_epi8(weights_lo, y_select);
       const __m128i scaled_bottom_left_y =
           _mm_shuffle_epi8(scaled_bottom_left_lo, y_select);
-      write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
+      write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                     &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
       dst += stride;
     }
     for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1847,12 +1847,12 @@ void aom_smooth_v_predictor_32x64_ssse3(
       const __m128i weights_y = _mm_shuffle_epi8(weights_hi, y_select);
       const __m128i scaled_bottom_left_y =
           _mm_shuffle_epi8(scaled_bottom_left_hi, y_select);
-      write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
+      write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                     &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
       dst += stride;
     }
   }
@@ -1894,18 +1894,18 @@ void aom_smooth_v_predictor_64x16_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights1, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left1, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1913,18 +1913,18 @@ void aom_smooth_v_predictor_64x16_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights2, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left2, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -1974,18 +1974,18 @@ void aom_smooth_v_predictor_64x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights1, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left1, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -1993,18 +1993,18 @@ void aom_smooth_v_predictor_64x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights2, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left2, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -2012,18 +2012,18 @@ void aom_smooth_v_predictor_64x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights3, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left3, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -2031,18 +2031,18 @@ void aom_smooth_v_predictor_64x32_ssse3(
     const __m128i weights_y = _mm_shuffle_epi8(weights4, y_select);
     const __m128i scaled_bottom_left_y =
         _mm_shuffle_epi8(scaled_bottom_left4, y_select);
-    write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
-    write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                   scaled_bottom_left_y, scaled_bottom_left_y,
-                                   round);
+    write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                   &scaled_bottom_left_y, &scaled_bottom_left_y,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
+    write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                   &weights_y, &scaled_bottom_left_y,
+                                   &scaled_bottom_left_y, &round);
     dst += stride;
   }
 }
@@ -2083,18 +2083,18 @@ void aom_smooth_v_predictor_64x64_ssse3(
       const __m128i weights_y = _mm_shuffle_epi8(weights_lo, y_select);
       const __m128i scaled_bottom_left_y =
           _mm_shuffle_epi8(scaled_bottom_left_lo, y_select);
-      write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
+      write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                     &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
       dst += stride;
     }
     for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
@@ -2102,18 +2102,18 @@ void aom_smooth_v_predictor_64x64_ssse3(
       const __m128i weights_y = _mm_shuffle_epi8(weights_hi, y_select);
       const __m128i scaled_bottom_left_y =
           _mm_shuffle_epi8(scaled_bottom_left_hi, y_select);
-      write_smooth_directional_sum16(dst, top1, top2, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 16, top3, top4, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 32, top5, top6, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
-      write_smooth_directional_sum16(dst + 48, top7, top8, weights_y, weights_y,
-                                     scaled_bottom_left_y, scaled_bottom_left_y,
-                                     round);
+      write_smooth_directional_sum16(dst, &top1, &top2, &weights_y, &weights_y,
+                                     &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 16, &top3, &top4, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 32, &top5, &top6, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
+      write_smooth_directional_sum16(dst + 48, &top7, &top8, &weights_y,
+                                     &weights_y, &scaled_bottom_left_y,
+                                     &scaled_bottom_left_y, &round);
       dst += stride;
     }
   }
@@ -2437,23 +2437,27 @@ void aom_smooth_h_predictor_16x4_ssse3(
   const __m128i round = _mm_set1_epi16(1 << (SMOOTH_WEIGHT_LOG2_SCALE - 1));
   __m128i y_mask = _mm_set1_epi32(0x01000100);
   __m128i left_y = _mm_shuffle_epi8(left, y_mask);
-  write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                 scaled_top_right1, scaled_top_right2, round);
+  write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                 &scaled_top_right1, &scaled_top_right2,
+                                 &round);
   dst += stride;
   y_mask = _mm_set1_epi32(0x03020302);
   left_y = _mm_shuffle_epi8(left, y_mask);
-  write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                 scaled_top_right1, scaled_top_right2, round);
+  write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                 &scaled_top_right1, &scaled_top_right2,
+                                 &round);
   dst += stride;
   y_mask = _mm_set1_epi32(0x05040504);
   left_y = _mm_shuffle_epi8(left, y_mask);
-  write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                 scaled_top_right1, scaled_top_right2, round);
+  write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                 &scaled_top_right1, &scaled_top_right2,
+                                 &round);
   dst += stride;
   y_mask = _mm_set1_epi32(0x07060706);
   left_y = _mm_shuffle_epi8(left, y_mask);
-  write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                 scaled_top_right1, scaled_top_right2, round);
+  write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                 &scaled_top_right1, &scaled_top_right2,
+                                 &round);
 }
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 
@@ -2477,8 +2481,9 @@ void aom_smooth_h_predictor_16x8_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
     dst += stride;
   }
 }
@@ -2503,16 +2508,18 @@ void aom_smooth_h_predictor_16x16_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
     dst += stride;
   }
   left = cvtepu8_epi16(LoadLo8(left_column + 8));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
     dst += stride;
   }
 }
@@ -2537,32 +2544,36 @@ void aom_smooth_h_predictor_16x32_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
     dst += stride;
   }
   left = cvtepu8_epi16(LoadLo8(left_column + 8));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
     dst += stride;
   }
   left = cvtepu8_epi16(LoadLo8(left_column + 16));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
     dst += stride;
   }
   left = cvtepu8_epi16(LoadLo8(left_column + 24));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
     dst += stride;
   }
 }
@@ -2589,9 +2600,9 @@ void aom_smooth_h_predictor_16x64_ssse3(
     for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
       const __m128i y_select = _mm_set1_epi32(y_mask);
       const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-      write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                     scaled_top_right1, scaled_top_right2,
-                                     round);
+      write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1,
+                                     &weights2, &scaled_top_right1,
+                                     &scaled_top_right2, &round);
       dst += stride;
     }
   }
@@ -2626,10 +2637,12 @@ void aom_smooth_h_predictor_32x8_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
     dst += stride;
   }
 }
@@ -2664,10 +2677,12 @@ void aom_smooth_h_predictor_32x16_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left1, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
     dst += stride;
   }
   const __m128i left2 =
@@ -2675,10 +2690,12 @@ void aom_smooth_h_predictor_32x16_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left2, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
     dst += stride;
   }
 }
@@ -2712,40 +2729,48 @@ void aom_smooth_h_predictor_32x32_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
     dst += stride;
   }
   left = cvtepu8_epi16(LoadLo8(left_column + 8));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
     dst += stride;
   }
   left = cvtepu8_epi16(LoadLo8(left_column + 16));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
     dst += stride;
   }
   left = cvtepu8_epi16(LoadLo8(left_column + 24));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
     dst += stride;
   }
 }
@@ -2780,12 +2805,12 @@ void aom_smooth_h_predictor_32x64_ssse3(
     for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
       const __m128i y_select = _mm_set1_epi32(y_mask);
       const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-      write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                     scaled_top_right1, scaled_top_right2,
-                                     round);
-      write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3,
-                                     weights4, scaled_top_right3,
-                                     scaled_top_right4, round);
+      write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1,
+                                     &weights2, &scaled_top_right1,
+                                     &scaled_top_right2, &round);
+      write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                     &weights4, &scaled_top_right3,
+                                     &scaled_top_right4, &round);
       dst += stride;
     }
   }
@@ -2839,28 +2864,36 @@ void aom_smooth_h_predictor_64x16_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left1, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
-    write_smooth_directional_sum16(dst + 32, left_y, left_y, weights5, weights6,
-                                   scaled_top_right5, scaled_top_right6, round);
-    write_smooth_directional_sum16(dst + 48, left_y, left_y, weights7, weights8,
-                                   scaled_top_right7, scaled_top_right8, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
+    write_smooth_directional_sum16(dst + 32, &left_y, &left_y, &weights5,
+                                   &weights6, &scaled_top_right5,
+                                   &scaled_top_right6, &round);
+    write_smooth_directional_sum16(dst + 48, &left_y, &left_y, &weights7,
+                                   &weights8, &scaled_top_right7,
+                                   &scaled_top_right8, &round);
     dst += stride;
   }
   const __m128i left2 = cvtepu8_epi16(LoadLo8(left_column + 8));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     __m128i y_select = _mm_set1_epi32(y_mask);
     __m128i left_y = _mm_shuffle_epi8(left2, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
-    write_smooth_directional_sum16(dst + 32, left_y, left_y, weights5, weights6,
-                                   scaled_top_right5, scaled_top_right6, round);
-    write_smooth_directional_sum16(dst + 48, left_y, left_y, weights7, weights8,
-                                   scaled_top_right7, scaled_top_right8, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
+    write_smooth_directional_sum16(dst + 32, &left_y, &left_y, &weights5,
+                                   &weights6, &scaled_top_right5,
+                                   &scaled_top_right6, &round);
+    write_smooth_directional_sum16(dst + 48, &left_y, &left_y, &weights7,
+                                   &weights8, &scaled_top_right7,
+                                   &scaled_top_right8, &round);
     dst += stride;
   }
 }
@@ -2913,56 +2946,72 @@ void aom_smooth_h_predictor_64x32_ssse3(
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left1, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
-    write_smooth_directional_sum16(dst + 32, left_y, left_y, weights5, weights6,
-                                   scaled_top_right5, scaled_top_right6, round);
-    write_smooth_directional_sum16(dst + 48, left_y, left_y, weights7, weights8,
-                                   scaled_top_right7, scaled_top_right8, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
+    write_smooth_directional_sum16(dst + 32, &left_y, &left_y, &weights5,
+                                   &weights6, &scaled_top_right5,
+                                   &scaled_top_right6, &round);
+    write_smooth_directional_sum16(dst + 48, &left_y, &left_y, &weights7,
+                                   &weights8, &scaled_top_right7,
+                                   &scaled_top_right8, &round);
     dst += stride;
   }
   const __m128i left2 = cvtepu8_epi16(LoadLo8(left_column + 8));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left2, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
-    write_smooth_directional_sum16(dst + 32, left_y, left_y, weights5, weights6,
-                                   scaled_top_right5, scaled_top_right6, round);
-    write_smooth_directional_sum16(dst + 48, left_y, left_y, weights7, weights8,
-                                   scaled_top_right7, scaled_top_right8, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
+    write_smooth_directional_sum16(dst + 32, &left_y, &left_y, &weights5,
+                                   &weights6, &scaled_top_right5,
+                                   &scaled_top_right6, &round);
+    write_smooth_directional_sum16(dst + 48, &left_y, &left_y, &weights7,
+                                   &weights8, &scaled_top_right7,
+                                   &scaled_top_right8, &round);
     dst += stride;
   }
   const __m128i left3 = cvtepu8_epi16(LoadLo8(left_column + 16));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left3, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
-    write_smooth_directional_sum16(dst + 32, left_y, left_y, weights5, weights6,
-                                   scaled_top_right5, scaled_top_right6, round);
-    write_smooth_directional_sum16(dst + 48, left_y, left_y, weights7, weights8,
-                                   scaled_top_right7, scaled_top_right8, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
+    write_smooth_directional_sum16(dst + 32, &left_y, &left_y, &weights5,
+                                   &weights6, &scaled_top_right5,
+                                   &scaled_top_right6, &round);
+    write_smooth_directional_sum16(dst + 48, &left_y, &left_y, &weights7,
+                                   &weights8, &scaled_top_right7,
+                                   &scaled_top_right8, &round);
     dst += stride;
   }
   const __m128i left4 = cvtepu8_epi16(LoadLo8(left_column + 24));
   for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
     const __m128i y_select = _mm_set1_epi32(y_mask);
     const __m128i left_y = _mm_shuffle_epi8(left4, y_select);
-    write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                   scaled_top_right1, scaled_top_right2, round);
-    write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3, weights4,
-                                   scaled_top_right3, scaled_top_right4, round);
-    write_smooth_directional_sum16(dst + 32, left_y, left_y, weights5, weights6,
-                                   scaled_top_right5, scaled_top_right6, round);
-    write_smooth_directional_sum16(dst + 48, left_y, left_y, weights7, weights8,
-                                   scaled_top_right7, scaled_top_right8, round);
+    write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1, &weights2,
+                                   &scaled_top_right1, &scaled_top_right2,
+                                   &round);
+    write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                   &weights4, &scaled_top_right3,
+                                   &scaled_top_right4, &round);
+    write_smooth_directional_sum16(dst + 32, &left_y, &left_y, &weights5,
+                                   &weights6, &scaled_top_right5,
+                                   &scaled_top_right6, &round);
+    write_smooth_directional_sum16(dst + 48, &left_y, &left_y, &weights7,
+                                   &weights8, &scaled_top_right7,
+                                   &scaled_top_right8, &round);
     dst += stride;
   }
 }
@@ -3015,18 +3064,18 @@ void aom_smooth_h_predictor_64x64_ssse3(
     for (int y_mask = 0x01000100; y_mask < 0x0F0E0F0F; y_mask += 0x02020202) {
       const __m128i y_select = _mm_set1_epi32(y_mask);
       const __m128i left_y = _mm_shuffle_epi8(left, y_select);
-      write_smooth_directional_sum16(dst, left_y, left_y, weights1, weights2,
-                                     scaled_top_right1, scaled_top_right2,
-                                     round);
-      write_smooth_directional_sum16(dst + 16, left_y, left_y, weights3,
-                                     weights4, scaled_top_right3,
-                                     scaled_top_right4, round);
-      write_smooth_directional_sum16(dst + 32, left_y, left_y, weights5,
-                                     weights6, scaled_top_right5,
-                                     scaled_top_right6, round);
-      write_smooth_directional_sum16(dst + 48, left_y, left_y, weights7,
-                                     weights8, scaled_top_right7,
-                                     scaled_top_right8, round);
+      write_smooth_directional_sum16(dst, &left_y, &left_y, &weights1,
+                                     &weights2, &scaled_top_right1,
+                                     &scaled_top_right2, &round);
+      write_smooth_directional_sum16(dst + 16, &left_y, &left_y, &weights3,
+                                     &weights4, &scaled_top_right3,
+                                     &scaled_top_right4, &round);
+      write_smooth_directional_sum16(dst + 32, &left_y, &left_y, &weights5,
+                                     &weights6, &scaled_top_right5,
+                                     &scaled_top_right6, &round);
+      write_smooth_directional_sum16(dst + 48, &left_y, &left_y, &weights7,
+                                     &weights8, &scaled_top_right7,
+                                     &scaled_top_right8, &round);
       dst += stride;
     }
   }

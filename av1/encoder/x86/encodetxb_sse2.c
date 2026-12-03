@@ -20,13 +20,12 @@
 
 // Compute min((sum + 1) >> 1, 4) + pos_to_offset using avg(sum, 0) = (sum +
 // 1) >> 1 for 5 neighbor levels clamped to [0, 3] (sum <= 15).
-static inline __m128i finish_nz_ctx_sse2(const __m128i sum,
-                                         const __m128i const_4,
-                                         const __m128i zero,
-                                         const __m128i pos_to_offset) {
-  __m128i count = _mm_avg_epu8(sum, zero);
-  count = _mm_min_epu8(count, const_4);
-  return _mm_add_epi8(count, pos_to_offset);
+static AOM_FORCE_INLINE __m128i
+finish_nz_ctx_sse2(const __m128i *sum, const __m128i *const_4,
+                   const __m128i *zero, const __m128i *pos_to_offset) {
+  __m128i count = _mm_avg_epu8(*sum, *zero);
+  count = _mm_min_epu8(count, *const_4);
+  return _mm_add_epi8(count, *pos_to_offset);
 }
 
 // 4-high rectangular 2D blocks (TX_8X4, TX_16X4): pack 4 columns per XMM and
@@ -74,7 +73,7 @@ static inline void get_4_nz_map_contexts_2d(const uint8_t *const levels,
     __m128i sum = _mm_add_epi8(_mm_srli_epi32(cur_p, 8), nxt1_p);
     sum = _mm_add_epi8(sum, nxt2_c);
     _mm_store_si128((__m128i *)cc,
-                    finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset));
+                    finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_to_offset));
 
     pos_to_offset = pos_large;
     cur = nxt_c;
@@ -138,8 +137,8 @@ static inline void get_4_nz_map_contexts_hv(const uint8_t *const levels,
       sum = _mm_add_epi8(sum, sh2);
       sum = _mm_add_epi8(sum, sh3);
       sum = _mm_add_epi8(sum, nxt);
-      _mm_store_si128((__m128i *)cc,
-                      finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset));
+      _mm_store_si128((__m128i *)cc, finish_nz_ctx_sse2(&sum, &const_4, &zero,
+                                                        &pos_to_offset));
       pos_to_offset = pos_large;
       cur = nxt;
       lv += 4 * stride;
@@ -170,8 +169,8 @@ static inline void get_4_nz_map_contexts_hv(const uint8_t *const levels,
       const __m128i p = _mm_add_epi8(cur, _mm_srli_epi32(cur, 8));
       const __m128i q = _mm_add_epi8(p, _mm_srli_epi32(p, 16));
       const __m128i sum = _mm_add_epi8(_mm_srli_epi32(q, 8), sh1);
-      _mm_store_si128((__m128i *)cc,
-                      finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset));
+      _mm_store_si128((__m128i *)cc, finish_nz_ctx_sse2(&sum, &const_4, &zero,
+                                                        &pos_to_offset));
       cur = nxt;
       lv += 4 * stride;
       cc += 16;
@@ -234,7 +233,7 @@ static inline void get_8_coeff_contexts_2d(const uint8_t *const levels,
     __m128i sum = _mm_add_epi8(_mm_srli_epi64(p01, 8), p12);
     sum = _mm_add_epi8(sum, c23);
     _mm_store_si128((__m128i *)cc,
-                    finish_nz_ctx_sse2(sum, const_4, zero, pos0));
+                    finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos0));
 
     pos0 = pos1;
     pos1 = pos2;
@@ -289,8 +288,8 @@ static inline void get_8_coeff_contexts_hv(const uint8_t *const levels,
           _mm_shuffle_ps(_mm_castsi128_ps(s01), _mm_castsi128_ps(s23), 0x4e));
       __m128i sum = _mm_add_epi8(_mm_srli_epi64(c01, 8), mid);
       sum = _mm_add_epi8(sum, s23);
-      _mm_store_si128((__m128i *)cc,
-                      finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset));
+      _mm_store_si128((__m128i *)cc, finish_nz_ctx_sse2(&sum, &const_4, &zero,
+                                                        &pos_to_offset));
       pos_to_offset = pos_large;
       c01 = c23;
       c23 = c45;
@@ -320,8 +319,8 @@ static inline void get_8_coeff_contexts_hv(const uint8_t *const levels,
       const __m128i p = _mm_add_epi8(c01, _mm_srli_epi64(c01, 8));
       const __m128i q = _mm_add_epi8(p, _mm_srli_epi64(p, 16));
       const __m128i sum = _mm_add_epi8(_mm_srli_epi64(q, 8), c12);
-      _mm_store_si128((__m128i *)cc,
-                      finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset));
+      _mm_store_si128((__m128i *)cc, finish_nz_ctx_sse2(&sum, &const_4, &zero,
+                                                        &pos_to_offset));
       c01 = c23;
       lv += 2 * stride;
       cc += 16;
@@ -445,7 +444,7 @@ static inline void run_2d_band16_sse2(const uint8_t *const lv_band,
     __m128i sum = _mm_add_epi8(p0_s1, p1);
     sum = _mm_add_epi8(sum, cl2);
     _mm_store_si128((__m128i *)cc,
-                    finish_nz_ctx_sse2(sum, const_4, zero, pos0));
+                    finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos0));
 
     __m128i p2, p2_s1;
     if (zero_tail) {
@@ -552,7 +551,7 @@ static inline void get_32h_coeff_contexts_ver(const uint8_t *const levels,
       const __m128i sum = _mm_add_epi8(
           _mm_add_epi8(_mm_add_epi8(m1, m2), _mm_add_epi8(m3, m4)), nxt);
       _mm_store_si128((__m128i *)cc,
-                      finish_nz_ctx_sse2(sum, const_4, zero, pos_lo));
+                      finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_lo));
       lv += stride;
       cc += 32;
     } while (--col != 0);
@@ -574,7 +573,7 @@ static inline void get_32h_coeff_contexts_ver(const uint8_t *const levels,
       const __m128i sum_lo = _mm_add_epi8(
           _mm_add_epi8(_mm_add_epi8(m1, m2), _mm_add_epi8(m3, m4)), nxt_lo);
       _mm_store_si128((__m128i *)cc,
-                      finish_nz_ctx_sse2(sum_lo, const_4, zero, pos_lo));
+                      finish_nz_ctx_sse2(&sum_lo, &const_4, &zero, &pos_lo));
 
       // Band 1 is followed by TX_PAD_HOR zeros, so shift prefix sums suffice.
       const __m128i nxt_hi = _mm_min_epu8(
@@ -583,7 +582,7 @@ static inline void get_32h_coeff_contexts_ver(const uint8_t *const levels,
       const __m128i q = _mm_add_epi8(p, _mm_srli_si128(p, 2));
       const __m128i sum_hi = _mm_add_epi8(_mm_srli_si128(q, 1), nxt_hi);
       _mm_store_si128((__m128i *)(cc + 16),
-                      finish_nz_ctx_sse2(sum_hi, const_4, zero, pos_hi));
+                      finish_nz_ctx_sse2(&sum_hi, &const_4, &zero, &pos_hi));
       cur_hi = nxt_hi;
       lv += stride;
       cc += 32;
@@ -628,7 +627,7 @@ static inline void get_16n_coeff_contexts_ver(const uint8_t *const levels,
     const __m128i q = _mm_add_epi8(p, _mm_srli_si128(p, 2));
     const __m128i sum = _mm_add_epi8(_mm_srli_si128(q, 1), nxt);
     _mm_store_si128((__m128i *)cc,
-                    finish_nz_ctx_sse2(sum, const_4, zero, pos_lo));
+                    finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_lo));
     cur = nxt;
     lv += stride;
     cc += 16;
@@ -668,7 +667,7 @@ static inline void get_16n_hor_band_sse2(const uint8_t *const lv_b,
     __m128i sum = _mm_add_epi8(l0, p12);
     sum = _mm_add_epi8(sum, p34);
     _mm_store_si128((__m128i *)cc,
-                    finish_nz_ctx_sse2(sum, const_4, zero, pos0));
+                    finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos0));
     pos0 = pos1;
     pos1 = pos2;
     c3 = c4;
@@ -722,7 +721,7 @@ static inline void get_4x4_2d_sse2(const uint8_t *const levels,
   sum = _mm_add_epi8(sum, _mm_srli_si128(cur, 8));
 
   _mm_store_si128((__m128i *)coeff_contexts,
-                  finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset));
+                  finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_to_offset));
   coeff_contexts[0] = 0;
 }
 
@@ -750,7 +749,7 @@ static inline void get_8x8_2d_sse2(const uint8_t *const levels,
   __m128i sum = _mm_add_epi8(_mm_srli_epi64(p01, 8), p12);
   sum = _mm_add_epi8(sum, c23);
   _mm_store_si128((__m128i *)coeff_contexts,
-                  finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset_0));
+                  finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_to_offset_0));
 
   // default_scan_8x8 enters columns 2, 4, 6 at scan indices 5, 14, 27.
   if (last_idx > 5) {
@@ -764,8 +763,9 @@ static inline void get_8x8_2d_sse2(const uint8_t *const levels,
 
     sum = _mm_add_epi8(_mm_srli_epi64(p23, 8), p34);
     sum = _mm_add_epi8(sum, c45);
-    _mm_store_si128((__m128i *)(coeff_contexts + 16),
-                    finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset_1));
+    _mm_store_si128(
+        (__m128i *)(coeff_contexts + 16),
+        finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_to_offset_1));
 
     if (last_idx > 14) {
       const __m128i pos_to_offset_2 = _mm_set1_epi8(21);
@@ -777,14 +777,15 @@ static inline void get_8x8_2d_sse2(const uint8_t *const levels,
 
       sum = _mm_add_epi8(_mm_srli_epi64(p45, 8), p56);
       sum = _mm_add_epi8(sum, c67);
-      _mm_store_si128((__m128i *)(coeff_contexts + 32),
-                      finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset_2));
+      _mm_store_si128(
+          (__m128i *)(coeff_contexts + 32),
+          finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_to_offset_2));
 
       if (last_idx > 27) {
         sum = _mm_add_epi8(_mm_srli_epi64(p67, 8), _mm_srli_si128(p67, 8));
         _mm_store_si128(
             (__m128i *)(coeff_contexts + 48),
-            finish_nz_ctx_sse2(sum, const_4, zero, pos_to_offset_2));
+            finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos_to_offset_2));
       }
     }
   }
@@ -835,7 +836,8 @@ static inline void get_16x16_2d_sse2(const uint8_t *const levels,
     const __m128i p2 = _mm_add_epi8(c2, _mm_srli_si128(c2, 1));
     __m128i sum = _mm_add_epi8(_mm_srli_si128(p0, 1), p1);
     sum = _mm_add_epi8(sum, c2);
-    _mm_store_si128((__m128i *)cc, finish_nz_ctx_sse2(sum, const_4, zero, pos));
+    _mm_store_si128((__m128i *)cc,
+                    finish_nz_ctx_sse2(&sum, &const_4, &zero, &pos));
     pos = _mm_or_si128(_mm_srli_si128(pos, 1), top_21);
     p0 = p1;
     p1 = p2;
