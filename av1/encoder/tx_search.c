@@ -17,10 +17,13 @@
 #include <string.h>
 
 #include "config/aom_config.h"
+#include "config/aom_dsp_rtcd.h"
 #include "config/av1_rtcd.h"
 
 #include "aom_dsp/aom_dsp_common.h"
+#include "aom_dsp/variance.h"
 #include "aom_ports/mem.h"
+
 #include "av1/common/cfl.h"
 #include "av1/common/common_data.h"
 #include "av1/common/reconintra.h"
@@ -152,9 +155,9 @@ int64_t av1_pixel_diff_dist(const MACROBLOCK *x, int plane, int blk_row,
   int visible_rows, visible_cols;
   const int txb_cols = block_size_wide[tx_bsize];
   const int txb_rows = block_size_high[tx_bsize];
-  get_visible_dimensions(x, plane, plane_bsize, blk_col, blk_row, txb_cols,
-                         txb_rows, /*clip_dims=*/true, &visible_cols,
-                         &visible_rows);
+  const int is_border = get_visible_dimensions(
+      x, plane, plane_bsize, blk_col, blk_row, txb_cols, txb_rows,
+      /*clip_dims=*/true, &visible_cols, &visible_rows);
 
   uint64_t sse = 0;
   if (visible_cols > 0 && visible_rows > 0) {
@@ -164,8 +167,13 @@ int64_t av1_pixel_diff_dist(const MACROBLOCK *x, int plane, int blk_row,
     diff += ((blk_row * diff_stride + blk_col) << MI_SIZE_LOG2);
     sse = aom_sum_squares_2d_i16(diff, diff_stride, visible_cols, visible_rows);
     if (block_mse_q8 != NULL) {
-      *block_mse_q8 =
-          (unsigned int)((256 * sse) / (visible_cols * visible_rows));
+      if (LIKELY(!is_border)) {
+        *block_mse_q8 =
+            (unsigned int)((sse << 8) >> num_pels_log2_lookup[tx_bsize]);
+      } else {
+        *block_mse_q8 =
+            (unsigned int)((256 * sse) / (visible_cols * visible_rows));
+      }
     }
   } else {
     if (block_mse_q8 != NULL) *block_mse_q8 = 0;
@@ -1154,6 +1162,7 @@ static inline void recon_intra(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
   }
 }
 
+#if CONFIG_AV1_HIGHBITDEPTH
 // Compute the pixel domain distortion from src and dst on all visible 4x4s in
 // the transform block.
 static unsigned pixel_dist(const AV1_COMP *const cpi, const MACROBLOCK *x,
@@ -1178,55 +1187,242 @@ static unsigned pixel_dist(const AV1_COMP *const cpi, const MACROBLOCK *x,
 
   return sse;
 }
+#endif  // CONFIG_AV1_HIGHBITDEPTH
 
-static inline int64_t dist_block_px_domain(const AV1_COMP *cpi, MACROBLOCK *x,
-                                           int plane, BLOCK_SIZE plane_bsize,
-                                           int block, int blk_row, int blk_col,
-                                           TX_SIZE tx_size) {
-  MACROBLOCKD *const xd = &x->e_mbd;
-  const struct macroblock_plane *const p = &x->plane[plane];
-  const uint16_t eob = p->eobs[block];
-  const BLOCK_SIZE tx_bsize = txsize_to_bsize[tx_size];
+/*!\cond */
+typedef struct {
+  int block;
+  int blk_row;
+  int blk_col;
+  int plane;
+  BLOCK_SIZE plane_bsize;
+  TX_SIZE tx_size;
+  TX_TYPE tx_type;
+} TxBlkArgs;
+/*!\endcond */
+
+// Compute SSE for a full unclipped 8-bit transform block. Uses aom_sse() when
+// non-x86 (NEON or generic C) or static >=SSE4.1/AVX2 is built (avoiding
+// variance sum work and cpi dependency), and fn_ptr.vf otherwise so x86 SSE2
+// runtime-detect stays on SSE2 SIMD.
+static AOM_FORCE_INLINE int64_t
+lbd_block_sse(const AV1_COMP *cpi, const uint8_t *src, int src_stride,
+              const uint8_t *dst, int dst_stride, BLOCK_SIZE tx_bsize) {
+#if !HAVE_SSE2 || (!CONFIG_RUNTIME_CPU_DETECT && HAVE_SSE4_1)
+  (void)cpi;
   const int bsw = block_size_wide[tx_bsize];
   const int bsh = block_size_high[tx_bsize];
-  const int src_stride = x->plane[plane].src.stride;
-  const int dst_stride = xd->plane[plane].dst.stride;
-  // Scale the transform block index to pixel unit.
-  const int src_idx = (blk_row * src_stride + blk_col) << MI_SIZE_LOG2;
-  const int dst_idx = (blk_row * dst_stride + blk_col) << MI_SIZE_LOG2;
-  const uint8_t *src = &x->plane[plane].src.buf[src_idx];
-  const uint8_t *dst = &xd->plane[plane].dst.buf[dst_idx];
-  const tran_low_t *dqcoeff = p->dqcoeff + BLOCK_OFFSET(block);
-
+  return aom_sse(src, src_stride, dst, dst_stride, bsw, bsh);
+#else
   assert(cpi != NULL);
-  assert(tx_size_wide_log2[0] == tx_size_high_log2[0]);
+  assert(cpi->ppi->fn_ptr[tx_bsize].vf != NULL);
+  uint32_t sse;
+  cpi->ppi->fn_ptr[tx_bsize].vf(src, src_stride, dst, dst_stride, &sse);
+  return (int64_t)sse;
+#endif
+}
 
-  uint8_t *recon;
-  DECLARE_ALIGNED(16, uint16_t, recon16[MAX_TX_SQUARE]);
+static inline int64_t pixel_dist_lbd_maybe_border(
+    const AV1_COMP *cpi, const MACROBLOCK *x, int plane, const uint8_t *src,
+    int src_stride, const uint8_t *dst, int dst_stride, BLOCK_SIZE tx_bsize,
+    int bsw, int bsh, int blk_row, int blk_col, BLOCK_SIZE plane_bsize) {
+  if (x->pix_to_bottom_edge >= 0 && x->pix_to_right_edge >= 0) {
+    return 16 * lbd_block_sse(cpi, src, src_stride, dst, dst_stride, tx_bsize);
+  }
+  int visible_cols, visible_rows;
+  get_visible_dimensions(x, plane, plane_bsize, blk_col, blk_row, bsw, bsh,
+                         /*clip_dims=*/true, &visible_cols, &visible_rows);
+  if (visible_rows == 0 || visible_cols == 0) return 0;
+  if (visible_rows == bsh && visible_cols == bsw) {
+    return 16 * lbd_block_sse(cpi, src, src_stride, dst, dst_stride, tx_bsize);
+  }
+  const int64_t sse =
+      (((visible_rows | visible_cols) & 3) == 0)
+          ? aom_sse(src, src_stride, dst, dst_stride, visible_cols,
+                    visible_rows)
+          : (int64_t)aom_sse_odd_size(src, src_stride, dst, dst_stride,
+                                      visible_cols, visible_rows);
+  return 16 * sse;
+}
 
 #if CONFIG_AV1_HIGHBITDEPTH
-  if (is_cur_buf_hbd(xd)) {
-    recon = CONVERT_TO_BYTEPTR(recon16);
-    aom_highbd_convolve_copy(CONVERT_TO_SHORTPTR(dst), dst_stride,
-                             CONVERT_TO_SHORTPTR(recon), MAX_TX_SIZE, bsw, bsh);
-  } else {
-    recon = (uint8_t *)recon16;
-    aom_convolve_copy(dst, dst_stride, recon, MAX_TX_SIZE, bsw, bsh);
-  }
-#else
-  recon = (uint8_t *)recon16;
-  aom_convolve_copy(dst, dst_stride, recon, MAX_TX_SIZE, bsw, bsh);
-#endif
+// Marked AOM_NOINLINE so HBD recon16[64*64] stack allocation stays off the
+// 8-bit hot path.
+static AOM_NOINLINE int64_t dist_block_px_domain_hbd(const AV1_COMP *cpi,
+                                                     MACROBLOCK *x,
+                                                     const TxBlkArgs *args) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const struct macroblock_plane *const p = &x->plane[args->plane];
+  const uint16_t eob = p->eobs[args->block];
+  const BLOCK_SIZE tx_bsize = txsize_to_bsize[args->tx_size];
+  const int bsw = block_size_wide[tx_bsize];
+  const int bsh = block_size_high[tx_bsize];
+  const int src_stride = p->src.stride;
+  const int dst_stride = xd->plane[args->plane].dst.stride;
+  // Scale the transform block index to pixel unit.
+  const int src_idx = (args->blk_row * src_stride + args->blk_col)
+                      << MI_SIZE_LOG2;
+  const int dst_idx = (args->blk_row * dst_stride + args->blk_col)
+                      << MI_SIZE_LOG2;
+  const uint8_t *src = &p->src.buf[src_idx];
+  const uint8_t *dst = &xd->plane[args->plane].dst.buf[dst_idx];
+  const tran_low_t *dqcoeff = p->dqcoeff + BLOCK_OFFSET(args->block);
 
-  const PLANE_TYPE plane_type = get_plane_type(plane);
-  TX_TYPE tx_type = av1_get_tx_type(xd, plane_type, blk_row, blk_col, tx_size,
-                                    cpi->common.features.reduced_tx_set_used);
-  av1_inverse_transform_block(xd, dqcoeff, plane, tx_type, tx_size, recon,
-                              MAX_TX_SIZE, eob,
+  DECLARE_ALIGNED(16, uint16_t, recon16[MAX_TX_SQUARE]);
+  uint8_t *recon = CONVERT_TO_BYTEPTR(recon16);
+  aom_highbd_convolve_copy(CONVERT_TO_SHORTPTR(dst), dst_stride,
+                           CONVERT_TO_SHORTPTR(recon), MAX_TX_SIZE, bsw, bsh);
+  av1_inverse_transform_block(xd, dqcoeff, args->plane, args->tx_type,
+                              args->tx_size, recon, MAX_TX_SIZE, eob,
                               cpi->common.features.reduced_tx_set_used);
+  return 16 * (int64_t)pixel_dist(cpi, x, args->plane, src, src_stride, recon,
+                                  MAX_TX_SIZE, args->blk_row, args->blk_col,
+                                  args->plane_bsize, tx_bsize);
+}
+#endif  // CONFIG_AV1_HIGHBITDEPTH
 
-  return 16 * pixel_dist(cpi, x, plane, src, src_stride, recon, MAX_TX_SIZE,
-                         blk_row, blk_col, plane_bsize, tx_bsize);
+// Marked AOM_NOINLINE so recon[MAX_TX_SQUARE] and 32-byte stack realignment
+// stay off the fast LBD path.
+static AOM_NOINLINE int64_t dist_block_px_domain_lbd_cold(
+    const AV1_COMP *cpi, MACROBLOCK *x, const TxBlkArgs *args) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const struct macroblock_plane *const p = &x->plane[args->plane];
+  const BLOCK_SIZE tx_bsize = txsize_to_bsize[args->tx_size];
+  const int bsw = block_size_wide[tx_bsize];
+  const int bsh = block_size_high[tx_bsize];
+  const int src_stride = p->src.stride;
+  const int dst_stride = xd->plane[args->plane].dst.stride;
+  const uint8_t *src =
+      &p->src.buf[(args->blk_row * src_stride + args->blk_col) << MI_SIZE_LOG2];
+  const uint8_t *dst =
+      &xd->plane[args->plane]
+           .dst
+           .buf[(args->blk_row * dst_stride + args->blk_col) << MI_SIZE_LOG2];
+  DECLARE_ALIGNED(32, uint8_t, recon[MAX_TX_SQUARE]);
+  aom_convolve_copy(dst, dst_stride, recon, bsw, bsw, bsh);
+  av1_inverse_transform_block(xd, p->dqcoeff + BLOCK_OFFSET(args->block),
+                              args->plane, args->tx_type, args->tx_size, recon,
+                              bsw, p->eobs[args->block],
+                              cpi->common.features.reduced_tx_set_used);
+  return pixel_dist_lbd_maybe_border(
+      cpi, x, args->plane, src, src_stride, recon, bsw, tx_bsize, bsw, bsh,
+      args->blk_row, args->blk_col, args->plane_bsize);
+}
+
+// Marked AOM_NOINLINE so the HBD/LBD cold dispatch is not inlined at each
+// px-dist call site in search_tx_type().
+static AOM_NOINLINE int64_t dist_block_px_domain(const AV1_COMP *cpi,
+                                                 MACROBLOCK *x,
+                                                 const TxBlkArgs *args) {
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (is_cur_buf_hbd(&x->e_mbd)) {
+    return dist_block_px_domain_hbd(cpi, x, args);
+  }
+#endif
+  return dist_block_px_domain_lbd_cold(cpi, x, args);
+}
+
+static AOM_FORCE_INLINE void copy_lbd_block_tight(uint8_t *recon,
+                                                  const uint8_t *dst,
+                                                  int dst_stride, int bsw,
+                                                  int bsh) {
+  assert(bsh >= 4 && bsh <= 32 && (bsh & 3) == 0);
+  if (bsw == 4) {
+    do {
+      memcpy(recon + 0, dst + 0 * dst_stride, 4);
+      memcpy(recon + 4, dst + 1 * dst_stride, 4);
+      memcpy(recon + 8, dst + 2 * dst_stride, 4);
+      memcpy(recon + 12, dst + 3 * dst_stride, 4);
+      bsh -= 4;
+      if (bsh == 0) break;
+      recon += 16;
+      dst += 4 * dst_stride;
+    } while (1);
+  } else if (bsw == 8) {
+    do {
+      memcpy(recon + 0, dst + 0 * dst_stride, 8);
+      memcpy(recon + 8, dst + 1 * dst_stride, 8);
+      memcpy(recon + 16, dst + 2 * dst_stride, 8);
+      memcpy(recon + 24, dst + 3 * dst_stride, 8);
+      bsh -= 4;
+      if (bsh == 0) break;
+      recon += 32;
+      dst += 4 * dst_stride;
+    } while (1);
+  } else if (bsw == 16) {
+    do {
+      memcpy(recon + 0, dst + 0 * dst_stride, 16);
+      memcpy(recon + 16, dst + 1 * dst_stride, 16);
+      memcpy(recon + 32, dst + 2 * dst_stride, 16);
+      memcpy(recon + 48, dst + 3 * dst_stride, 16);
+      bsh -= 4;
+      if (bsh == 0) break;
+      recon += 64;
+      dst += 4 * dst_stride;
+    } while (1);
+  } else {
+    assert(bsw == 32);
+    aom_convolve_copy(dst, dst_stride, recon, 32, 32, bsh);
+  }
+}
+
+// Packs pixel-domain tx parameters into a single uint32_t:
+// [7:0] tx_size | [11:8] tx_type | [15:12] tx_set_type (debug) | [31:16] eob.
+static AOM_FORCE_INLINE uint32_t pack_lbd_px_tx_info(TX_SIZE tx_size,
+                                                     TX_TYPE tx_type,
+                                                     uint16_t eob,
+                                                     bool is_inter,
+                                                     bool reduced_tx_set_used) {
+  static_assert(TX_TYPES <= 16, "tx_type must fit in 4 bits");
+  static_assert(EXT_TX_SET_TYPES <= 16, "tx_set_type must fit in 4 bits");
+  assert((unsigned)tx_size < TX_SIZES_ALL);
+  assert((unsigned)tx_type < TX_TYPES);
+#if !defined(NDEBUG)
+  const TxSetType tx_set_type =
+      av1_get_ext_tx_set_type(tx_size, is_inter, reduced_tx_set_used);
+  assert((unsigned)tx_set_type < EXT_TX_SET_TYPES);
+  const uint32_t tx_set_bits = (uint32_t)tx_set_type << 12;
+#else
+  (void)is_inter;
+  (void)reduced_tx_set_used;
+  const uint32_t tx_set_bits = 0;
+#endif
+  return (uint32_t)tx_size | ((uint32_t)tx_type << 8) | tx_set_bits |
+         ((uint32_t)eob << 16);
+}
+
+// Pixel domain distortion of an 8-bit, non-lossless, fully visible transform
+// block of at most 32x32. Kept out-of-line to keep recon[32*32] out of
+// search_tx_type()'s stack frame.
+static AOM_NOINLINE int64_t dist_block_px_lbd_fast(
+    const AV1_COMP *cpi, const uint8_t *src, int src_stride, const uint8_t *dst,
+    int dst_stride, const tran_low_t *dqcoeff, uint32_t tx_info) {
+  const TX_SIZE tx_size = (TX_SIZE)(tx_info & 0xffu);
+  const TX_TYPE tx_type = (TX_TYPE)((tx_info >> 8) & 0x0fu);
+  const uint16_t eob = (uint16_t)(tx_info >> 16);
+  assert((unsigned)tx_size < TX_SIZES_ALL && (unsigned)tx_type < TX_TYPES);
+  const int bsw = tx_size_wide[tx_size];
+  const int bsh = tx_size_high[tx_size];
+  assert(((bsw | bsh) & 64) == 0);
+  assert(eob != 0);
+  assert(eob <= av1_get_max_eob(tx_size));
+  DECLARE_ALIGNED(32, uint8_t, recon[32 * 32]);
+  copy_lbd_block_tight(recon, dst, dst_stride, bsw, bsh);
+  TxfmParam param;
+  param.tx_type = tx_type;
+  param.tx_size = tx_size;
+  param.eob = eob;
+  param.lossless = 0;
+  param.bd = 8;
+  param.is_hbd = 0;
+#if !defined(NDEBUG)
+  param.tx_set_type = (TxSetType)((tx_info >> 12) & 0x0fu);
+  assert((unsigned)param.tx_set_type < EXT_TX_SET_TYPES);
+  assert(av1_ext_tx_used[param.tx_set_type][param.tx_type]);
+#endif
+  av1_inv_txfm_add(dqcoeff, recon, bsw, &param);
+  return 16 * lbd_block_sse(cpi, src, src_stride, recon, bsw,
+                            txsize_to_bsize[tx_size]);
 }
 
 // pruning thresholds for prune_txk_type and prune_txk_type_separ
@@ -1280,25 +1476,15 @@ int64_t av1_block_error_qm_c(const tran_low_t *coeff, const tran_low_t *dqcoeff,
   return error;
 }
 
-static inline void dist_block_tx_domain(MACROBLOCK *x, int plane, int block,
-                                        TX_SIZE tx_size,
-                                        const qm_val_t *qmatrix,
-                                        const int16_t *scan, int64_t *out_dist,
-                                        int64_t *out_sse) {
-  const struct macroblock_plane *const p = &x->plane[plane];
-  // Transform domain distortion computation is more efficient as it does
-  // not involve an inverse transform, but it is less accurate.
-  const int buffer_length = av1_get_max_eob(tx_size);
+static inline void dist_block_tx_domain_coeffs(
+    const MACROBLOCK *x, const tran_low_t *coeff, const tran_low_t *dqcoeff,
+    int buffer_length, int shift, int is_hbd, const qm_val_t *qmatrix,
+    const int16_t *scan, int64_t *out_dist, int64_t *out_sse) {
+  assert(out_dist != NULL && out_sse != NULL);
   int64_t this_sse;
-  // TX-domain results need to shift down to Q2/D10 to match pixel
-  // domain distortion values which are in Q2^2
-  int shift = (MAX_TX_SCALE - av1_get_tx_scale(tx_size)) * 2;
-  const int block_offset = BLOCK_OFFSET(block);
-  tran_low_t *const coeff = p->coeff + block_offset;
-  tran_low_t *const dqcoeff = p->dqcoeff + block_offset;
 #if CONFIG_AV1_HIGHBITDEPTH
-  MACROBLOCKD *const xd = &x->e_mbd;
-  if (is_cur_buf_hbd(xd)) {
+  if (is_hbd) {
+    const MACROBLOCKD *const xd = &x->e_mbd;
     if (qmatrix == NULL || !x->txfm_search_params.use_qm_dist_metric) {
       *out_dist = av1_highbd_block_error(coeff, dqcoeff, buffer_length,
                                          &this_sse, xd->bd);
@@ -1306,20 +1492,41 @@ static inline void dist_block_tx_domain(MACROBLOCK *x, int plane, int block,
       *out_dist = av1_block_error_qm(coeff, dqcoeff, buffer_length, qmatrix,
                                      scan, &this_sse, xd->bd);
     }
-  } else {
+  } else
+#else
+  (void)is_hbd;
 #endif
+  {
     if (qmatrix == NULL || !x->txfm_search_params.use_qm_dist_metric) {
       *out_dist = av1_block_error(coeff, dqcoeff, buffer_length, &this_sse);
     } else {
       *out_dist = av1_block_error_qm(coeff, dqcoeff, buffer_length, qmatrix,
                                      scan, &this_sse, 8);
     }
-#if CONFIG_AV1_HIGHBITDEPTH
   }
-#endif
 
   *out_dist = RIGHT_SIGNED_SHIFT(*out_dist, shift);
   *out_sse = RIGHT_SIGNED_SHIFT(this_sse, shift);
+}
+
+static inline void dist_block_tx_domain(const MACROBLOCK *x, int plane,
+                                        int block, TX_SIZE tx_size,
+                                        const qm_val_t *qmatrix,
+                                        const int16_t *scan, int64_t *out_dist,
+                                        int64_t *out_sse) {
+  const struct macroblock_plane *const p = &x->plane[plane];
+  // Transform domain distortion computation is more efficient as it does
+  // not involve an inverse transform, but it is less accurate.
+  const int buffer_length = av1_get_max_eob(tx_size);
+  // TX-domain results need to shift down to Q2/D10 to match pixel
+  // domain distortion values which are in Q2^2
+  const int shift = (MAX_TX_SCALE - av1_get_tx_scale(tx_size)) * 2;
+  const int block_offset = BLOCK_OFFSET(block);
+  const tran_low_t *const coeff = p->coeff + block_offset;
+  const tran_low_t *const dqcoeff = p->dqcoeff + block_offset;
+  dist_block_tx_domain_coeffs(x, coeff, dqcoeff, buffer_length, shift,
+                              is_cur_buf_hbd(&x->e_mbd), qmatrix, scan,
+                              out_dist, out_sse);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2304,6 +2511,52 @@ static AOM_NOINLINE void sby_cfl_txb_finish(MACROBLOCK *x, int block,
 }
 #endif  // !CONFIG_REALTIME_ONLY
 
+// Resolves pixel-domain tx_type (get_tx_mask() already resolved chroma
+// tx_type via av1_get_tx_type() unless skipped for dc_only_blk/palette
+// or overridden by DCT-only config).
+static AOM_FORCE_INLINE TX_TYPE get_px_tx_type(const AV1_COMP *cpi,
+                                               const MACROBLOCKD *xd, int plane,
+                                               int blk_row, int blk_col,
+                                               TX_SIZE tx_size, TX_TYPE tx_type,
+                                               bool is_inter, bool dc_only_blk,
+                                               bool reduced_tx_set_used) {
+  if (plane == AOM_PLANE_Y) return tx_type;
+  if (dc_only_blk || cpi->sf.rt_sf.dct_idtx_palette_nonrd == 1 ||
+      (is_inter ? cpi->oxcf.txfm_cfg.use_inter_dct_only
+                : cpi->oxcf.txfm_cfg.use_intra_dct_only)) {
+    return av1_get_tx_type(xd, get_plane_type(plane), blk_row, blk_col, tx_size,
+                           reduced_tx_set_used);
+  }
+  assert(tx_type == av1_get_tx_type(xd, get_plane_type(plane), blk_row, blk_col,
+                                    tx_size, reduced_tx_set_used));
+  return tx_type;
+}
+
+static AOM_FORCE_INLINE int64_t calc_px_domain_dist_lbd_or_cold(
+    const AV1_COMP *cpi, MACROBLOCK *x, int plane, BLOCK_SIZE plane_bsize,
+    int block, int blk_row, int blk_col, TX_SIZE tx_size, TX_TYPE tx_type,
+    uint16_t eob, const tran_low_t *dqcoeff_ptr, const uint8_t *lbd_src,
+    int src_stride, const uint8_t *lbd_dst, int dst_stride, bool is_inter,
+    bool dc_only_blk, bool reduced_tx_set_used, bool can_fast_lbd_px) {
+  const TX_TYPE px_tx_type =
+      get_px_tx_type(cpi, &x->e_mbd, plane, blk_row, blk_col, tx_size, tx_type,
+                     is_inter, dc_only_blk, reduced_tx_set_used);
+  if (can_fast_lbd_px) {
+    const uint32_t tx_info = pack_lbd_px_tx_info(tx_size, px_tx_type, eob,
+                                                 is_inter, reduced_tx_set_used);
+    return dist_block_px_lbd_fast(cpi, lbd_src, src_stride, lbd_dst, dst_stride,
+                                  dqcoeff_ptr, tx_info);
+  }
+  const TxBlkArgs args = { .block = block,
+                           .blk_row = blk_row,
+                           .blk_col = blk_col,
+                           .plane = plane,
+                           .plane_bsize = plane_bsize,
+                           .tx_size = tx_size,
+                           .tx_type = px_tx_type };
+  return dist_block_px_domain(cpi, x, &args);
+}
+
 // Search for the best transform type for a given transform block.
 // This function can be used for both inter and intra, both luma and chroma.
 // When precalc_sse >= 0, precalc_sse and precalc_sum hold the SSE and
@@ -2460,11 +2713,27 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
       (txk_allowed < TX_TYPES || allowed_tx_mask == 0x0001))
     calc_pixel_domain_distortion_final = use_transform_domain_distortion = 0;
 
-  const uint16_t *eobs_ptr = x->plane[plane].eobs;
+  uint16_t *const eob_ptr = &p->eobs[block];
   const int block_offset = BLOCK_OFFSET(block);
   const tran_low_t *const coeff_ptr = p->coeff + block_offset;
+  tran_low_t *const qcoeff_ptr = p->qcoeff + block_offset;
   const int n_coeffs = av1_get_max_eob(tx_size);
-  const int is_inter = is_inter_block(mbmi);
+  const bool is_inter = is_inter_block(mbmi);
+  const int is_hbd = is_cur_buf_hbd(xd);
+  const int seg_id = mbmi->segment_id;
+  const int lossless = xd->lossless[seg_id];
+  const bool reduced_tx_set_used = cm->features.reduced_tx_set_used;
+  const int tx_domain_shift = (MAX_TX_SCALE - av1_get_tx_scale(tx_size)) * 2;
+  const bool can_fast_lbd_px =
+      !is_hbd && !lossless && (((txw | txh) & 64) == 0) &&
+      (x->pix_to_bottom_edge >= 0 && x->pix_to_right_edge >= 0);
+  const int src_stride = p->src.stride;
+  const int dst_stride = xd->plane[plane].dst.stride;
+  const uint8_t *const lbd_src =
+      &p->src.buf[(blk_row * src_stride + blk_col) << MI_SIZE_LOG2];
+  const uint8_t *const lbd_dst =
+      &xd->plane[plane]
+           .dst.buf[(blk_row * dst_stride + blk_col) << MI_SIZE_LOG2];
   // Skip transform candidates whose transform-domain SATD exceeds the best
   // candidate by more than 10% (inter) or 15% (intra) for speed > 0.
   const int satd_early_exit_th = is_inter ? 10 : 15;
@@ -2482,14 +2751,11 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
                                : AV1_XFORM_QUANT_FP,
                   cpi->oxcf.q_cfg.quant_b_adapt, &quant_param);
 
-  const bool use_qmatrix =
-      cm->quant_params.using_qmatrix && !xd->lossless[mbmi->segment_id];
+  const bool use_qmatrix = cm->quant_params.using_qmatrix && !lossless;
   const qm_val_t *const seg_qmatrix =
-      use_qmatrix ? xd->plane[plane].seg_qmatrix[mbmi->segment_id][tx_size]
-                  : NULL;
+      use_qmatrix ? xd->plane[plane].seg_qmatrix[seg_id][tx_size] : NULL;
   const qm_val_t *const seg_iqmatrix =
-      use_qmatrix ? xd->plane[plane].seg_iqmatrix[mbmi->segment_id][tx_size]
-                  : NULL;
+      use_qmatrix ? xd->plane[plane].seg_iqmatrix[seg_id][tx_size] : NULL;
 
   int num_tx_candidates = TX_TYPES;
   if (allowed_tx_mask != 0 && (allowed_tx_mask & (allowed_tx_mask - 1)) == 0) {
@@ -2558,17 +2824,21 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
         qstep, txfm_params->coeff_opt_thresholds[1], skip_trellis, dc_only_blk,
         &cur_satd);
 
-    av1_quant(x, plane, block, &txfm_param, &quant_param);
+    const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type);
+    tran_low_t *const dqcoeff_ptr = p->dqcoeff + block_offset;
+    av1_quant_coeffs(x, plane, block, &txfm_param, &quant_param);
 
     // Calculate rate cost of quantized coefficients.
     if (quant_param.use_optimize_b) {
+      // Initialize to 0 so early returns in av1_optimize_b() leave 0.
+      p->txb_entropy_ctx[block] = 0;
       // TODO(aomedia:3209): update Trellis quantization to take into account
       // quantization matrices.
       av1_optimize_b(cpi, x, plane, block, tx_size, tx_type, txb_ctx,
                      &rate_cost);
     } else {
       rate_cost = cost_coeffs(x, plane, block, tx_size, tx_type, txb_ctx,
-                              cm->features.reduced_tx_set_used);
+                              reduced_tx_set_used);
     }
 
     // If rd cost based on coeff rate alone is already more than best_rd,
@@ -2576,19 +2846,21 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
     if (RDCOST(x->rdmult, rate_cost, 0) > best_rd) continue;
 
     // Calculate distortion.
-    if (eobs_ptr[block] == 0) {
+    const uint16_t this_eob = *eob_ptr;
+    if (this_eob == 0) {
       // When eob is 0, pixel domain distortion is more efficient and accurate.
       this_rd_stats.dist = this_rd_stats.sse = block_sse;
     } else if (dc_only_blk) {
       this_rd_stats.sse = block_sse;
-      this_rd_stats.dist = dist_block_px_domain(
-          cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size);
+      this_rd_stats.dist = calc_px_domain_dist_lbd_or_cold(
+          cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size, tx_type,
+          this_eob, dqcoeff_ptr, lbd_src, src_stride, lbd_dst, dst_stride,
+          is_inter, /*dc_only_blk=*/true, reduced_tx_set_used, can_fast_lbd_px);
     } else if (use_transform_domain_distortion) {
-      const SCAN_ORDER *const scan_order =
-          get_scan(txfm_param.tx_size, txfm_param.tx_type);
-      dist_block_tx_domain(x, plane, block, tx_size, quant_param.qmatrix,
-                           scan_order->scan, &this_rd_stats.dist,
-                           &this_rd_stats.sse);
+      dist_block_tx_domain_coeffs(x, coeff_ptr, dqcoeff_ptr, n_coeffs,
+                                  tx_domain_shift, is_hbd, quant_param.qmatrix,
+                                  scan_order->scan, &this_rd_stats.dist,
+                                  &this_rd_stats.sse);
     } else {
       int64_t sse_diff = INT64_MAX;
       // high_energy threshold assumes that every pixel within a txfm block
@@ -2604,18 +2876,20 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
         // to decide if we should do pixel domain distortion. If the energy
         // is mostly in first quadrant, then it is unlikely that we have
         // overflow issue in inverse transform.
-        const SCAN_ORDER *const scan_order =
-            get_scan(txfm_param.tx_size, txfm_param.tx_type);
-        dist_block_tx_domain(x, plane, block, tx_size, quant_param.qmatrix,
-                             scan_order->scan, &this_rd_stats.dist,
-                             &this_rd_stats.sse);
+        dist_block_tx_domain_coeffs(x, coeff_ptr, dqcoeff_ptr, n_coeffs,
+                                    tx_domain_shift, is_hbd,
+                                    quant_param.qmatrix, scan_order->scan,
+                                    &this_rd_stats.dist, &this_rd_stats.sse);
         sse_diff = block_sse - this_rd_stats.sse;
       }
       if (tx_size != TX_64X64 || !is_high_energy ||
           (sse_diff * 2) < this_rd_stats.sse) {
         const int64_t tx_domain_dist = this_rd_stats.dist;
-        this_rd_stats.dist = dist_block_px_domain(
-            cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size);
+        this_rd_stats.dist = calc_px_domain_dist_lbd_or_cold(
+            cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size,
+            tx_type, this_eob, dqcoeff_ptr, lbd_src, src_stride, lbd_dst,
+            dst_stride, is_inter, /*dc_only_blk=*/false, reduced_tx_set_used,
+            can_fast_lbd_px);
         // For high energy blocks, occasionally, the pixel domain distortion
         // can be artificially low due to clamping at reconstruction stage
         // even when inverse transform output is hugely different from the
@@ -2638,8 +2912,12 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
       best_rd = rd;
       *best_rd_stats = this_rd_stats;
       best_tx_type = tx_type;
-      best_txb_ctx = x->plane[plane].txb_entropy_ctx[block];
-      best_eob = x->plane[plane].eobs[block];
+      best_eob = this_eob;
+      // Compute lazily when rd < best_rd, as p->qcoeff is never swapped.
+      best_txb_ctx =
+          quant_param.use_optimize_b
+              ? p->txb_entropy_ctx[block]
+              : av1_get_txb_entropy_context(qcoeff_ptr, scan_order, best_eob);
       best_skip_trellis = this_skip_trellis;
       // Swap dqcoeff buffers
       tran_low_t *const tmp_dqcoeff = best_dqcoeff;
@@ -2717,8 +2995,11 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int plane,
   p->dqcoeff = best_dqcoeff;
 
   if (calc_pixel_domain_distortion_final && best_eob) {
-    best_rd_stats->dist = dist_block_px_domain(
-        cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size);
+    best_rd_stats->dist = calc_px_domain_dist_lbd_or_cold(
+        cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size,
+        best_tx_type, best_eob, best_dqcoeff + block_offset, lbd_src,
+        src_stride, lbd_dst, dst_stride, is_inter, /*dc_only_blk=*/false,
+        reduced_tx_set_used, can_fast_lbd_px);
     best_rd_stats->sse = block_sse;
   }
 

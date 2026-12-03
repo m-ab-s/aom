@@ -168,11 +168,11 @@ static AOM_FORCE_INLINE void av1_quant_impl(MACROBLOCK *x, int plane, int block,
 #if CONFIG_AV1_HIGHBITDEPTH
       if (LIKELY(!txfm_param->is_hbd)) {
         if (LIKELY(qparam->xform_quant_idx == AV1_XFORM_QUANT_FP)) {
-          av1_quantize_fp_facade(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
-                                 scan_order, qparam);
+          av1_quantize_fp_facade_inline(coeff, n_coeffs, p, qcoeff, dqcoeff,
+                                        eob, scan_order, qparam);
         } else if (qparam->xform_quant_idx == AV1_XFORM_QUANT_B) {
-          av1_quantize_b_facade(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
-                                scan_order, qparam);
+          av1_quantize_b_facade_inline(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
+                                       scan_order, qparam);
         } else {
           av1_quantize_dc_facade(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
                                  scan_order, qparam);
@@ -191,11 +191,11 @@ static AOM_FORCE_INLINE void av1_quant_impl(MACROBLOCK *x, int plane, int block,
       }
 #else
       if (LIKELY(qparam->xform_quant_idx == AV1_XFORM_QUANT_FP)) {
-        av1_quantize_fp_facade(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
-                               scan_order, qparam);
+        av1_quantize_fp_facade_inline(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
+                                      scan_order, qparam);
       } else if (qparam->xform_quant_idx == AV1_XFORM_QUANT_B) {
-        av1_quantize_b_facade(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
-                              scan_order, qparam);
+        av1_quantize_b_facade_inline(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
+                                     scan_order, qparam);
       } else {
         av1_quantize_dc_facade(coeff, n_coeffs, p, qcoeff, dqcoeff, eob,
                                scan_order, qparam);

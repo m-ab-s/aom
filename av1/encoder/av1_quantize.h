@@ -12,11 +12,16 @@
 #ifndef AOM_AV1_ENCODER_AV1_QUANTIZE_H_
 #define AOM_AV1_ENCODER_AV1_QUANTIZE_H_
 
+#include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "config/aom_config.h"
+#include "config/aom_dsp_rtcd.h"
+#include "config/av1_rtcd.h"
 
 #include "aom/aomcx.h"
+#include "aom_dsp/aom_dsp_common.h"
 #include "av1/common/quant_common.h"
 #include "av1/common/scan.h"
 #include "av1/encoder/block.h"
@@ -169,6 +174,86 @@ void av1_quantize_b_facade(const tran_low_t *coeff_ptr, intptr_t n_coeffs,
                            const MACROBLOCK_PLANE *p, tran_low_t *qcoeff_ptr,
                            tran_low_t *dqcoeff_ptr, uint16_t *eob_ptr,
                            const SCAN_ORDER *sc, const QUANT_PARAM *qparam);
+
+static AOM_FORCE_INLINE void av1_quantize_fp_no_qm(
+    const tran_low_t *coeff_ptr, intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, uint16_t *eob_ptr,
+    const SCAN_ORDER *sc, int log_scale) {
+  switch (log_scale) {
+    case 0:
+      av1_quantize_fp(coeff_ptr, n_coeffs, p->zbin_QTX, p->round_fp_QTX,
+                      p->quant_fp_QTX, p->quant_shift_QTX, qcoeff_ptr,
+                      dqcoeff_ptr, p->dequant_QTX, eob_ptr, sc->scan,
+                      sc->iscan);
+      break;
+    case 1:
+      av1_quantize_fp_32x32(coeff_ptr, n_coeffs, p->zbin_QTX, p->round_fp_QTX,
+                            p->quant_fp_QTX, p->quant_shift_QTX, qcoeff_ptr,
+                            dqcoeff_ptr, p->dequant_QTX, eob_ptr, sc->scan,
+                            sc->iscan);
+      break;
+    default:
+      assert(log_scale == 2);
+      av1_quantize_fp_64x64(coeff_ptr, n_coeffs, p->zbin_QTX, p->round_fp_QTX,
+                            p->quant_fp_QTX, p->quant_shift_QTX, qcoeff_ptr,
+                            dqcoeff_ptr, p->dequant_QTX, eob_ptr, sc->scan,
+                            sc->iscan);
+      break;
+  }
+}
+
+static AOM_FORCE_INLINE void av1_quantize_b_no_qm(
+    const tran_low_t *coeff_ptr, intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, uint16_t *eob_ptr,
+    const SCAN_ORDER *sc, int log_scale) {
+  switch (log_scale) {
+    case 0:
+      aom_quantize_b(coeff_ptr, n_coeffs, p->zbin_QTX, p->round_QTX,
+                     p->quant_QTX, p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr,
+                     p->dequant_QTX, eob_ptr, sc->scan, sc->iscan);
+      break;
+    case 1:
+      aom_quantize_b_32x32(coeff_ptr, n_coeffs, p->zbin_QTX, p->round_QTX,
+                           p->quant_QTX, p->quant_shift_QTX, qcoeff_ptr,
+                           dqcoeff_ptr, p->dequant_QTX, eob_ptr, sc->scan,
+                           sc->iscan);
+      break;
+    default:
+      assert(log_scale == 2);
+      aom_quantize_b_64x64(coeff_ptr, n_coeffs, p->zbin_QTX, p->round_QTX,
+                           p->quant_QTX, p->quant_shift_QTX, qcoeff_ptr,
+                           dqcoeff_ptr, p->dequant_QTX, eob_ptr, sc->scan,
+                           sc->iscan);
+      break;
+  }
+}
+
+static AOM_FORCE_INLINE void av1_quantize_fp_facade_inline(
+    const tran_low_t *coeff_ptr, intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, uint16_t *eob_ptr,
+    const SCAN_ORDER *sc, const QUANT_PARAM *qparam) {
+  if (qparam->qmatrix != NULL && qparam->iqmatrix != NULL) {
+    av1_quantize_fp_facade(coeff_ptr, n_coeffs, p, qcoeff_ptr, dqcoeff_ptr,
+                           eob_ptr, sc, qparam);
+  } else {
+    av1_quantize_fp_no_qm(coeff_ptr, n_coeffs, p, qcoeff_ptr, dqcoeff_ptr,
+                          eob_ptr, sc, qparam->log_scale);
+  }
+}
+
+static AOM_FORCE_INLINE void av1_quantize_b_facade_inline(
+    const tran_low_t *coeff_ptr, intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, uint16_t *eob_ptr,
+    const SCAN_ORDER *sc, const QUANT_PARAM *qparam) {
+  if ((!CONFIG_REALTIME_ONLY && qparam->use_quant_b_adapt) ||
+      (qparam->qmatrix != NULL && qparam->iqmatrix != NULL)) {
+    av1_quantize_b_facade(coeff_ptr, n_coeffs, p, qcoeff_ptr, dqcoeff_ptr,
+                          eob_ptr, sc, qparam);
+  } else {
+    av1_quantize_b_no_qm(coeff_ptr, n_coeffs, p, qcoeff_ptr, dqcoeff_ptr,
+                         eob_ptr, sc, qparam->log_scale);
+  }
+}
 
 void av1_quantize_dc_facade(const tran_low_t *coeff_ptr, intptr_t n_coeffs,
                             const MACROBLOCK_PLANE *p, tran_low_t *qcoeff_ptr,
