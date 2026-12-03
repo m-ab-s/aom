@@ -13,9 +13,9 @@
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "aom_dsp/aom_simd.h"
-#include "aom_dsp/x86/mem_sse2.h"
 #include "aom_dsp/x86/synonyms.h"
 #include "aom_ports/bitops.h"
 #include "aom_ports/mem.h"
@@ -98,15 +98,13 @@ static inline __m256i finish_dir_costs_avx2(
 
 static inline __m256i load_dir_line_avx2(const uint16_t *img1,
                                          const uint16_t *img2, int idx,
-                                         int stride, int coeff_shift,
-                                         __m128i shift_reg, __m256i c128) {
+                                         int stride, __m128i shift_reg,
+                                         __m256i c128) {
   const ptrdiff_t off = (ptrdiff_t)idx * stride;
   const __m128i s1 = _mm_loadu_si128((const __m128i *)(img1 + off));
   const __m128i s2 = _mm_loadu_si128((const __m128i *)(img2 + off));
-  __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(s1), s2, 1);
-  if (coeff_shift != 0) {
-    v = _mm256_sra_epi16(v, shift_reg);
-  }
+  const __m256i v = _mm256_sra_epi16(
+      _mm256_inserti128_si256(_mm256_castsi128_si256(s1), s2, 1), shift_reg);
   return _mm256_sub_epi16(v, c128);
 }
 
@@ -181,40 +179,32 @@ void cdef_find_dir_dual_avx2(const uint16_t *img1, const uint16_t *img2,
      and accumulate dir47 costs sequentially. */
   __m256i p4a, p4b, p5a, p5b, p6, p7a, p7b;
   {
-    const __m256i a0 =
-        load_dir_line_avx2(img1, img2, 0, stride, coeff_shift, sh, c128);
-    const __m256i a1 =
-        load_dir_line_avx2(img1, img2, 1, stride, coeff_shift, sh, c128);
+    const __m256i a0 = load_dir_line_avx2(img1, img2, 0, stride, sh, c128);
+    const __m256i a1 = load_dir_line_avx2(img1, img2, 1, stride, sh, c128);
     _mm256_store_si256((__m256i *)(t0_buf + 0 * 32),
                        _mm256_unpacklo_epi16(a0, a1));
     _mm256_store_si256((__m256i *)(t0_buf + 2 * 32),
                        _mm256_unpackhi_epi16(a0, a1));
     dir_accum_01_avx2(a0, a1, &p4a, &p4b, &p5a, &p5b, &p6, &p7a, &p7b);
 
-    const __m256i a2 =
-        load_dir_line_avx2(img1, img2, 2, stride, coeff_shift, sh, c128);
-    const __m256i a3 =
-        load_dir_line_avx2(img1, img2, 3, stride, coeff_shift, sh, c128);
+    const __m256i a2 = load_dir_line_avx2(img1, img2, 2, stride, sh, c128);
+    const __m256i a3 = load_dir_line_avx2(img1, img2, 3, stride, sh, c128);
     _mm256_store_si256((__m256i *)(t0_buf + 1 * 32),
                        _mm256_unpacklo_epi16(a2, a3));
     _mm256_store_si256((__m256i *)(t0_buf + 3 * 32),
                        _mm256_unpackhi_epi16(a2, a3));
     dir_accum_23_avx2(a2, a3, &p4a, &p4b, &p5a, &p5b, &p6, &p7a, &p7b);
 
-    const __m256i a4 =
-        load_dir_line_avx2(img1, img2, 4, stride, coeff_shift, sh, c128);
-    const __m256i a5 =
-        load_dir_line_avx2(img1, img2, 5, stride, coeff_shift, sh, c128);
+    const __m256i a4 = load_dir_line_avx2(img1, img2, 4, stride, sh, c128);
+    const __m256i a5 = load_dir_line_avx2(img1, img2, 5, stride, sh, c128);
     _mm256_store_si256((__m256i *)(t0_buf + 4 * 32),
                        _mm256_unpacklo_epi16(a4, a5));
     _mm256_store_si256((__m256i *)(t0_buf + 6 * 32),
                        _mm256_unpackhi_epi16(a4, a5));
     dir_accum_45_avx2(a4, a5, &p4a, &p4b, &p5a, &p5b, &p6, &p7a, &p7b);
 
-    const __m256i a6 =
-        load_dir_line_avx2(img1, img2, 6, stride, coeff_shift, sh, c128);
-    const __m256i a7 =
-        load_dir_line_avx2(img1, img2, 7, stride, coeff_shift, sh, c128);
+    const __m256i a6 = load_dir_line_avx2(img1, img2, 6, stride, sh, c128);
+    const __m256i a7 = load_dir_line_avx2(img1, img2, 7, stride, sh, c128);
     _mm256_store_si256((__m256i *)(t0_buf + 5 * 32),
                        _mm256_unpacklo_epi16(a6, a7));
     _mm256_store_si256((__m256i *)(t0_buf + 7 * 32),
@@ -284,6 +274,8 @@ void cdef_find_dir_dual_avx2(const uint16_t *img1, const uint16_t *img2,
 
   const int32_t best0 = _mm_cvtsi128_si32(_mm256_castsi256_si128(max));
   const int32_t best1 = _mm_cvtsi128_si32(_mm256_extracti128_si256(max, 1));
+  /* costs[16] layout: [0..3]=blk0 d0..3, [4..7]=blk1 d0..3,
+     [8..11]=blk0 d4..7, [12..15]=blk1 d4..7. */
   const int32_t *orth_costs0 = (dir0 & 4) ? costs : costs + 8;
   const int32_t *orth_costs1 = (dir1 & 4) ? costs + 4 : costs + 12;
 
@@ -413,10 +405,10 @@ void cdef_copy_rect8_8bit_to_16bit_avx2(uint16_t *dst, int dstride,
     uint16_t *d = dst + j;
     int h = height;
     for (;;) {
-      const int32_t v0 = (int32_t)(uint16_t)loadu_int16(s);
-      const int32_t v1 = (int32_t)(uint16_t)loadu_int16(s + ss);
-      xx_storel_32(d, _mm_cvtepu8_epi16(_mm_cvtsi32_si128(v0)));
-      xx_storel_32(d + ds, _mm_cvtepu8_epi16(_mm_cvtsi32_si128(v1)));
+      const uint32_t r0 = (uint32_t)s[0] | ((uint32_t)s[1] << 16);
+      const uint32_t r1 = (uint32_t)s[ss] | ((uint32_t)s[ss + 1] << 16);
+      memcpy(d, &r0, sizeof(r0));
+      memcpy(d + ds, &r1, sizeof(r1));
       if ((h -= 2) <= 0) break;
       s += ss2;
       d += ds2;
