@@ -345,10 +345,13 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   specialize qw/av1_quantize_b_qm avx2 neon/;
 
   add_proto qw/void av1_nonrd_block_yrd_lbd_8x8/, "struct macroblock *x, struct RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize";
+  specialize qw/av1_nonrd_block_yrd_lbd_8x8 neon/;
 
   add_proto qw/void av1_nonrd_block_yrd_lbd_16x16/, "struct macroblock *x, struct RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize";
+  specialize qw/av1_nonrd_block_yrd_lbd_16x16 neon/;
 
   add_proto qw/void av1_nonrd_block_yrd_idtx_lbd/, "struct macroblock *x, const uint8_t *const pred_buf, int pred_stride, struct RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize, TX_SIZE tx_size";
+  specialize qw/av1_nonrd_block_yrd_idtx_lbd neon/;
 
   if (aom_config("CONFIG_HIGHWAY") eq "yes") {
     specialize qw/av1_block_error avx512/;

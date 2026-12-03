@@ -467,4 +467,12 @@ INSTANTIATE_TEST_SUITE_P(
                                       &av1_nonrd_block_yrd_lbd_16x16_c,
                                       &av1_nonrd_block_yrd_idtx_lbd_c)));
 
+#if HAVE_NEON
+INSTANTIATE_TEST_SUITE_P(
+    NEON, NonrdYrdTest,
+    ::testing::Values(std::make_tuple(&av1_nonrd_block_yrd_lbd_8x8_neon,
+                                      &av1_nonrd_block_yrd_lbd_16x16_neon,
+                                      &av1_nonrd_block_yrd_idtx_lbd_neon)));
+#endif  // HAVE_NEON
+
 }  // namespace
