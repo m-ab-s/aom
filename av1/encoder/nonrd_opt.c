@@ -472,6 +472,8 @@ int64_t av1_model_rd_for_sb_uv(AV1_COMP *cpi, BLOCK_SIZE plane_bsize,
   // Note our transform coeffs are 8 times an orthogonal transform.
   // Hence quantizer step is also 8 times. To get effective quantizer
   // we need to divide by 8 before sending to modeling function.
+  // High bit depth variance is in 8 bit units, so scale the step the same.
+  const int dequant_shift = xd->bd - 5;
   unsigned int sse;
   int rate;
   int64_t dist;
@@ -497,13 +499,13 @@ int64_t av1_model_rd_for_sb_uv(AV1_COMP *cpi, BLOCK_SIZE plane_bsize,
     tot_sse += sse;
 
     av1_model_rd_from_var_lapndz(sse - var, num_pels_log2_lookup[bs],
-                                 dc_quant >> 3, &rate, &dist);
+                                 dc_quant >> dequant_shift, &rate, &dist);
 
     this_rdc->rate += rate >> 1;
     this_rdc->dist += dist << 3;
 
-    av1_model_rd_from_var_lapndz(var, num_pels_log2_lookup[bs], ac_quant >> 3,
-                                 &rate, &dist);
+    av1_model_rd_from_var_lapndz(var, num_pels_log2_lookup[bs],
+                                 ac_quant >> dequant_shift, &rate, &dist);
 
     this_rdc->rate += rate;
     this_rdc->dist += dist << 4;
