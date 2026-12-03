@@ -11,7 +11,6 @@
 
 #include <assert.h>
 #include <stdbool.h>
-#include <stddef.h>
 
 #include "aom_util/aom_pthread.h"
 
@@ -118,47 +117,11 @@ void av1_row_mt_sync_write_dummy(AV1EncRowMultiThreadSync *row_mt_sync, int r,
   (void)cols;
 }
 
-#if AOM_HAVE_ATOMIC_SYNC
-// Keep cold mutex/condvar wait path out of av1_row_mt_sync_read() fast path.
-AOM_NOINLINE static void row_mt_sync_read_slow(
-    AV1EncRowMultiThreadSync *row_mt_sync, int r, int min_finished) {
-  int *const finished_col = &row_mt_sync->num_finished_cols[r - 1];
-  pthread_mutex_t *const mutex = &row_mt_sync->mutex_[r - 1];
-  pthread_cond_t *const cond = &row_mt_sync->cond_[r - 1];
-  int *const waiters = &row_mt_sync->waiters[r - 1];
-  pthread_mutex_lock(mutex);
-  __atomic_add_fetch(waiters, 1, __ATOMIC_SEQ_CST);
-  while (__atomic_load_n(finished_col, __ATOMIC_SEQ_CST) < min_finished) {
-    pthread_cond_wait(cond, mutex);
-  }
-  __atomic_sub_fetch(waiters, 1, __ATOMIC_RELEASE);
-  pthread_mutex_unlock(mutex);
-}
-
-// Keep cold condvar signal out of av1_row_mt_sync_write() fast path.
-AOM_NOINLINE static void row_mt_sync_write_wake_slow(
-    AV1EncRowMultiThreadSync *row_mt_sync, int r) {
-  pthread_mutex_t *const mutex = &row_mt_sync->mutex_[r];
-  pthread_mutex_lock(mutex);
-  pthread_cond_signal(&row_mt_sync->cond_[r]);
-  pthread_mutex_unlock(mutex);
-}
-#endif  // AOM_HAVE_ATOMIC_SYNC
-
 void av1_row_mt_sync_read(AV1EncRowMultiThreadSync *row_mt_sync, int r, int c) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
 
   if (r) {
-#if AOM_HAVE_ATOMIC_SYNC
-    const int min_finished =
-        c + nsync + row_mt_sync->intrabc_extra_top_right_sb_delay;
-    if (LIKELY(__atomic_load_n(&row_mt_sync->num_finished_cols[r - 1],
-                               __ATOMIC_ACQUIRE) >= min_finished)) {
-      return;
-    }
-    row_mt_sync_read_slow(row_mt_sync, r, min_finished);
-#else
     pthread_mutex_t *const mutex = &row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
 
@@ -167,7 +130,6 @@ void av1_row_mt_sync_read(AV1EncRowMultiThreadSync *row_mt_sync, int r, int c) {
       pthread_cond_wait(&row_mt_sync->cond_[r - 1], mutex);
     }
     pthread_mutex_unlock(mutex);
-#endif
   }
 #else
   (void)row_mt_sync;
@@ -192,24 +154,6 @@ void av1_row_mt_sync_write(AV1EncRowMultiThreadSync *row_mt_sync, int r, int c,
   }
 
   if (sig) {
-#if AOM_HAVE_ATOMIC_SYNC
-    int *const finished_col = &row_mt_sync->num_finished_cols[r];
-    int prev = __atomic_load_n(finished_col, __ATOMIC_RELAXED);
-    // When a thread encounters an error, num_finished_cols[r] is set to maximum
-    // column number. In this case, the CAS keeps num_finished_cols[r] from
-    // being lowered, preventing workers in av1_row_mt_sync_read() from waiting
-    // indefinitely.
-    while (prev < cur) {
-      if (__atomic_compare_exchange_n(finished_col, &prev, cur, true,
-                                      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-        break;
-      }
-    }
-    if (UNLIKELY(__atomic_load_n(&row_mt_sync->waiters[r], __ATOMIC_SEQ_CST) >
-                 0)) {
-      row_mt_sync_write_wake_slow(row_mt_sync, r);
-    }
-#else
     pthread_mutex_lock(&row_mt_sync->mutex_[r]);
 
     // When a thread encounters an error, num_finished_cols[r] is set to maximum
@@ -222,7 +166,6 @@ void av1_row_mt_sync_write(AV1EncRowMultiThreadSync *row_mt_sync, int r, int c,
 
     pthread_cond_signal(&row_mt_sync->cond_[r]);
     pthread_mutex_unlock(&row_mt_sync->mutex_[r]);
-#endif
   }
 #else
   (void)row_mt_sync;
@@ -255,18 +198,8 @@ static void row_mt_sync_mem_alloc(AV1EncRowMultiThreadSync *row_mt_sync,
   }
 #endif  // CONFIG_MULTITHREAD
 
-#if AOM_HAVE_ATOMIC_SYNC
-  const size_t cols_count = (size_t)rows * 2;
-#else
-  const size_t cols_count = (size_t)rows;
-#endif
-  CHECK_MEM_ERROR(
-      cm, row_mt_sync->num_finished_cols,
-      aom_malloc(sizeof(*row_mt_sync->num_finished_cols) * cols_count));
-#if AOM_HAVE_ATOMIC_SYNC
-  row_mt_sync->waiters = row_mt_sync->num_finished_cols + rows;
-  memset(row_mt_sync->waiters, 0, sizeof(*row_mt_sync->waiters) * rows);
-#endif
+  CHECK_MEM_ERROR(cm, row_mt_sync->num_finished_cols,
+                  aom_malloc(sizeof(*row_mt_sync->num_finished_cols) * rows));
 
   row_mt_sync->rows = rows;
   // Set up nsync.
@@ -683,11 +616,7 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     error_info->setjmp = 0;
 #if CONFIG_MULTITHREAD
     pthread_mutex_lock(enc_row_mt_mutex_);
-#if AOM_HAVE_ATOMIC_SYNC
-    __atomic_store_n(&enc_row_mt->row_mt_exit, true, __ATOMIC_RELEASE);
-#else
     enc_row_mt->row_mt_exit = true;
-#endif
     // Wake up all the workers waiting in launch_loop_filter_rows() to exit in
     // case of an error.
     pthread_cond_broadcast(enc_row_mt->cond_);
@@ -804,13 +733,9 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
 #endif
     this_tile->abs_sum_level += td->abs_sum_level;
     row_mt_sync->num_threads_working--;
-    if (do_pipelined_lpf_mt_with_enc) {
-      enc_row_mt->num_tile_cols_done[sb_row]++;
+    enc_row_mt->num_tile_cols_done[sb_row]++;
 #if CONFIG_MULTITHREAD
-      pthread_cond_broadcast(enc_row_mt->cond_);
-#endif
-    }
-#if CONFIG_MULTITHREAD
+    pthread_cond_broadcast(enc_row_mt->cond_);
     pthread_mutex_unlock(enc_row_mt_mutex_);
 #endif
   }
@@ -2069,10 +1994,6 @@ void av1_encode_tiles_row_mt(AV1_COMP *cpi) {
       // Initialize num_finished_cols to -1 for all rows.
       memset(row_mt_sync->num_finished_cols, -1,
              sizeof(*row_mt_sync->num_finished_cols) * max_sb_rows_in_tile);
-#if AOM_HAVE_ATOMIC_SYNC
-      memset(row_mt_sync->waiters, 0,
-             sizeof(*row_mt_sync->waiters) * max_sb_rows_in_tile);
-#endif
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;
       row_mt_sync->intrabc_extra_top_right_sb_delay =
@@ -2200,10 +2121,6 @@ void av1_fp_encode_tiles_row_mt(AV1_COMP *cpi) {
       // Initialize num_finished_cols to -1 for all rows.
       memset(row_mt_sync->num_finished_cols, -1,
              sizeof(*row_mt_sync->num_finished_cols) * max_mb_rows);
-#if AOM_HAVE_ATOMIC_SYNC
-      memset(row_mt_sync->waiters, 0,
-             sizeof(*row_mt_sync->waiters) * max_mb_rows);
-#endif
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;
 

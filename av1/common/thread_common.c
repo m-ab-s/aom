@@ -11,7 +11,6 @@
 
 #include <assert.h>
 #include <limits.h>
-#include <stddef.h>
 
 #include "aom/aom_image.h"
 #include "config/aom_config.h"
@@ -103,19 +102,9 @@ void av1_loop_filter_alloc(AV1LfSync *lf_sync, AV1_COMMON *cm, int rows,
                   aom_malloc(num_workers * sizeof(*(lf_sync->lfdata))));
   lf_sync->num_workers = num_workers;
 
-#if AOM_HAVE_ATOMIC_SYNC
-  const size_t sb_col_count = (size_t)rows * 2;
-#else
-  const size_t sb_col_count = (size_t)rows;
-#endif
   for (int j = 0; j < MAX_MB_PLANE; j++) {
-    CHECK_MEM_ERROR(
-        cm, lf_sync->cur_sb_col[j],
-        aom_malloc(sizeof(*(lf_sync->cur_sb_col[j])) * sb_col_count));
-#if AOM_HAVE_ATOMIC_SYNC
-    lf_sync->waiters[j] = lf_sync->cur_sb_col[j] + rows;
-    memset(lf_sync->waiters[j], 0, sizeof(*(lf_sync->waiters[j])) * rows);
-#endif
+    CHECK_MEM_ERROR(cm, lf_sync->cur_sb_col[j],
+                    aom_malloc(sizeof(*(lf_sync->cur_sb_col[j])) * rows));
   }
   CHECK_MEM_ERROR(
       cm, lf_sync->job_queue,
@@ -223,34 +212,6 @@ static inline void cdef_row_mt_sync_write(AV1CdefSync *const cdef_sync,
 // Returns true if the sync read is successful and the caller can continue.
 // Returns false if the caller should exit because a worker has encountered an
 // error.
-#if AOM_HAVE_ATOMIC_SYNC
-// Keep cold mutex/condvar wait path out of sync_read() fast path.
-AOM_NOINLINE static bool sync_read_slow(AV1LfSync *const lf_sync, int r, int c,
-                                        int plane, int nsync) {
-  int *const sb_col = &lf_sync->cur_sb_col[plane][r - 1];
-  pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][r - 1];
-  int *const waiters = &lf_sync->waiters[plane][r - 1];
-  int cur;
-  pthread_mutex_lock(mutex);
-  __atomic_add_fetch(waiters, 1, __ATOMIC_SEQ_CST);
-  while (c > (cur = __atomic_load_n(sb_col, __ATOMIC_SEQ_CST)) - nsync) {
-    pthread_cond_wait(&lf_sync->cond_[plane][r - 1], mutex);
-  }
-  __atomic_sub_fetch(waiters, 1, __ATOMIC_RELEASE);
-  const bool lf_mt_continue = cur != LF_SYNC_EXIT;
-  pthread_mutex_unlock(mutex);
-  return lf_mt_continue;
-}
-
-// Keep cold condvar broadcast out of sync_write() fast path.
-AOM_NOINLINE static void sync_write_wake_slow(AV1LfSync *const lf_sync, int r,
-                                              int plane) {
-  pthread_mutex_lock(&lf_sync->mutex_[plane][r]);
-  pthread_cond_broadcast(&lf_sync->cond_[plane][r]);
-  pthread_mutex_unlock(&lf_sync->mutex_[plane][r]);
-}
-#endif  // AOM_HAVE_ATOMIC_SYNC
-
 static inline bool sync_read(AV1LfSync *const lf_sync, int r, int c,
                              int plane) {
   bool lf_mt_continue = true;
@@ -258,15 +219,6 @@ static inline bool sync_read(AV1LfSync *const lf_sync, int r, int c,
   const int nsync = lf_sync->sync_range;
 
   if (r && !(c & (nsync - 1))) {
-#if AOM_HAVE_ATOMIC_SYNC
-    const int cur =
-        __atomic_load_n(&lf_sync->cur_sb_col[plane][r - 1], __ATOMIC_ACQUIRE);
-    if (LIKELY(c <= cur - nsync)) {
-      lf_mt_continue = cur != LF_SYNC_EXIT;
-    } else {
-      lf_mt_continue = sync_read_slow(lf_sync, r, c, plane, nsync);
-    }
-#else
     pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][r - 1];
     pthread_mutex_lock(mutex);
 
@@ -275,7 +227,6 @@ static inline bool sync_read(AV1LfSync *const lf_sync, int r, int c,
     }
     lf_mt_continue = lf_sync->cur_sb_col[plane][r - 1] != LF_SYNC_EXIT;
     pthread_mutex_unlock(mutex);
-#endif
   }
 #else
   (void)lf_sync;
@@ -302,23 +253,6 @@ static inline void sync_write(AV1LfSync *const lf_sync, int r, int c,
   }
 
   if (sig) {
-#if AOM_HAVE_ATOMIC_SYNC
-    int *const sb_col = &lf_sync->cur_sb_col[plane][r];
-    int prev = __atomic_load_n(sb_col, __ATOMIC_RELAXED);
-    // After an error cur_sb_col[plane][r] holds LF_SYNC_EXIT. CAS keeps it
-    // from being lowered, so workers waiting in sync_read() still see it and
-    // exit.
-    while (prev < cur) {
-      if (__atomic_compare_exchange_n(sb_col, &prev, cur, true,
-                                      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-        break;
-      }
-    }
-    if (UNLIKELY(__atomic_load_n(&lf_sync->waiters[plane][r],
-                                 __ATOMIC_SEQ_CST) > 0)) {
-      sync_write_wake_slow(lf_sync, r, plane);
-    }
-#else
     pthread_mutex_lock(&lf_sync->mutex_[plane][r]);
 
     // After an error cur_sb_col[plane][r] holds LF_SYNC_EXIT. AOMMAX keeps it
@@ -328,7 +262,6 @@ static inline void sync_write(AV1LfSync *const lf_sync, int r, int c,
 
     pthread_cond_broadcast(&lf_sync->cond_[plane][r]);
     pthread_mutex_unlock(&lf_sync->mutex_[plane][r]);
-#endif
   }
 #else
   (void)lf_sync;
@@ -430,12 +363,7 @@ void av1_set_vert_loop_filter_done(AV1_COMMON *cm, AV1LfSync *lf_sync,
   for (int sb_row = 0; sb_row < sb_rows; ++sb_row) {
     for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
       pthread_mutex_lock(&lf_sync->mutex_[plane][sb_row]);
-#if AOM_HAVE_ATOMIC_SYNC
-      __atomic_store_n(&lf_sync->cur_sb_col[plane][sb_row], LF_SYNC_EXIT,
-                       __ATOMIC_SEQ_CST);
-#else
       lf_sync->cur_sb_col[plane][sb_row] = LF_SYNC_EXIT;
-#endif
       pthread_cond_broadcast(&lf_sync->cond_[plane][sb_row]);
       pthread_mutex_unlock(&lf_sync->mutex_[plane][sb_row]);
     }
