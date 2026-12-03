@@ -55,6 +55,8 @@ typedef struct {
   int num_proj_ref;
   PALETTE_MODE_INFO pmi;
   int64_t best_sse;
+  // Mode, reference and motion vector rate of the best inter mode.
+  int best_side_rate;
 } BEST_PICKMODE;
 
 typedef struct {

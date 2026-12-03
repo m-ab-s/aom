@@ -73,6 +73,7 @@ static inline void init_best_pickmode(BEST_PICKMODE *bp) {
   bp->best_pred = NULL;
   bp->best_motion_mode = SIMPLE_TRANSLATION;
   bp->num_proj_ref = 0;
+  bp->best_side_rate = 0;
   av1_zero(bp->wm_params);
   av1_zero(bp->pmi);
 }
@@ -3348,6 +3349,7 @@ static AOM_FORCE_INLINE bool handle_inter_mode_nonrd(
   }
 
   this_best_mode = this_mode;
+  const int residual_rate = search_state->this_rdc.rate;
   // TODO(kyslov) account for UV prediction cost
   search_state->this_rdc.rate += rate_mv;
   if (!is_single_pred) {
@@ -3427,6 +3429,7 @@ static AOM_FORCE_INLINE bool handle_inter_mode_nonrd(
     *best_early_term = this_early_term;
     update_search_state_nonrd(search_state, mi, txfm_info, &nonskip_rdc,
                               this_best_mode, sse_y);
+    best_pickmode->best_side_rate = search_state->this_rdc.rate - residual_rate;
 
     // This is needed for the compound modes.
     search_state->frame_mv_best[this_best_mode][ref_frame].as_int =
@@ -3479,6 +3482,8 @@ static AOM_FORCE_INLINE void handle_screen_content_mode_nonrd(
         best_pickmode->best_mode_skip_txfm != 1 && x->source_variance > 200))) {
     RD_STATS idtx_rdc;
     av1_init_rd_stats(&idtx_rdc);
+    // A block without coefficients keeps the luma error of the prediction.
+    idtx_rdc.sse = best_pickmode->best_sse;
     int is_skippable;
     this_mode_pred = &tmp_buffer[get_pred_buffer(tmp_buffer, 3)];
     pd->dst.buf = this_mode_pred->data;
@@ -3486,7 +3491,6 @@ static AOM_FORCE_INLINE void handle_screen_content_mode_nonrd(
     const PRED_BUFFER *const best_pred = best_pickmode->best_pred;
     av1_block_yrd_idtx(x, best_pred->data, best_pred->stride, &idtx_rdc,
                        &is_skippable, bsize, mi->tx_size);
-    int64_t idx_rdcost_y = RDCOST(x->rdmult, idtx_rdc.rate, idtx_rdc.dist);
     int allow_idtx = 1;
     // Incorporate color into rd cost.
     if ((x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_U)] ||
@@ -3510,10 +3514,14 @@ static AOM_FORCE_INLINE void handle_screen_content_mode_nonrd(
       idtx_rdc.rate += rdc_uv.rate;
       idtx_rdc.dist += rdc_uv.dist;
       idtx_rdc.skip_txfm = idtx_rdc.skip_txfm && rdc_uv.skip_txfm;
-      if (idx_rdcost_y == 0 && rdc_uv.dist > 0 && x->source_variance < 3000 &&
+      if (is_skippable && rdc_uv.dist > 0 && x->source_variance < 3000 &&
           x->content_state_sb.source_sad_nonrd > kMedSad)
         allow_idtx = 0;
     }
+    // Count the same side and skip flag rates as the best mode cost.
+    const int skip_ctx = av1_get_skip_txfm_context(xd);
+    idtx_rdc.rate += best_pickmode->best_side_rate +
+                     x->mode_costs.skip_txfm_cost[skip_ctx][idtx_rdc.skip_txfm];
     int64_t idx_rdcost = RDCOST(x->rdmult, idtx_rdc.rate, idtx_rdc.dist);
     if (allow_idtx && idx_rdcost < search_state->best_rdc.rdcost) {
       best_pickmode->tx_type = IDTX;
