@@ -9,6 +9,9 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
+
+#include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
 #include "config/av1_rtcd.h"
 
@@ -104,27 +107,9 @@ static AOM_FORCE_INLINE void update_yrd_loop_vars_hbd(
 }
 #endif
 
-/*!\brief Calculates RD Cost using Hadamard transform.
- *
- * \ingroup nonrd_mode_search
- * \callgraph
- * \callergraph
- * Calculates RD Cost using Hadamard transform. For low bit depth this function
- * uses low-precision set of functions (16-bit) and 32 bit for high bit depth
- * \param[in]    x              Pointer to structure holding all the data for
-                                the current macroblock
- * \param[in]    this_rdc       Pointer to calculated RD Cost
- * \param[in]    skippable      Pointer to a flag indicating possible tx skip
- * \param[in]    bsize          Current block size
- * \param[in]    tx_size        Transform size
- * \param[in]    is_inter_mode  Flag to indicate inter mode
- *
- * \remark Nothing is returned. Instead, calculated RD cost is placed to
- * \c this_rdc. \c skippable flag is set if there is no non-zero quantized
- * coefficients for Hadamard transform
- */
-void av1_block_yrd(MACROBLOCK *x, RD_STATS *this_rdc, int *skippable,
-                   BLOCK_SIZE bsize, TX_SIZE tx_size) {
+static AOM_FORCE_INLINE void block_yrd_impl(MACROBLOCK *x, RD_STATS *this_rdc,
+                                            int *skippable, BLOCK_SIZE bsize,
+                                            TX_SIZE tx_size) {
   MACROBLOCKD *xd = &x->e_mbd;
   const struct macroblockd_plane *pd = &xd->plane[AOM_PLANE_Y];
   struct macroblock_plane *const p = &x->plane[AOM_PLANE_Y];
@@ -328,6 +313,59 @@ void av1_block_yrd(MACROBLOCK *x, RD_STATS *this_rdc, int *skippable,
   this_rdc->rate = (int)AOMMIN(block_rate, INT_MAX / 2);
 }
 
+#if HAVE_NEON
+// Keep the 16x16 coeff/qcoeff/dqcoeff stack buffers out of the NEON fast-path
+// frame in av1_block_yrd().
+AOM_NOINLINE void av1_block_yrd_generic(MACROBLOCK *x, RD_STATS *this_rdc,
+                                        int *skippable, BLOCK_SIZE bsize,
+                                        TX_SIZE tx_size) {
+  block_yrd_impl(x, this_rdc, skippable, bsize, tx_size);
+}
+#endif  // HAVE_NEON
+
+/*!\brief Calculates RD Cost using Hadamard transform.
+ *
+ * \ingroup nonrd_mode_search
+ * \callgraph
+ * \callergraph
+ * Calculates RD Cost using Hadamard transform. For low bit depth this function
+ * uses low-precision set of functions (16-bit) and 32 bit for high bit depth
+ * \param[in]    x              Pointer to structure holding all the data for
+                                the current macroblock
+ * \param[in]    this_rdc       Pointer to calculated RD Cost
+ * \param[in]    skippable      Pointer to a flag indicating possible tx skip
+ * \param[in]    bsize          Current block size
+ * \param[in]    tx_size        Transform size
+ *
+ * \remark Nothing is returned. Instead, calculated RD cost is placed to
+ * \c this_rdc. \c skippable flag is set if there is no non-zero quantized
+ * coefficients for Hadamard transform
+ */
+void av1_block_yrd(MACROBLOCK *x, RD_STATS *this_rdc, int *skippable,
+                   BLOCK_SIZE bsize, TX_SIZE tx_size) {
+#if HAVE_NEON
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  assert(bsize < BLOCK_SIZES_ALL);
+  if (!is_cur_buf_hbd(xd)) {
+    if (tx_size == TX_16X16) {
+      av1_nonrd_block_yrd_lbd_16x16(x, this_rdc, skippable, bsize);
+      return;
+    }
+    // Right-clipped blocks >= 16 wide stay on av1_block_yrd_generic():
+    // aom_process_hadamard_lp_8x16() packs dual-8x8 coeffs by visible width
+    // while block_yrd_impl() indexes by full width.
+    if (tx_size == TX_8X8 &&
+        (xd->mb_to_right_edge >= 0 || block_size_wide[bsize] < 16)) {
+      av1_nonrd_block_yrd_lbd_8x8(x, this_rdc, skippable, bsize);
+      return;
+    }
+  }
+  av1_block_yrd_generic(x, this_rdc, skippable, bsize, tx_size);
+#else
+  block_yrd_impl(x, this_rdc, skippable, bsize, tx_size);
+#endif  // HAVE_NEON
+}
+
 // Explicitly enumerate the cases so the compiler can generate SIMD for the
 // function. According to the disassembler, gcc generates SSE codes for each of
 // the possible block sizes. The hottest case is tx_width 16, which takes up
@@ -359,31 +397,9 @@ static inline void scale_square_buf_vals(int16_t *dst, int tx_width,
 #undef DO_SCALING
 }
 
-/*!\brief Calculates RD Cost when the block uses Identity transform.
- * Note that this function is only for low bit depth encoding, since it
- * is called in real-time mode for now, which sets high bit depth to 0:
- * -DCONFIG_AV1_HIGHBITDEPTH=0
- *
- * \ingroup nonrd_mode_search
- * \callgraph
- * \callergraph
- * Calculates RD Cost. For low bit depth this function
- * uses low-precision set of functions (16-bit) and 32 bit for high bit depth
- * \param[in]    x              Pointer to structure holding all the data for
-                                the current macroblock
- * \param[in]    pred_buf       Pointer to the prediction buffer
- * \param[in]    pred_stride    Stride for the prediction buffer
- * \param[in]    this_rdc       Pointer to calculated RD Cost
- * \param[in]    skippable      Pointer to a flag indicating possible tx skip
- * \param[in]    bsize          Current block size
- * \param[in]    tx_size        Transform size
- *
- * \remark Nothing is returned. Instead, calculated RD cost is placed to
- * \c this_rdc. \c skippable flag is set if all coefficients are zero.
- */
-void av1_block_yrd_idtx(MACROBLOCK *x, const uint8_t *const pred_buf,
-                        int pred_stride, RD_STATS *this_rdc, int *skippable,
-                        BLOCK_SIZE bsize, TX_SIZE tx_size) {
+static AOM_FORCE_INLINE void block_yrd_idtx_impl(
+    MACROBLOCK *x, const uint8_t *const pred_buf, int pred_stride,
+    RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize, TX_SIZE tx_size) {
   MACROBLOCKD *xd = &x->e_mbd;
   struct macroblock_plane *const p = &x->plane[AOM_PLANE_Y];
   assert(bsize < BLOCK_SIZES_ALL);
@@ -463,6 +479,58 @@ void av1_block_yrd_idtx(MACROBLOCK *x, const uint8_t *const pred_buf,
       ((int64_t)this_rdc->rate << (2 + AV1_PROB_COST_SHIFT)) +
       ((int64_t)eob_cost << AV1_PROB_COST_SHIFT);
   this_rdc->rate = (int)AOMMIN(block_rate, INT_MAX / 2);
+}
+
+#if HAVE_NEON
+// Keep the 16x16 coeff/qcoeff/dqcoeff stack buffers out of the NEON fast-path
+// frame in av1_block_yrd_idtx().
+AOM_NOINLINE void av1_block_yrd_idtx_generic(
+    MACROBLOCK *x, const uint8_t *const pred_buf, int pred_stride,
+    RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize, TX_SIZE tx_size) {
+  block_yrd_idtx_impl(x, pred_buf, pred_stride, this_rdc, skippable, bsize,
+                      tx_size);
+}
+#endif  // HAVE_NEON
+
+/*!\brief Calculates RD Cost when the block uses Identity transform.
+ * Note that this function is only for low bit depth encoding, since it
+ * is called in real-time mode for now, which sets high bit depth to 0:
+ * -DCONFIG_AV1_HIGHBITDEPTH=0
+ *
+ * \ingroup nonrd_mode_search
+ * \callgraph
+ * \callergraph
+ * Calculates RD Cost. For low bit depth this function
+ * uses low-precision set of functions (16-bit) and 32 bit for high bit depth
+ * \param[in]    x              Pointer to structure holding all the data for
+                                the current macroblock
+ * \param[in]    pred_buf       Pointer to the prediction buffer
+ * \param[in]    pred_stride    Stride for the prediction buffer
+ * \param[in]    this_rdc       Pointer to calculated RD Cost
+ * \param[in]    skippable      Pointer to a flag indicating possible tx skip
+ * \param[in]    bsize          Current block size
+ * \param[in]    tx_size        Transform size
+ *
+ * \remark Nothing is returned. Instead, calculated RD cost is placed to
+ * \c this_rdc. \c skippable flag is set if all coefficients are zero.
+ */
+void av1_block_yrd_idtx(MACROBLOCK *x, const uint8_t *const pred_buf,
+                        int pred_stride, RD_STATS *this_rdc, int *skippable,
+                        BLOCK_SIZE bsize, TX_SIZE tx_size) {
+#if HAVE_NEON
+  assert(bsize < BLOCK_SIZES_ALL);
+  assert(tx_size == TX_4X4 || tx_size == TX_8X8 || tx_size == TX_16X16);
+  if (!is_cur_buf_hbd(&x->e_mbd)) {
+    av1_nonrd_block_yrd_idtx_lbd(x, pred_buf, pred_stride, this_rdc, skippable,
+                                 bsize, tx_size);
+    return;
+  }
+  av1_block_yrd_idtx_generic(x, pred_buf, pred_stride, this_rdc, skippable,
+                             bsize, tx_size);
+#else
+  block_yrd_idtx_impl(x, pred_buf, pred_stride, this_rdc, skippable, bsize,
+                      tx_size);
+#endif  // HAVE_NEON
 }
 
 int64_t av1_model_rd_for_sb_uv(AV1_COMP *cpi, BLOCK_SIZE plane_bsize,

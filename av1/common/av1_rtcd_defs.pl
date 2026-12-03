@@ -31,6 +31,7 @@ struct macroblockd;
 /* Encoder forward decls */
 struct cfl_ctx;
 struct macroblock;
+struct RD_STATS;
 struct txfm_param;
 struct OptimizeTxb2dParams;
 struct aom_variance_vtable;
@@ -342,6 +343,12 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
 
   add_proto qw/void av1_quantize_b_qm/, "const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int16_t *zbin_ptr, const int16_t *round_ptr, const int16_t *quant_ptr, const int16_t *quant_shift_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int16_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan, const qm_val_t *qm_ptr, const qm_val_t *iqm_ptr, int log_scale";
   specialize qw/av1_quantize_b_qm avx2 neon/;
+
+  add_proto qw/void av1_nonrd_block_yrd_lbd_8x8/, "struct macroblock *x, struct RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize";
+
+  add_proto qw/void av1_nonrd_block_yrd_lbd_16x16/, "struct macroblock *x, struct RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize";
+
+  add_proto qw/void av1_nonrd_block_yrd_idtx_lbd/, "struct macroblock *x, const uint8_t *const pred_buf, int pred_stride, struct RD_STATS *this_rdc, int *skippable, BLOCK_SIZE bsize, TX_SIZE tx_size";
 
   if (aom_config("CONFIG_HIGHWAY") eq "yes") {
     specialize qw/av1_block_error avx512/;

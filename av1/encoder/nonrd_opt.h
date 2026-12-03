@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_NONRD_OPT_H_
 #define AOM_AV1_ENCODER_NONRD_OPT_H_
 
+#include "config/aom_config.h"
+
 #include "av1/encoder/context_tree.h"
 #include "av1/encoder/rdopt_utils.h"
 #include "av1/encoder/rdopt.h"
@@ -606,6 +608,18 @@ void av1_block_yrd(MACROBLOCK *x, RD_STATS *this_rdc, int *skippable,
 void av1_block_yrd_idtx(MACROBLOCK *x, const uint8_t *const pred_buf,
                         int pred_stride, RD_STATS *this_rdc, int *skippable,
                         BLOCK_SIZE bsize, TX_SIZE tx_size);
+
+/*!\cond */
+#if HAVE_NEON
+void av1_block_yrd_generic(MACROBLOCK *x, RD_STATS *this_rdc, int *skippable,
+                           BLOCK_SIZE bsize, TX_SIZE tx_size);
+
+void av1_block_yrd_idtx_generic(MACROBLOCK *x, const uint8_t *const pred_buf,
+                                int pred_stride, RD_STATS *this_rdc,
+                                int *skippable, BLOCK_SIZE bsize,
+                                TX_SIZE tx_size);
+#endif  // HAVE_NEON
+/*!\endcond */
 
 int64_t av1_model_rd_for_sb_uv(AV1_COMP *cpi, BLOCK_SIZE plane_bsize,
                                MACROBLOCK *x, MACROBLOCKD *xd,
