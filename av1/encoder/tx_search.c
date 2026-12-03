@@ -13,6 +13,7 @@
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "config/aom_config.h"
@@ -23,6 +24,7 @@
 #include "av1/common/cfl.h"
 #include "av1/common/common_data.h"
 #include "av1/common/reconintra.h"
+#include "av1/common/txb_common.h"
 #include "av1/encoder/block.h"
 #include "av1/encoder/hybrid_fwd_txfm.h"
 #include "av1/common/idct.h"
@@ -282,6 +284,150 @@ static AOM_NOINLINE int predict_skip_txfm(const AV1_COMP *cpi, MACROBLOCK *x,
   return 1;
 }
 
+// {0, 1..3, >=4} view of kTxbCtxSkipContexts (av1/common/txb_common.h).
+static const uint8_t kTxbCtxSkipCat[3][3] = {
+  { 1, 2, 3 },
+  { 2, 4, 5 },
+  { 3, 5, 6 },
+};
+
+// SWAR layout: each ENTROPY_CONTEXT byte holds cul_level in bits 0..2 and
+// dc_sign in bits 3..4 (dc_sign != 0 implies cul_level != 0).
+static_assert(sizeof(ENTROPY_CONTEXT) == 1, "");
+static_assert(COEFF_CONTEXT_BITS == 3, "");
+static_assert(COEFF_CONTEXT_MASK == 7, "");
+
+static AOM_FORCE_INLINE uint64_t load_entropy_ctx_u64(const ENTROPY_CONTEXT *p,
+                                                      int units) {
+  assert(units == 1 || units == 2 || units == 4 || units == 8);
+  if (units < 4) {
+    return (uint64_t)(uint8_t)p[0] |
+           ((uint64_t)(uint8_t)p[units - 1] << ((units - 1) * 8));
+  }
+  uint32_t lo, hi;
+  memcpy(&lo, p, sizeof(lo));
+  memcpy(&hi, p + units - 4, sizeof(hi));
+  return (uint64_t)lo | ((uint64_t)hi << ((units - 4) * 8));
+}
+
+static inline void check_entropy_ctx_swar(uint64_t above_bytes,
+                                          uint64_t left_bytes) {
+  (void)above_bytes;
+  (void)left_bytes;
+  assert(((above_bytes | left_bytes) & 0xe0e0e0e0e0e0e0e0ULL) == 0);
+  assert((((above_bytes >> 3) & (above_bytes >> 4)) & 0x0101010101010101ULL) ==
+         0);
+  assert((((left_bytes >> 3) & (left_bytes >> 4)) & 0x0101010101010101ULL) ==
+         0);
+  assert(IMPLIES(above_bytes != 0, (above_bytes & 0x0707070707070707ULL) != 0));
+  assert(IMPLIES(left_bytes != 0, (left_bytes & 0x0707070707070707ULL) != 0));
+}
+
+// Kept out-of-line so 64-pixel dimension fallback loops in
+// get_txb_ctx_general() are not cloned into inline SWAR callers.
+static AOM_NOINLINE void get_txb_ctx_64_fallback(const BLOCK_SIZE plane_bsize,
+                                                 const TX_SIZE tx_size,
+                                                 const int plane,
+                                                 const ENTROPY_CONTEXT *const a,
+                                                 const ENTROPY_CONTEXT *const l,
+                                                 TXB_CTX *const txb_ctx) {
+  get_txb_ctx_general(plane_bsize, tx_size, plane, a, l, txb_ctx);
+}
+
+static AOM_FORCE_INLINE int calc_txb_skip_ctx_swar(const BLOCK_SIZE plane_bsize,
+                                                   const BLOCK_SIZE tx_bsize,
+                                                   const int plane,
+                                                   const uint64_t above_bytes,
+                                                   const uint64_t left_bytes) {
+  if (plane == 0) {
+    if (plane_bsize == tx_bsize) return 0;
+    const int top_cat =
+        (above_bytes != 0) + ((above_bytes & 0x0404040404040404ULL) != 0);
+    const int left_cat =
+        (left_bytes != 0) + ((left_bytes & 0x0404040404040404ULL) != 0);
+    return kTxbCtxSkipCat[top_cat][left_cat];
+  }
+  const int ctx_base = (above_bytes != 0) + (left_bytes != 0);
+  const int ctx_offset =
+      (num_pels_log2_lookup[plane_bsize] > num_pels_log2_lookup[tx_bsize]) ? 10
+                                                                           : 7;
+  return ctx_base + ctx_offset;
+}
+
+static inline void get_txb_ctx_fast(const BLOCK_SIZE plane_bsize,
+                                    const TX_SIZE tx_size, const int plane,
+                                    const ENTROPY_CONTEXT *const a,
+                                    const ENTROPY_CONTEXT *const l,
+                                    TXB_CTX *const txb_ctx) {
+  assert(plane_bsize < BLOCK_SIZES_ALL);
+  assert(tx_size < TX_SIZES_ALL);
+  assert(plane >= 0 && plane < MAX_MB_PLANE);
+  assert(a != NULL && l != NULL);
+  assert(txb_ctx != NULL);
+  const int txw_unit = tx_size_wide_unit[tx_size];
+  const int txh_unit = tx_size_high_unit[tx_size];
+  if (((txw_unit | txh_unit) & 16) != 0) {
+    get_txb_ctx_64_fallback(plane_bsize, tx_size, plane, a, l, txb_ctx);
+    return;
+  }
+  const uint64_t above_bytes = load_entropy_ctx_u64(a, txw_unit);
+  const uint64_t left_bytes = load_entropy_ctx_u64(l, txh_unit);
+  check_entropy_ctx_swar(above_bytes, left_bytes);
+  // Bit 4 is pos sign (dc_val > 0) and bit 3 is neg sign (dc_val < 0).
+  // Bias every lane by +2 so pos - neg + 2 stays in [0..4] without cross-byte
+  // borrows; unused zero lanes (units < 8) also contribute +2, keeping the -16
+  // bias correction exact. pair_sums folds the 8 lanes from 64 to 32 bits
+  // (each lane in [0..8]) before the 4-lane multiply+shift sum.
+  const uint64_t pos = ((above_bytes >> 4) & 0x0101010101010101ULL) +
+                       ((left_bytes >> 4) & 0x0101010101010101ULL);
+  const uint64_t neg = ((above_bytes >> 3) & 0x0101010101010101ULL) +
+                       ((left_bytes >> 3) & 0x0101010101010101ULL);
+  const uint64_t diff = (pos + 0x0202020202020202ULL) - neg;
+  const uint64_t pair_sums = (diff + (diff >> 32)) & 0xffffffffULL;
+  const int dc_sign = (int)(((pair_sums * 0x01010101ULL) >> 24) & 0xff) - 16;
+  txb_ctx->dc_sign_ctx = (dc_sign < 0) + ((dc_sign > 0) << 1);
+  txb_ctx->txb_skip_ctx = calc_txb_skip_ctx_swar(
+      plane_bsize, txsize_to_bsize[tx_size], plane, above_bytes, left_bytes);
+#ifndef NDEBUG
+  TXB_CTX ref_ctx;
+  get_txb_ctx_general(plane_bsize, tx_size, plane, a, l, &ref_ctx);
+  assert(ref_ctx.txb_skip_ctx == txb_ctx->txb_skip_ctx &&
+         ref_ctx.dc_sign_ctx == txb_ctx->dc_sign_ctx);
+#endif
+}
+
+// Returns the txb_skip_ctx field computed by get_txb_ctx_fast(), skipping the
+// dc_sign_ctx computation.
+static inline int get_txb_skip_ctx_only(const BLOCK_SIZE plane_bsize,
+                                        const TX_SIZE tx_size, const int plane,
+                                        const ENTROPY_CONTEXT *const a,
+                                        const ENTROPY_CONTEXT *const l) {
+  assert(plane_bsize < BLOCK_SIZES_ALL);
+  assert(tx_size < TX_SIZES_ALL);
+  assert(plane >= 0 && plane < MAX_MB_PLANE);
+  assert(a != NULL && l != NULL);
+  const BLOCK_SIZE tx_bsize = txsize_to_bsize[tx_size];
+  if (plane == 0 && plane_bsize == tx_bsize) return 0;
+  const int txw_unit = tx_size_wide_unit[tx_size];
+  const int txh_unit = tx_size_high_unit[tx_size];
+  if (((txw_unit | txh_unit) & 16) != 0) {
+    TXB_CTX txb_ctx;
+    get_txb_ctx_64_fallback(plane_bsize, tx_size, plane, a, l, &txb_ctx);
+    return txb_ctx.txb_skip_ctx;
+  }
+  const uint64_t above_bytes = load_entropy_ctx_u64(a, txw_unit);
+  const uint64_t left_bytes = load_entropy_ctx_u64(l, txh_unit);
+  check_entropy_ctx_swar(above_bytes, left_bytes);
+  const int skip_ctx = calc_txb_skip_ctx_swar(plane_bsize, tx_bsize, plane,
+                                              above_bytes, left_bytes);
+#ifndef NDEBUG
+  TXB_CTX ref_ctx;
+  get_txb_ctx_general(plane_bsize, tx_size, plane, a, l, &ref_ctx);
+  assert(ref_ctx.txb_skip_ctx == skip_ctx);
+#endif
+  return skip_ctx;
+}
+
 // Used to set proper context for early termination with skip = 1.
 static inline void set_skip_txfm(MACROBLOCK *x, RD_STATS *rd_stats,
                                  BLOCK_SIZE bsize, int64_t dist) {
@@ -307,11 +453,11 @@ static inline void set_skip_txfm(MACROBLOCK *x, RD_STATS *rd_stats,
   // 4 * zero_blk_rate where zero_blk_rate corresponds to coding of one 64x64 tx
   // block as 'all zeros'
   const TX_SIZE txs_ctx = get_txsize_entropy_ctx(tx_size);
-  TXB_CTX txb_ctx;
-  get_txb_ctx(bsize, tx_size, 0, xd->plane[0].above_entropy_context,
-              xd->plane[0].left_entropy_context, &txb_ctx);
+  const int skip_ctx = get_txb_skip_ctx_only(bsize, tx_size, 0,
+                                             xd->plane[0].above_entropy_context,
+                                             xd->plane[0].left_entropy_context);
   const int zero_blk_rate = x->coeff_costs.coeff_costs[txs_ctx][PLANE_TYPE_Y]
-                                .txb_skip_cost[txb_ctx.txb_skip_ctx][1];
+                                .txb_skip_cost[skip_ctx][1];
   rd_stats->rate = zero_blk_rate *
                    (block_size_wide[bsize] >> tx_size_wide_log2[tx_size]) *
                    (block_size_high[bsize] >> tx_size_high_log2[tx_size]);
@@ -2091,13 +2237,12 @@ static inline void predict_dc_only_from_stats(
     best_rd_stats->sse = best_rd_stats->dist;
 
     const TX_SIZE txs_ctx = get_txsize_entropy_ctx(tx_size);
-    TXB_CTX txb_ctx_tmp;
     const PLANE_TYPE plane_type = get_plane_type(plane);
-    get_txb_ctx(plane_bsize, tx_size, plane,
-                xd->plane[plane].above_entropy_context,
-                xd->plane[plane].left_entropy_context, &txb_ctx_tmp);
+    const int skip_ctx = get_txb_skip_ctx_only(
+        plane_bsize, tx_size, plane, xd->plane[plane].above_entropy_context,
+        xd->plane[plane].left_entropy_context);
     const int zero_blk_rate = x->coeff_costs.coeff_costs[txs_ctx][plane_type]
-                                  .txb_skip_cost[txb_ctx_tmp.txb_skip_ctx][1];
+                                  .txb_skip_cost[skip_ctx][1];
     best_rd_stats->rate = zero_blk_rate;
 
     best_rd_stats->rdcost =
@@ -2633,7 +2778,7 @@ static inline void try_tx_block_no_split(
   const ENTROPY_CONTEXT *const ptl = tl + blk_row;
   const TX_SIZE txs_ctx = get_txsize_entropy_ctx(tx_size);
   TXB_CTX txb_ctx;
-  get_txb_ctx(plane_bsize, tx_size, 0, pta, ptl, &txb_ctx);
+  get_txb_ctx_fast(plane_bsize, tx_size, 0, pta, ptl, &txb_ctx);
   const int zero_blk_rate = x->coeff_costs.coeff_costs[txs_ctx][PLANE_TYPE_Y]
                                 .txb_skip_cost[txb_ctx.txb_skip_ctx][1];
   rd_stats->zero_rate = zero_blk_rate;
@@ -3362,7 +3507,7 @@ static inline void block_rd_txfm_multi(
   ENTROPY_CONTEXT *const pta = t_above + blk_col;
   ENTROPY_CONTEXT *const ptl = t_left + blk_row;
   TXB_CTX txb_ctx;
-  get_txb_ctx(plane_bsize, tx_size, plane, pta, ptl, &txb_ctx);
+  get_txb_ctx_fast(plane_bsize, tx_size, plane, pta, ptl, &txb_ctx);
 
   RD_STATS this_rd_stats;
   search_tx_type(cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size,
@@ -3464,7 +3609,7 @@ int64_t av1_estimate_txfm_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
       ENTROPY_CONTEXT *a = t_above + blk_col;
       ENTROPY_CONTEXT *l = t_left + blk_row;
       TXB_CTX txb_ctx;
-      get_txb_ctx(bs, tx_size, 0, a, l, &txb_ctx);
+      get_txb_ctx_fast(bs, tx_size, 0, a, l, &txb_ctx);
 
       TxfmParam txfm_param;
       QUANT_PARAM quant_param;
@@ -3566,7 +3711,7 @@ static inline void tx_block_yrd(const AV1_COMP *cpi, MACROBLOCK *x, int blk_row,
     ENTROPY_CONTEXT *tl = left_ctx + blk_row;
     const TX_SIZE txs_ctx = get_txsize_entropy_ctx(tx_size);
     TXB_CTX txb_ctx;
-    get_txb_ctx(plane_bsize, tx_size, 0, ta, tl, &txb_ctx);
+    get_txb_ctx_fast(plane_bsize, tx_size, 0, ta, tl, &txb_ctx);
 
     const int zero_blk_rate =
         x->coeff_costs.coeff_costs[txs_ctx][get_plane_type(0)]
@@ -4263,8 +4408,9 @@ void av1_txfm_rd_in_plane(MACROBLOCK *x, const AV1_COMP *cpi,
     }
     const struct macroblockd_plane *const pd = &xd->plane[plane];
     TXB_CTX txb_ctx;
-    get_txb_ctx(plane_bsize, plane_tx_size, plane, pd->above_entropy_context,
-                pd->left_entropy_context, &txb_ctx);
+    get_txb_ctx_fast(plane_bsize, plane_tx_size, plane,
+                     pd->above_entropy_context, pd->left_entropy_context,
+                     &txb_ctx);
     search_tx_type(cpi, x, plane, 0, 0, 0, plane_bsize, plane_tx_size, &txb_ctx,
                    ftxs_mode, ref_best_rd - current_rd, precalc_sse,
                    precalc_sum, rd_stats);
