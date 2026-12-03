@@ -149,7 +149,7 @@ uint64_t av1_sub_sum_sse_lbd_c(const uint8_t *src, int src_stride,
       const int d = (int)sr[c] - (int)dr[c];
       fr[c] = (int16_t)d;
       acc_sum += d;
-      sse += (uint64_t)(d * d);
+      sse += (uint64_t)((int64_t)d * d);
     }
   }
   *sum = acc_sum;

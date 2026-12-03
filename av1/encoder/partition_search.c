@@ -1775,6 +1775,9 @@ static PICK_MODE_CONTEXT *get_or_reset_pmc_rd(const AV1_COMP *cpi,
       aom_internal_error(td->mb.e_mbd.error_info, AOM_CODEC_MEM_ERROR,
                          "Failed to allocate PICK_MODE_CONTEXT");
     }
+    // aom_internal_error() does not return here because the encoder always
+    // sets up setjmp() before encoding.
+    assert(*ctx != NULL);
   } else {
     assert((*ctx)->num_4x4_blk ==
            (block_size_wide[bsize] * block_size_high[bsize]) / 16);

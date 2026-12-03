@@ -71,16 +71,16 @@ void *aom_memalign(size_t align, size_t size) {
 void *aom_malloc(size_t size) { return aom_memalign(DEFAULT_ALIGNMENT, size); }
 
 void *aom_calloc(size_t num, size_t size) {
-  if (!check_size_argument_overflow(num, size, DEFAULT_ALIGNMENT)) return NULL;
+  const size_t align = DEFAULT_ALIGNMENT;
+  if (!check_size_argument_overflow(num, size, align)) return NULL;
   const size_t total_size = num * size;
-  const size_t aligned_size =
-      total_size + GetAllocationPaddingSize(DEFAULT_ALIGNMENT);
+  const size_t aligned_size = total_size + GetAllocationPaddingSize(align);
   // Use calloc() for larger buffers so freshly mapped/sbrk'd pages avoid an
   // explicit zero-fill pass; keep malloc() + memset() for small buffers.
   const int use_calloc = aligned_size > 4096;
   void *const addr =
       use_calloc ? calloc(1, aligned_size) : malloc(aligned_size);
-  void *const x = align_and_set_malloc_addr(addr, DEFAULT_ALIGNMENT);
+  void *const x = align_and_set_malloc_addr(addr, align);
   if (x && !use_calloc) {
     memset(x, 0, total_size);
   }
