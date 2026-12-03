@@ -241,11 +241,14 @@ int av1_vector_match(const int16_t *ref, const int16_t *src, int bwl,
                      int search_size_top, int search_size_bottom,
                      int full_search, int *sad);
 
+// A nonzero keep_sad tells that the caller drops a vector whose sad is not
+// below keep_sad and below half the zero mv sad. The search is then skipped
+// when it cannot find such a vector, and the zero mv is returned.
 unsigned int av1_int_pro_motion_estimation(
     const struct AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int mi_row,
     int mi_col, const MV *ref_mv, unsigned int *y_sad_zero,
     int me_search_size_col, int me_search_size_row, int is_var_part,
-    int use_larger_search);
+    int use_larger_search, unsigned int keep_sad);
 
 int av1_refining_search_8p_c(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                              const FULLPEL_MV start_mv, FULLPEL_MV *best_mv);

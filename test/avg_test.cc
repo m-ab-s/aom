@@ -883,6 +883,115 @@ TEST_P(VectorMatchTest, DISABLED_Speed) {
 
 INSTANTIATE_TEST_SUITE_P(Full, VectorMatchTest, ::testing::Range(2, 6));
 
+using VectorSadBelowFunc = bool (*)(const int16_t *ref, const int16_t *src,
+                                    int bwl, int num, int max_sad);
+
+using VectorSadBelowParam =
+    std::tuple<int, VectorSadBelowFunc, VectorSadBelowFunc>;
+
+class VectorSadBelowTest
+    : public ::testing::TestWithParam<VectorSadBelowParam> {
+ public:
+  VectorSadBelowTest()
+      : bwl_(GET_PARAM(0)), width_(4 << bwl_), c_func_(GET_PARAM(1)),
+        simd_func_(GET_PARAM(2)), rnd_(ACMRandom::DeterministicSeed()) {}
+
+ protected:
+  static const int kMaxValue = 510;
+
+  // The ref vector is exactly as long as num offsets need, so a sanitizer
+  // build catches reads past its end. A noisy copy of one ref position gives
+  // a small sad there.
+  void SetVectors(int num, bool match) {
+    ref_.resize(num + width_ - 1);
+    src_.resize(width_);
+    for (auto &v : ref_) v = Random();
+    for (auto &v : src_) v = Random();
+    if (match) {
+      const int pos = rnd_.Rand16() % num;
+      for (int i = 0; i < width_; ++i) {
+        int v = ref_[pos + i] + rnd_.Rand8() % 9 - 4;
+        if (v < 0) v = 0;
+        if (v > kMaxValue) v = kMaxValue;
+        src_[i] = static_cast<int16_t>(v);
+      }
+    }
+  }
+
+  int MinSad(int num) const {
+    int min_sad = INT_MAX;
+    for (int d = 0; d < num; ++d) {
+      int sad = 0;
+      for (int i = 0; i < width_; ++i) sad += abs(ref_[d + i] - src_[i]);
+      min_sad = std::min(min_sad, sad);
+    }
+    return min_sad;
+  }
+
+  // Checks limits around the smallest sad, where the answer flips.
+  void CheckOutput(int num) {
+    const int min_sad = MinSad(num);
+    const int limits[] = { 0,           1,     min_sad - 1, min_sad,
+                           min_sad + 1, 65535, 65536,       INT_MAX };
+    for (int max_sad : limits) {
+      const bool expected = min_sad < max_sad;
+      ASSERT_EQ(expected, c_func_(ref_.data(), src_.data(), bwl_, num, max_sad))
+          << "num " << num << " max_sad " << max_sad;
+      bool simd = false;
+      API_REGISTER_STATE_CHECK(
+          simd = simd_func_(ref_.data(), src_.data(), bwl_, num, max_sad));
+      ASSERT_EQ(expected, simd) << "num " << num << " max_sad " << max_sad;
+    }
+  }
+
+  int16_t Random() { return rnd_.Rand16() % (kMaxValue + 1); }
+
+  int bwl_;
+  int width_;
+  VectorSadBelowFunc c_func_;
+  VectorSadBelowFunc simd_func_;
+  ACMRandom rnd_;
+  std::vector<int16_t> ref_;
+  std::vector<int16_t> src_;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(VectorSadBelowTest);
+
+TEST_P(VectorSadBelowTest, Random) {
+  for (int num = 1; num <= 1025; num += num < 64 ? 1 : 15) {
+    SetVectors(num, false);
+    CheckOutput(num);
+  }
+}
+
+TEST_P(VectorSadBelowTest, Match) {
+  for (int num = 1; num <= 1025; num += num < 64 ? 1 : 15) {
+    SetVectors(num, true);
+    CheckOutput(num);
+  }
+}
+
+TEST_P(VectorSadBelowTest, Long) {
+  const int nums[] = { 2049, 4097, 4567 };
+  for (int num : nums) {
+    SetVectors(num, false);
+    CheckOutput(num);
+    SetVectors(num, true);
+    CheckOutput(num);
+  }
+}
+
+TEST_P(VectorSadBelowTest, Extremes) {
+  const int values[] = { 0, kMaxValue };
+  const int num = 1025;
+  for (int ref_value : values) {
+    for (int src_value : values) {
+      ref_.assign(num + width_ - 1, static_cast<int16_t>(ref_value));
+      src_.assign(width_, static_cast<int16_t>(src_value));
+      CheckOutput(num);
+    }
+  }
+}
+
 using std::make_tuple;
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1195,7 +1304,15 @@ INSTANTIATE_TEST_SUITE_P(
                       make_tuple(3, &aom_vector_var_c, &aom_vector_var_neon),
                       make_tuple(4, &aom_vector_var_c, &aom_vector_var_neon),
                       make_tuple(5, &aom_vector_var_c, &aom_vector_var_neon)));
-#endif
+
+INSTANTIATE_TEST_SUITE_P(
+    NEON, VectorSadBelowTest,
+    ::testing::Values(
+        make_tuple(2, &aom_vector_sad_below_c, &aom_vector_sad_below_neon),
+        make_tuple(3, &aom_vector_sad_below_c, &aom_vector_sad_below_neon),
+        make_tuple(4, &aom_vector_sad_below_c, &aom_vector_sad_below_neon),
+        make_tuple(5, &aom_vector_sad_below_c, &aom_vector_sad_below_neon)));
+#endif  // HAVE_NEON
 
 #if HAVE_SVE
 INSTANTIATE_TEST_SUITE_P(
@@ -1205,6 +1322,16 @@ INSTANTIATE_TEST_SUITE_P(
                       make_tuple(4, &aom_vector_var_c, &aom_vector_var_sve),
                       make_tuple(5, &aom_vector_var_c, &aom_vector_var_sve)));
 #endif  // HAVE_SVE
+
+#if HAVE_SSE2
+INSTANTIATE_TEST_SUITE_P(
+    SSE2, VectorSadBelowTest,
+    ::testing::Values(
+        make_tuple(2, &aom_vector_sad_below_c, &aom_vector_sad_below_sse2),
+        make_tuple(3, &aom_vector_sad_below_c, &aom_vector_sad_below_sse2),
+        make_tuple(4, &aom_vector_sad_below_c, &aom_vector_sad_below_sse2),
+        make_tuple(5, &aom_vector_sad_below_c, &aom_vector_sad_below_sse2)));
+#endif  // HAVE_SSE2
 
 #if HAVE_SSE4_1
 INSTANTIATE_TEST_SUITE_P(

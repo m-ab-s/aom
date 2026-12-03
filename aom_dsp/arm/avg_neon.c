@@ -11,6 +11,7 @@
 
 #include <arm_neon.h>
 #include <assert.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 #include "config/aom_config.h"
@@ -334,6 +335,121 @@ void aom_vector_xcorr_x16_neon(const int16_t *ref, const int16_t *src, int bwl,
     int32x4_t total = sum[0][k];
     for (int j = 1; j < kSets; ++j) total = vaddq_s32(total, sum[j][k]);
     vst1q_s32(xcorr + 4 * k, total);
+  }
+}
+
+static inline uint32_t vector_sad_neon(const int16_t *ref, const int16_t *src,
+                                       int width) {
+  uint16x8_t sad = vdupq_n_u16(0);
+  for (int i = 0; i < width; i += 8) {
+    sad = vabaq_u16(sad, vreinterpretq_u16_s16(vld1q_s16(ref + i)),
+                    vreinterpretq_u16_s16(vld1q_s16(src + i)));
+  }
+  return horizontal_add_u16x8(sad);
+}
+
+static inline bool any_lane_set_u16x8(uint16x8_t a) {
+#if AOM_ARCH_AARCH64
+  return vmaxvq_u16(a) != 0;
+#else
+  const uint64x2_t b = vreinterpretq_u64_u16(a);
+  return (vgetq_lane_u64(b, 0) | vgetq_lane_u64(b, 1)) != 0;
+#endif
+}
+
+// Sad of the sums of 4 entries for 16 offsets, lanes of lo and hi. ref4[n] is
+// the sum of 4 ref entries from n on.
+static AOM_FORCE_INLINE void vector_sad4_x16(const uint16_t *ref4,
+                                             const uint16x8_t *src4, int groups,
+                                             uint16x8_t *lo, uint16x8_t *hi) {
+  uint16x8_t sum[4] = { vdupq_n_u16(0), vdupq_n_u16(0), vdupq_n_u16(0),
+                        vdupq_n_u16(0) };
+  for (int g = 0; g < groups; g += 2) {
+    const uint16x8_t r0 = vld1q_u16(ref4 + 4 * g);
+    const uint16x8_t r1 = vld1q_u16(ref4 + 4 * g + 4);
+    const uint16x8_t r2 = vld1q_u16(ref4 + 4 * g + 8);
+    const uint16x8_t r3 = vld1q_u16(ref4 + 4 * g + 12);
+    sum[0] = vabaq_u16(sum[0], r0, src4[g]);
+    sum[1] = vabaq_u16(sum[1], r1, src4[g + 1]);
+    sum[2] = vabaq_u16(sum[2], r2, src4[g]);
+    sum[3] = vabaq_u16(sum[3], r3, src4[g + 1]);
+  }
+  *lo = vaddq_u16(sum[0], sum[1]);
+  *hi = vaddq_u16(sum[2], sum[3]);
+}
+
+static AOM_FORCE_INLINE bool vector_sad_below_neon(const int16_t *ref,
+                                                   const int16_t *src, int bwl,
+                                                   int num, int max_sad) {
+  const int width = 4 << bwl;
+  const int groups = width >> 2;
+  // Sums of 4 entries: dynamic range [0, 2040], so the sad of up to 32 of
+  // them fits in 16 bits.
+  uint16x8_t src4[32];
+  for (int g = 0; g < groups; ++g) {
+    src4[g] = vdupq_n_u16(src[4 * g] + src[4 * g + 1] + src[4 * g + 2] +
+                          src[4 * g + 3]);
+  }
+  const uint16x8_t limit = vdupq_n_u16((uint16_t)max_sad);
+  const uint16x8_t lane = vcombine_u16(vcreate_u16(0x0003000200010000ULL),
+                                       vcreate_u16(0x0007000600050004ULL));
+
+  enum { kTile = 512 };
+  uint16_t ref4[kTile + 128 + 16];
+  for (int t0 = 0; t0 < num; t0 += kTile) {
+    const int tile = AOMMIN(kTile, num - t0);
+    const int16_t *r = ref + t0;
+    const int num4 = tile + width - 4;
+    int n = 0;
+    for (; n + 8 <= num4; n += 8) {
+      const int16x8_t a = vaddq_s16(vld1q_s16(r + n), vld1q_s16(r + n + 1));
+      const int16x8_t b = vaddq_s16(vld1q_s16(r + n + 2), vld1q_s16(r + n + 3));
+      vst1q_u16(ref4 + n, vreinterpretq_u16_s16(vaddq_s16(a, b)));
+    }
+    // The tail and the padding read by the lanes past the tile.
+    for (; n < num4 + 16; ++n) {
+      ref4[n] = n < num4 ? r[n] + r[n + 1] + r[n + 2] + r[n + 3] : 0;
+    }
+
+    for (int b = 0; b < tile; b += 16) {
+      uint16x8_t lo, hi;
+      vector_sad4_x16(ref4 + b, src4, groups, &lo, &hi);
+      const uint16x8_t valid_lo = vcltq_u16(lane, vdupq_n_u16(tile - b));
+      const uint16x8_t valid_hi =
+          vcltq_u16(vaddq_u16(lane, vdupq_n_u16(8)), vdupq_n_u16(tile - b));
+      const uint16x8_t below_lo = vandq_u16(vcltq_u16(lo, limit), valid_lo);
+      const uint16x8_t below_hi = vandq_u16(vcltq_u16(hi, limit), valid_hi);
+      if (!any_lane_set_u16x8(vorrq_u16(below_lo, below_hi))) continue;
+
+      // The bound is below max_sad, so check the full sad.
+      uint16_t below[16];
+      vst1q_u16(below, below_lo);
+      vst1q_u16(below + 8, below_hi);
+      for (int k = 0; k < 16; ++k) {
+        if (below[k] &&
+            vector_sad_neon(r + b + k, src, width) < (uint32_t)max_sad) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool aom_vector_sad_below_neon(const int16_t *ref, const int16_t *src, int bwl,
+                               int num, int max_sad) {
+  assert(bwl >= 2 && bwl <= 5);
+  // The 16 bit sums need max_sad to fit.
+  if (max_sad > UINT16_MAX) {
+    return aom_vector_sad_below_c(ref, src, bwl, num, max_sad);
+  }
+  if (max_sad <= 0) return false;
+  // Constant widths let the compiler unroll the group loop.
+  switch (bwl) {
+    case 2: return vector_sad_below_neon(ref, src, 2, num, max_sad);
+    case 3: return vector_sad_below_neon(ref, src, 3, num, max_sad);
+    case 4: return vector_sad_below_neon(ref, src, 4, num, max_sad);
+    default: return vector_sad_below_neon(ref, src, 5, num, max_sad);
   }
 }
 

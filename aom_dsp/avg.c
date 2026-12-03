@@ -10,6 +10,7 @@
  */
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 #include "config/aom_dsp_rtcd.h"
@@ -587,4 +588,33 @@ void aom_vector_xcorr_x16_c(const int16_t *ref, const int16_t *src, int bwl,
     for (int i = 0; i < width; ++i) sum += ref[d + i] * src[i];
     xcorr[d] = sum;
   }
+}
+
+// ref: [0 - 510]
+// src: [0 - 510]
+// bwl: {2, 3, 4, 5}
+// Returns true when the sad of src against ref at some offset below num is
+// below max_sad. The sad of sums of 4 entries is a lower bound of the sad, so
+// the full sad is only needed at offsets where that bound is below max_sad.
+bool aom_vector_sad_below_c(const int16_t *ref, const int16_t *src, int bwl,
+                            int num, int max_sad) {
+  assert(bwl >= 2 && bwl <= 5);
+  if (max_sad <= 0) return false;
+  const int width = 4 << bwl;
+  int src4[32];
+  for (int g = 0; g < width / 4; ++g) {
+    src4[g] = src[4 * g] + src[4 * g + 1] + src[4 * g + 2] + src[4 * g + 3];
+  }
+  for (int d = 0; d < num; ++d) {
+    int bound = 0;
+    for (int g = 0; g < width / 4; ++g) {
+      const int16_t *r = ref + d + 4 * g;
+      bound += abs(r[0] + r[1] + r[2] + r[3] - src4[g]);
+    }
+    if (bound >= max_sad) continue;
+    int sad = 0;
+    for (int i = 0; i < width; ++i) sad += abs(ref[d + i] - src[i]);
+    if (sad < max_sad) return true;
+  }
+  return false;
 }

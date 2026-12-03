@@ -11,9 +11,11 @@
 
 #include <assert.h>
 #include <immintrin.h>
+#include <stdbool.h>
 
 #include "config/aom_dsp_rtcd.h"
 #include "aom/aom_integer.h"
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/x86/bitdepth_conversion_sse2.h"
 #include "aom_dsp/x86/mem_sse2.h"
 #include "aom_dsp/x86/synonyms.h"
@@ -730,4 +732,120 @@ void aom_vector_xcorr_x16_sse2(const int16_t *ref, const int16_t *src, int bwl,
   _mm_storeu_si128(out + 1, _mm_unpackhi_epi32(sum[0], sum[1]));
   _mm_storeu_si128(out + 2, _mm_unpacklo_epi32(sum[2], sum[3]));
   _mm_storeu_si128(out + 3, _mm_unpackhi_epi32(sum[2], sum[3]));
+}
+
+static inline __m128i abs_diff_epi16(__m128i a, __m128i b) {
+  return _mm_sub_epi16(_mm_max_epi16(a, b), _mm_min_epi16(a, b));
+}
+
+static inline int vector_sad_sse2(const int16_t *ref, const int16_t *src,
+                                  int width) {
+  __m128i sad = _mm_setzero_si128();
+  for (int i = 0; i < width; i += 8) {
+    const __m128i r = _mm_loadu_si128((const __m128i *)(ref + i));
+    const __m128i s = _mm_loadu_si128((const __m128i *)(src + i));
+    sad = _mm_add_epi16(sad, abs_diff_epi16(r, s));
+  }
+  sad = _mm_madd_epi16(sad, _mm_set1_epi16(1));
+  sad = _mm_add_epi32(sad, _mm_srli_si128(sad, 8));
+  sad = _mm_add_epi32(sad, _mm_srli_si128(sad, 4));
+  return _mm_cvtsi128_si32(sad);
+}
+
+// Bit mask of the 16 offsets from ref4 on whose sad of the sums of 4 entries
+// is below limit, two bits per offset.
+static AOM_FORCE_INLINE uint32_t vector_sad4_below_x16(const int16_t *ref4,
+                                                       const __m128i *src4,
+                                                       int groups,
+                                                       __m128i limit) {
+  __m128i sum[4] = { _mm_setzero_si128(), _mm_setzero_si128(),
+                     _mm_setzero_si128(), _mm_setzero_si128() };
+  for (int g = 0; g < groups; g += 2) {
+    const __m128i r0 = _mm_loadu_si128((const __m128i *)(ref4 + 4 * g));
+    const __m128i r1 = _mm_loadu_si128((const __m128i *)(ref4 + 4 * g + 4));
+    const __m128i r2 = _mm_loadu_si128((const __m128i *)(ref4 + 4 * g + 8));
+    const __m128i r3 = _mm_loadu_si128((const __m128i *)(ref4 + 4 * g + 12));
+    sum[0] = _mm_add_epi16(sum[0], abs_diff_epi16(r0, src4[g]));
+    sum[1] = _mm_add_epi16(sum[1], abs_diff_epi16(r1, src4[g + 1]));
+    sum[2] = _mm_add_epi16(sum[2], abs_diff_epi16(r2, src4[g]));
+    sum[3] = _mm_add_epi16(sum[3], abs_diff_epi16(r3, src4[g + 1]));
+  }
+  // The sums are unsigned 16 bit, and limit - sum saturates to 0 unless the
+  // sum is below limit.
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i lo = _mm_subs_epu16(limit, _mm_add_epi16(sum[0], sum[1]));
+  const __m128i hi = _mm_subs_epu16(limit, _mm_add_epi16(sum[2], sum[3]));
+  const uint32_t not_below =
+      (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi16(lo, zero)) |
+      ((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi16(hi, zero)) << 16);
+  return ~not_below;
+}
+
+static AOM_FORCE_INLINE bool vector_sad_below_sse2(const int16_t *ref,
+                                                   const int16_t *src, int bwl,
+                                                   int num, int max_sad) {
+  const int width = 4 << bwl;
+  const int groups = width >> 2;
+  // Sums of 4 entries: dynamic range [0, 2040], so the sad of up to 32 of
+  // them fits in 16 bits.
+  __m128i src4[32];
+  for (int g = 0; g < groups; ++g) {
+    src4[g] = _mm_set1_epi16((int16_t)(src[4 * g] + src[4 * g + 1] +
+                                       src[4 * g + 2] + src[4 * g + 3]));
+  }
+  const __m128i limit = _mm_set1_epi16((int16_t)max_sad);
+
+  enum { kTile = 512 };
+  int16_t ref4[kTile + 128 + 16];
+  for (int t0 = 0; t0 < num; t0 += kTile) {
+    const int tile = AOMMIN(kTile, num - t0);
+    const int16_t *r = ref + t0;
+    const int num4 = tile + width - 4;
+    int n = 0;
+    for (; n + 8 <= num4; n += 8) {
+      const __m128i a =
+          _mm_add_epi16(_mm_loadu_si128((const __m128i *)(r + n)),
+                        _mm_loadu_si128((const __m128i *)(r + n + 1)));
+      const __m128i b =
+          _mm_add_epi16(_mm_loadu_si128((const __m128i *)(r + n + 2)),
+                        _mm_loadu_si128((const __m128i *)(r + n + 3)));
+      _mm_storeu_si128((__m128i *)(ref4 + n), _mm_add_epi16(a, b));
+    }
+    // The tail and the padding read by the lanes past the tile.
+    for (; n < num4 + 16; ++n) {
+      ref4[n] = n < num4 ? r[n] + r[n + 1] + r[n + 2] + r[n + 3] : 0;
+    }
+
+    for (int b = 0; b < tile; b += 16) {
+      uint32_t below = vector_sad4_below_x16(ref4 + b, src4, groups, limit);
+      if (tile - b < 16) below &= (1u << (2 * (tile - b))) - 1;
+      if (!below) continue;
+
+      // The bound is below max_sad, so check the full sad.
+      for (int k = 0; k < 16; ++k) {
+        if ((below >> (2 * k) & 1) &&
+            vector_sad_sse2(r + b + k, src, width) < max_sad) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool aom_vector_sad_below_sse2(const int16_t *ref, const int16_t *src, int bwl,
+                               int num, int max_sad) {
+  assert(bwl >= 2 && bwl <= 5);
+  // The 16 bit sums need max_sad to fit.
+  if (max_sad > UINT16_MAX) {
+    return aom_vector_sad_below_c(ref, src, bwl, num, max_sad);
+  }
+  if (max_sad <= 0) return false;
+  // Constant widths let the compiler unroll the group loop.
+  switch (bwl) {
+    case 2: return vector_sad_below_sse2(ref, src, 2, num, max_sad);
+    case 3: return vector_sad_below_sse2(ref, src, 3, num, max_sad);
+    case 4: return vector_sad_below_sse2(ref, src, 4, num, max_sad);
+    default: return vector_sad_below_sse2(ref, src, 5, num, max_sad);
+  }
 }

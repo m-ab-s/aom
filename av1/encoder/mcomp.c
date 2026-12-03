@@ -2269,6 +2269,20 @@ int av1_vector_match(const int16_t *ref, const int16_t *src, int bwl,
   return (center - search_size_top);
 }
 
+// Returns true when some offset of a full vector search can give a block sad
+// below max_sad. The projections hold block sums shifted down by norm, so the
+// block sad is at least (sad << norm) - ((1 << norm) - 1) * width, with sad the
+// sad of the projections.
+static bool vector_may_match(const int16_t *ref, const int16_t *src, int bwl,
+                             int num, int norm, unsigned int max_sad) {
+  // No sad is below 0.
+  if (max_sad == 0) return false;
+  const int width = 4 << bwl;
+  const int limit = (int)max_sad + ((1 << norm) - 1) * width;
+  return aom_vector_sad_below(ref, src, bwl, num,
+                              (limit + (1 << norm) - 1) >> norm);
+}
+
 // A special fast version of motion search used in rt mode.
 // The search window along columns and row is given by:
 //  +/- me_search_size_col/row.
@@ -2276,7 +2290,7 @@ unsigned int av1_int_pro_motion_estimation(
     const AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int mi_row,
     int mi_col, const MV *ref_mv, unsigned int *y_sad_zero,
     int me_search_size_col, int me_search_size_row, int is_var_part,
-    int use_larger_search) {
+    int use_larger_search, unsigned int keep_sad) {
   const AV1_COMMON *const cm = &cpi->common;
   MACROBLOCKD *xd = &x->e_mbd;
   // Assert that the aom_internal_error() call does a long jump.
@@ -2334,7 +2348,7 @@ unsigned int av1_int_pro_motion_estimation(
   uint8_t const *ref_buf, *src_buf;
   int_mv *best_int_mv = &xd->mi[0]->mv[0];
   unsigned int best_sad, tmp_sad, this_sad[4];
-  int best_sad_col, best_sad_row;
+  int best_sad_col = 0, best_sad_row = 0;
   const int row_norm_factor = mi_size_high_log2[bsize] + 1;
   const int col_norm_factor = 3 + (bw >> 5);
   const YV12_BUFFER_CONFIG *scaled_ref_frame =
@@ -2405,27 +2419,52 @@ unsigned int av1_int_pro_motion_estimation(
   aom_int_pro_row(src_hbuf, src_buf, src_stride, bw, bh, row_norm_factor);
   aom_int_pro_col(src_vbuf, src_buf, src_stride, bw, bh, col_norm_factor);
 
-  // Find the best match per 1-D search
-  best_int_mv->as_fullmv.col = av1_vector_match(
-      hbuf, src_hbuf, mi_size_wide_log2[bsize], search_size_width_left,
-      search_size_width_right, full_search, &best_sad_col);
-  best_int_mv->as_fullmv.row = av1_vector_match(
-      vbuf, src_vbuf, mi_size_high_log2[bsize], search_size_height_top,
-      search_size_height_bottom, full_search, &best_sad_row);
+  // Skip the search when no offset can give a vector the caller keeps. The 1-D
+  // bound holds because screen content moves along one axis only and a scroll
+  // superblock gets no refinement below.
+  unsigned int zero_sad = 0;
+  bool have_zero_sad = false;
+  bool may_match = true;
+  if (keep_sad > 0 && is_screen && full_search && scroll_superblock) {
+    zero_sad = cpi->ppi->fn_ptr[bsize].sdf(x->plane[0].src.buf, src_stride,
+                                           xd->plane[0].pre[0].buf, ref_stride);
+    have_zero_sad = true;
+    const unsigned int max_sad = AOMMIN(keep_sad, zero_sad >> 1);
+    may_match =
+        vector_may_match(hbuf, src_hbuf, mi_size_wide_log2[bsize],
+                         width_ref_buf - bw + 1, row_norm_factor, max_sad) ||
+        vector_may_match(vbuf, src_vbuf, mi_size_high_log2[bsize],
+                         height_ref_buf - bh + 1, col_norm_factor, max_sad);
+  }
 
-  // For screen: select between horiz or vert motion.
-  if (is_screen) {
-    if (best_sad_col < best_sad_row)
-      best_int_mv->as_fullmv.row = 0;
-    else
-      best_int_mv->as_fullmv.col = 0;
+  best_int_mv->as_fullmv = kZeroFullMv;
+  if (may_match) {
+    // Find the best match per 1-D search
+    best_int_mv->as_fullmv.col = av1_vector_match(
+        hbuf, src_hbuf, mi_size_wide_log2[bsize], search_size_width_left,
+        search_size_width_right, full_search, &best_sad_col);
+    best_int_mv->as_fullmv.row = av1_vector_match(
+        vbuf, src_vbuf, mi_size_high_log2[bsize], search_size_height_top,
+        search_size_height_bottom, full_search, &best_sad_row);
+
+    // For screen: select between horiz or vert motion.
+    if (is_screen) {
+      if (best_sad_col < best_sad_row)
+        best_int_mv->as_fullmv.row = 0;
+      else
+        best_int_mv->as_fullmv.col = 0;
+    }
   }
 
   FULLPEL_MV this_mv = best_int_mv->as_fullmv;
   src_buf = x->plane[0].src.buf;
   ref_buf = get_buf_from_fullmv(&xd->plane[0].pre[0], &this_mv);
-  best_sad =
-      cpi->ppi->fn_ptr[bsize].sdf(src_buf, src_stride, ref_buf, ref_stride);
+  if (have_zero_sad && best_int_mv->as_int == 0) {
+    best_sad = zero_sad;
+  } else {
+    best_sad =
+        cpi->ppi->fn_ptr[bsize].sdf(src_buf, src_stride, ref_buf, ref_stride);
+  }
 
   if (!is_screen && scroll_superblock) {
     if (best_sad_col < best_sad_row && best_sad_col < (int)best_sad) {
@@ -2439,8 +2478,10 @@ unsigned int av1_int_pro_motion_estimation(
 
   // Evaluate zero MV if found MV is non-zero.
   if (best_int_mv->as_int != 0) {
-    tmp_sad = cpi->ppi->fn_ptr[bsize].sdf(x->plane[0].src.buf, src_stride,
-                                          xd->plane[0].pre[0].buf, ref_stride);
+    tmp_sad = have_zero_sad ? zero_sad
+                            : cpi->ppi->fn_ptr[bsize].sdf(
+                                  x->plane[0].src.buf, src_stride,
+                                  xd->plane[0].pre[0].buf, ref_stride);
     *y_sad_zero = tmp_sad;
     if (tmp_sad < best_sad) {
       best_int_mv->as_fullmv = kZeroFullMv;

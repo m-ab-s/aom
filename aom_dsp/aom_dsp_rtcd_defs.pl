@@ -1361,6 +1361,9 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   add_proto qw/void aom_vector_xcorr_x16/, "const int16_t *ref, const int16_t *src, int bwl, int32_t *xcorr";
   specialize qw/aom_vector_xcorr_x16 avx2 sse2 neon/;
 
+  add_proto qw/bool aom_vector_sad_below/, "const int16_t *ref, const int16_t *src, int bwl, int num, int max_sad";
+  specialize qw/aom_vector_sad_below sse2 neon/;
+
   #
   # hamadard transform and satd for implmenting temporal dependency model
   #

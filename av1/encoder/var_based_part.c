@@ -1608,15 +1608,16 @@ static void do_int_pro_motion_estimation(AV1_COMP *cpi, MACROBLOCK *x,
     me_search_size_row = me_search_size_row << 1;
     me_search_size_col = me_search_size_col << 1;
   }
+  const unsigned int thresh_sad =
+      (cm->seq_params->sb_size == BLOCK_128X128) ? 50000 : 20000;
   unsigned int y_sad_zero;
   *y_sad = av1_int_pro_motion_estimation(
       cpi, x, cm->seq_params->sb_size, mi_row, mi_col, &kZeroMv, &y_sad_zero,
-      me_search_size_col, me_search_size_row, 1, large_search);
+      me_search_size_col, me_search_size_row, 1, large_search,
+      large_search ? thresh_sad : 0);
   // The logic below selects whether the motion estimated in the
   // int_pro_motion() will be used in nonrd_pickmode.
   if (large_search) {
-    unsigned int thresh_sad =
-        (cm->seq_params->sb_size == BLOCK_128X128) ? 50000 : 20000;
     if (*y_sad < (y_sad_zero >> 1) && *y_sad < thresh_sad) {
       x->sb_me_partition = 1;
       x->sb_me_mv.as_int = mi->mv[0].as_int;
