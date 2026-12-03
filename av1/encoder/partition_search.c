@@ -1986,8 +1986,7 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         PICK_MODE_CONTEXT *const ctx_v1 =
             get_or_reset_pmc_rd(cpi, td, &pc_tree->vertical[1], subsize);
         pick_sb_modes(cpi, tile_data, x, mi_row, mi_col + hbs, &tmp_rdc,
-                      PARTITION_VERT, subsize,
-                      (bsize > BLOCK_8X8) ? ctx_v1 : ctx_v0, invalid_rdc);
+                      PARTITION_VERT, subsize, ctx_v1, invalid_rdc);
         if (tmp_rdc.rate == INT_MAX || tmp_rdc.dist == INT64_MAX) {
           av1_invalid_rd_stats(&last_part_rdc);
           break;
