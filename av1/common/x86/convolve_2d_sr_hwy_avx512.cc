@@ -12,8 +12,6 @@
 #define HWY_BASELINE_TARGETS HWY_AVX3_DL
 #define HWY_BROKEN_32BIT 0
 
-#include "third_party/highway/hwy/detect_targets.h"
-
 #include "av1/common/convolve_2d_sr_hwy.h"
 
 MAKE_CONVOLVE_2D_SR(avx512)

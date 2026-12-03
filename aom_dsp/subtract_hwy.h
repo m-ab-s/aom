@@ -18,7 +18,7 @@
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
-#include "third_party/highway/hwy/highway.h"
+#include "hwy/highway.h"
 
 HWY_BEFORE_NAMESPACE();
 

@@ -21,7 +21,7 @@
 #include "aom/aom_integer.h"
 #include "aom_dsp/aom_dsp_common.h"
 #include "av1/common/reconinter.h"
-#include "third_party/highway/hwy/highway.h"
+#include "hwy/highway.h"
 
 HWY_BEFORE_NAMESPACE();
 

@@ -18,12 +18,12 @@
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
-#include "third_party/highway/hwy/highway.h"
 #include "aom_dsp/txfm_common.h"
 #include "av1/common/av1_txfm.h"
 #include "av1/common/enums.h"
 #include "av1/encoder/av1_fwd_txfm1d.h"
 #include "av1/encoder/av1_fwd_txfm1d_cfg.h"
+#include "hwy/highway.h"
 
 #define FOR_EACH_TXFM2D(X, suffix) \
   X(4, 4, suffix)                  \

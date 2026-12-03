@@ -12,7 +12,7 @@
 #define AOM_AOM_DSP_REDUCE_SUM_HWY_H_
 
 #include <type_traits>
-#include "third_party/highway/hwy/highway.h"
+#include "hwy/highway.h"
 
 HWY_BEFORE_NAMESPACE();
 

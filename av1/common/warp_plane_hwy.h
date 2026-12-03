@@ -14,7 +14,7 @@
 
 #include "av1/common/warped_motion.h"
 #include "config/av1_rtcd.h"
-#include "third_party/highway/hwy/highway.h"
+#include "hwy/highway.h"
 
 HWY_BEFORE_NAMESPACE();
 

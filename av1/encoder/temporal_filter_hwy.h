@@ -24,7 +24,7 @@
 #include "aom_ports/mem.h"
 #include "av1/encoder/encoder.h"
 #include "av1/encoder/temporal_filter.h"
-#include "third_party/highway/hwy/highway.h"
+#include "hwy/highway.h"
 
 HWY_BEFORE_NAMESPACE();
 

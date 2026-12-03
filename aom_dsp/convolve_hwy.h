@@ -17,7 +17,7 @@
 #include <cassert>
 
 #include "aom_dsp/arm/aom_filter.h"
-#include "third_party/highway/hwy/highway.h"
+#include "hwy/highway.h"
 
 #if HAVE_SSSE3
 extern "C" void aom_convolve8_horiz_ssse3(

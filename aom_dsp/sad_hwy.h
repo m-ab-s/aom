@@ -18,7 +18,7 @@
 
 #include "aom_dsp/blend.h"
 #include "aom_dsp/reduce_sum_hwy.h"
-#include "third_party/highway/hwy/highway.h"
+#include "hwy/highway.h"
 
 HWY_BEFORE_NAMESPACE();
 
