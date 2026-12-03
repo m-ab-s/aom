@@ -264,6 +264,8 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
       DECLARE_ALIGNED(32, int32_t, output[64 * 64]);
       DECLARE_ALIGNED(32, int32_t, ref_output[64 * 64]);
       ACMRandom rnd(ACMRandom::DeterministicSeed());
+      const int16_t max_i16 = static_cast<int16_t>(max_val);
+      const int16_t min_val = static_cast<int16_t>(-max_val);
       for (int s_idx = 0; s_idx < num_strides; ++s_idx) {
         const int input_stride = strides[s_idx];
         memset(input, 0x5a, sizeof(input));
@@ -271,32 +273,50 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
           if (cnt == 0) {
             for (int c = 0; c < cols; ++c) {
               for (int r = 0; r < rows; ++r) {
-                input[r * input_stride + c] = max_val;
+                input[r * input_stride + c] = max_i16;
               }
             }
           } else if (cnt == 1) {
             for (int r = 0; r < rows; ++r) {
               for (int c = 0; c < cols; ++c) {
-                input[r * input_stride + c] = -max_val;
+                input[r * input_stride + c] = min_val;
               }
             }
           } else if (cnt == 2) {
             for (int r = 0; r < rows; ++r) {
+              const int16_t val = (r & 1) ? min_val : max_i16;
               for (int c = 0; c < cols; ++c) {
-                input[r * input_stride + c] =
-                    ((r ^ c) & 1) ? -max_val : max_val;
+                input[r * input_stride + c] = val;
               }
             }
           } else if (cnt == 3) {
             for (int r = 0; r < rows; ++r) {
               for (int c = 0; c < cols; ++c) {
-                input[r * input_stride + c] = (r & 1) ? -max_val : max_val;
+                input[r * input_stride + c] = (c & 1) ? min_val : max_i16;
               }
             }
           } else if (cnt == 4) {
             for (int r = 0; r < rows; ++r) {
               for (int c = 0; c < cols; ++c) {
-                input[r * input_stride + c] = (c & 1) ? -max_val : max_val;
+                input[r * input_stride + c] = ((r ^ c) & 1) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 5) {
+            // Symmetric quarter-period step to stress row-pass cospi[32] sums.
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                const int m = AOMMIN(c, cols - 1 - c);
+                input[r * input_stride + c] =
+                    (m < cols / 4) ? max_i16 : min_val;
+              }
+            }
+          } else if (cnt == 6) {
+            // Symmetric eighth-period band to stress row-pass cospi[32] sums.
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                const int m = AOMMIN(c, cols - 1 - c);
+                input[r * input_stride + c] =
+                    (m >= cols / 8 && m < 3 * cols / 8) ? min_val : max_i16;
               }
             }
           } else if (cnt & 1) {
