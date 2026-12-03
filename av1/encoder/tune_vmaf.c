@@ -68,8 +68,8 @@ static void motion_search(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src,
                                      search_method,
                                      /*fine_search_interval=*/0);
   av1_full_pixel_search(*ref_mv, &full_ms_params, step_param,
-                        cond_cost_list(cpi, cost_list), ref_mv, &best_mv_stats,
-                        NULL);
+                        cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_DEFAULT),
+                        ref_mv, &best_mv_stats, NULL);
 
   // Restore input state.
   mb->plane[0].src = ori_src_buf;
