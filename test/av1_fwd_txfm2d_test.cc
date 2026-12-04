@@ -260,7 +260,7 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
 
     FwdTxfm2dFunc ref_func = libaom_test::fwd_txfm_func_ls[tx_size];
     if (ref_func != nullptr) {
-      DECLARE_ALIGNED(32, int16_t, input[64 * 64]);
+      DECLARE_ALIGNED(32, int16_t, input_buf[64 * 64 + 16]);
       DECLARE_ALIGNED(32, int32_t, output[64 * 64]);
       DECLARE_ALIGNED(32, int32_t, ref_output[64 * 64]);
       ACMRandom rnd(ACMRandom::DeterministicSeed());
@@ -268,8 +268,13 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
       const int16_t min_val = static_cast<int16_t>(-max_val);
       for (int s_idx = 0; s_idx < num_strides; ++s_idx) {
         const int input_stride = strides[s_idx];
-        memset(input, 0x5a, sizeof(input));
+        memset(input_buf, 0x5a, sizeof(input_buf));
         for (int cnt = 0; cnt < 500; ++cnt) {
+          // Test both 32B-aligned and 16B-aligned offsets, full/tight stride,
+          // extreme +/-max_val square-wave patterns maximizing Q15 cospi[32]
+          // butterfly inputs (cnt == 5..12), and random signed residuals.
+          const int input_offset = (cnt == 1 || (cnt & 2)) ? 8 : 0;
+          int16_t *const input = input_buf + input_offset;
           if (cnt == 0) {
             for (int c = 0; c < cols; ++c) {
               for (int r = 0; r < rows; ++r) {
@@ -319,6 +324,44 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
                     (m >= cols / 8 && m < 3 * cols / 8) ? min_val : max_i16;
               }
             }
+          } else if (cnt == 7) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = ((r + 4) & 8) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 8) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = ((c + 4) & 8) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 9) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] =
+                    ((c + 8) & 16) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 10) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] =
+                    ((r + 8) & 16) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 11) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = (c & 16) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 12) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = (r & 16) ? min_val : max_i16;
+              }
+            }
           } else if (cnt & 1) {
             for (int r = 0; r < rows; ++r) {
               for (int c = 0; c < cols; ++c) {
@@ -340,6 +383,8 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
           const int check_cols = AOMMIN(32, cols);
           const int check_rows = AOMMIN(32, rows * cols / check_cols);
           memset(output, 0x5a, sizeof(output[0]) * check_rows * check_cols);
+          memset(ref_output, 0,
+                 sizeof(ref_output[0]) * check_rows * check_cols);
           ref_func(input, ref_output, input_stride, (TX_TYPE)tx_type, bd);
           target_func(input, output, input_stride, &param);
           for (int r = 0; r < check_rows; ++r) {
@@ -347,8 +392,9 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
               ASSERT_EQ(ref_output[r * check_cols + c],
                         output[r * check_cols + c])
                   << "[" << r << "," << c << "] cnt:" << cnt
-                  << " stride: " << input_stride << " tx_size: " << cols << "x"
-                  << rows << " tx_type: " << tx_type_name[tx_type];
+                  << " stride: " << input_stride << " offset: " << input_offset
+                  << " tx_size: " << cols << "x" << rows
+                  << " tx_type: " << tx_type_name[tx_type];
             }
           }
         }

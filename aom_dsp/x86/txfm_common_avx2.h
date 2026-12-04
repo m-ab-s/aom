@@ -12,7 +12,9 @@
 #ifndef AOM_AOM_DSP_X86_TXFM_COMMON_AVX2_H_
 #define AOM_AOM_DSP_X86_TXFM_COMMON_AVX2_H_
 
-#include <emmintrin.h>
+#include <assert.h>
+#include <immintrin.h>
+#include <stddef.h>
 #include "aom/aom_integer.h"
 #include "aom_dsp/x86/synonyms.h"
 
@@ -80,21 +82,23 @@ static inline void btf_32_add_sub_out_avx2(__m256i *out0, __m256i *out1,
 }
 
 static inline __m256i load_16bit_to_16bit_avx2(const int16_t *a) {
-  return _mm256_load_si256((const __m256i *)a);
+  return _mm256_loadu_si256((const __m256i *)a);
 }
 
 static inline void load_buffer_16bit_to_16bit_avx2(const int16_t *in,
-                                                   int stride, __m256i *out,
-                                                   int out_size) {
+                                                   ptrdiff_t stride,
+                                                   __m256i *out, int out_size) {
+  assert(out_size > 0);
   for (int i = 0; i < out_size; ++i) {
     out[i] = load_16bit_to_16bit_avx2(in + i * stride);
   }
 }
 
 static inline void load_buffer_16bit_to_16bit_flip_avx2(const int16_t *in,
-                                                        int stride,
+                                                        ptrdiff_t stride,
                                                         __m256i *out,
                                                         int out_size) {
+  assert(out_size > 0);
   for (int i = 0; i < out_size; ++i) {
     out[out_size - i - 1] = load_16bit_to_16bit_avx2(in + i * stride);
   }
