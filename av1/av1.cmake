@@ -360,6 +360,11 @@ list(APPEND AOM_AV1_ENCODER_INTRIN_SSE2
             "${AOM_ROOT}/av1/encoder/x86/tx_search_sse2.c"
             "${AOM_ROOT}/av1/encoder/x86/wedge_utils_sse2.c")
 
+if(NOT CONFIG_REALTIME_ONLY)
+  list(APPEND AOM_AV1_ENCODER_INTRIN_SSE2
+              "${AOM_ROOT}/av1/encoder/x86/partition_search_sse2.c")
+endif()
+
 # The functions defined in these files are removed from rtcd when
 # CONFIG_EXCLUDE_SIMD_MISMATCH=1.
 if(NOT CONFIG_EXCLUDE_SIMD_MISMATCH)

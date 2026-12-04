@@ -12,9 +12,13 @@
 #include <assert.h>
 #include <float.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <stddef.h>
 
 #include "config/aom_config.h"
+#include "config/av1_rtcd.h"
 
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/txfm_common.h"
 
 #include "av1/common/av1_common_int.h"
@@ -46,6 +50,45 @@
 #ifndef COLLECT_MOTION_SEARCH_FEATURE_SB
 #define COLLECT_MOTION_SEARCH_FEATURE_SB CONFIG_PARTITION_SEARCH_ORDER
 #endif
+
+#if !CONFIG_REALTIME_ONLY
+void av1_sub_block_4x4_var_lbd_c(const uint8_t *src, int src_stride, int bw,
+                                 int bh, int *vars, int var_stride,
+                                 int *min_var, int *max_var) {
+  assert(bw > 0 && bh > 0 && (bw & 3) == 0 && (bh & 3) == 0);
+  assert(var_stride >= (bw >> 2));
+  int min_v = INT_MAX;
+  int max_v = 0;
+  int h = bh;
+  do {
+    int j = 0;
+    do {
+      const uint8_t *const p = src + j;
+      uint32_t sum = 0;
+      uint32_t sse = 0;
+      for (int r = 0; r < 4; ++r) {
+        const uint8_t *const pr = p + (ptrdiff_t)r * src_stride;
+        for (int c = 0; c < 4; ++c) {
+          const uint32_t v = pr[c];
+          sum += v;
+          sse += v * v;
+        }
+      }
+      const int var = (int)(sse - ((sum * sum) >> 4));
+      vars[j >> 2] = var;
+      min_v = AOMMIN(min_v, var);
+      max_v = AOMMAX(max_v, var);
+      j += 4;
+    } while (j != bw);
+    h -= 4;
+    if (h == 0) break;
+    src += 4 * (ptrdiff_t)src_stride;
+    vars += var_stride;
+  } while (1);
+  *min_var = min_v;
+  *max_var = max_v;
+}
+#endif  // !CONFIG_REALTIME_ONLY
 
 #if CONFIG_PARTITION_SEARCH_ORDER
 void av1_reset_part_sf(PARTITION_SPEED_FEATURES *part_sf) {
@@ -5672,40 +5715,153 @@ static inline bool should_do_dry_run_encode_for_current_block(
   return bsize == max_partition_size && sub_sb_size != max_partition_size;
 }
 
+#if HAVE_SSE2
+// Keep the 4 KB 4x4 variance scratch buffer out of log_sub_block_var()'s hot
+// cached-read stack frame and out of recursive av1_rd_pick_partition() frames.
+static AOM_NOINLINE void compute_sub_block_4x4_var_lbd(
+    const uint8_t *src_buf, int src_stride, int bw, int bh,
+    Block4x4VarInfo *src_var_info, int sb_mi_wide, int mi_row_in_sb,
+    int mi_col_in_sb, int *min_var_4x4, int *max_var_4x4) {
+  int var_buf[MAX_MIB_SIZE * MAX_MIB_SIZE];
+  const int bw_mi = bw >> MI_SIZE_LOG2;
+  const int bh_mi = bh >> MI_SIZE_LOG2;
+  assert(bw_mi <= MAX_MIB_SIZE && bh_mi <= MAX_MIB_SIZE);
+  av1_sub_block_4x4_var_lbd(src_buf, src_stride, bw, bh, var_buf, bw_mi,
+                            min_var_4x4, max_var_4x4);
+  if (src_var_info != NULL) {
+    for (int r = 0; r < bh_mi; ++r) {
+      Block4x4VarInfo *const row_var_info =
+          src_var_info + (mi_row_in_sb + r) * sb_mi_wide + mi_col_in_sb;
+      const int *const src_row = var_buf + r * bw_mi;
+      for (int c = 0; c < bw_mi; ++c) {
+        row_var_info[c].var = src_row[c];
+      }
+    }
+  }
+}
+#endif  // HAVE_SSE2
+
+// Returns values equivalent to log1p(min/max 4x4 variance / 16) for ALLINTRA
+// partition pruning and SB rdmult scaling in av1_rd_pick_partition(). Because
+// the callers only evaluate thresholds:
+// - SB rdmult scaling (bs == sb_size): var_min < 2.0 <=> min_var_4x4 <= 102
+//   (log1p(102/16) = 1.99810 < 2.0 < 2.00653 = log1p(103/16)) and
+//   var_max > 4.0 <=> max_var_4x4 >= 858 (log1p(857/16) = 3.99935 < 4.0 <
+//   4.00049 = log1p(858/16)), which triggers exact log1p() when both hold.
+// - Partition pruning (all bs):
+//   * var_min < 0.272 <=> min_var_4x4 <= 5 (log1p(5/16) = 0.27193 < 0.272 <
+//     0.31845 = log1p(6/16)).
+//   * var_max - var_min = log((max_var_4x4 + 16) / (min_var_4x4 + 16)) vs 3.0
+//     (e^3 = 20.085537):
+//     - (max + 16) * 10000 <= 200855 * (min + 16) => ratio <= 20.0855 < e^3
+//       (diff < 3.0), returning (0.0, 0.0) if min <= 5 else (2.0, 2.0).
+//     - (max + 16) * 10000 >= 200856 * (min + 16) => ratio >= 20.0856 > e^3
+//       (diff > 3.0), returning (0.0, 4.0) if min <= 5 else (2.0, 8.0).
+//     - Otherwise (20.0855 < ratio < 20.0856), exact log1p() is evaluated.
+// Note: when bs != sb_size and src_var_info != NULL, the SB-level call at
+// bs == sb_size must already have populated src_var_info for this SB.
 static void log_sub_block_var(const AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bs,
                               double *var_min, double *var_max) {
-  // This functions returns a the minimum and maximum log variances for 4x4
-  // sub blocks in the current block.
-
   const MACROBLOCKD *const xd = &x->e_mbd;
-  const int is_hbd = is_cur_buf_hbd(xd);
   const int right_overflow =
       (xd->mb_to_right_edge < 0) ? ((-xd->mb_to_right_edge) >> 3) : 0;
   const int bottom_overflow =
       (xd->mb_to_bottom_edge < 0) ? ((-xd->mb_to_bottom_edge) >> 3) : 0;
   const int bw = MI_SIZE * mi_size_wide[bs] - right_overflow;
   const int bh = MI_SIZE * mi_size_high[bs] - bottom_overflow;
+  assert(bw > 0 && bh > 0);
+  assert((bw & (MI_SIZE - 1)) == 0 && (bh & (MI_SIZE - 1)) == 0);
 
-  // Initialize minimum variance to a large value and maximum variance to 0.
-  double min_var_4x4 = (double)INT_MAX;
-  double max_var_4x4 = 0.0;
+  int min_var_4x4 = INT_MAX;
+  int max_var_4x4 = 0;
 
-  aom_variance_fn_t vf = cpi->ppi->fn_ptr[BLOCK_4X4].vf;
-  for (int i = 0; i < bh; i += MI_SIZE) {
-    for (int j = 0; j < bw; j += MI_SIZE) {
-      int var;
-      // Calculate the 4x4 sub-block variance.
-      var = av1_calc_normalized_variance(
-          vf, x->plane[0].src.buf + (i * x->plane[0].src.stride) + j,
-          x->plane[0].src.stride, is_hbd);
-
-      // Record min and max for over-arching block
-      min_var_4x4 = AOMMIN(min_var_4x4, var);
-      max_var_4x4 = AOMMAX(max_var_4x4, var);
+  const BLOCK_SIZE sb_size = cpi->common.seq_params->sb_size;
+  Block4x4VarInfo *const src_var_info = x->src_var_info_of_4x4_sub_blocks;
+  const int sb_mi_wide = mi_size_wide[sb_size];
+  const int mi_row_in_sb = xd->mi_row & (mi_size_high[sb_size] - 1);
+  const int mi_col_in_sb = xd->mi_col & (sb_mi_wide - 1);
+  const int bw_mi = bw >> MI_SIZE_LOG2;
+  const int bh_mi = bh >> MI_SIZE_LOG2;
+  assert(src_var_info == NULL ||
+         (mi_row_in_sb + bh_mi <= mi_size_high[sb_size] &&
+          mi_col_in_sb + bw_mi <= sb_mi_wide));
+  if (bs != sb_size && src_var_info != NULL) {
+    // Verify the SB-level log_sub_block_var(bs == sb_size) pass populated the
+    // sub-block variance cache before reading sub-block entries.
+    for (int r = 0; r < bh_mi; ++r) {
+      const Block4x4VarInfo *const row_var_info =
+          src_var_info + (mi_row_in_sb + r) * sb_mi_wide + mi_col_in_sb;
+      for (int c = 0; c < bw_mi; ++c) {
+        const int var = row_var_info[c].var;
+        assert(var >= 0);
+        min_var_4x4 = AOMMIN(min_var_4x4, var);
+        max_var_4x4 = AOMMAX(max_var_4x4, var);
+      }
+    }
+  } else {
+    const int is_hbd = is_cur_buf_hbd(xd);
+    const uint8_t *const src_buf = x->plane[AOM_PLANE_Y].src.buf;
+    const int src_stride = x->plane[AOM_PLANE_Y].src.stride;
+#if HAVE_SSE2
+    // Non-SSE2 targets (e.g., NEON) stay on fn_ptr[BLOCK_4X4].vf until a
+    // matching av1_sub_block_4x4_var_lbd specialization exists.
+    if (!is_hbd) {
+      compute_sub_block_4x4_var_lbd(src_buf, src_stride, bw, bh, src_var_info,
+                                    sb_mi_wide, mi_row_in_sb, mi_col_in_sb,
+                                    &min_var_4x4, &max_var_4x4);
+    } else
+#endif  // HAVE_SSE2
+    {
+      aom_variance_fn_t vf = cpi->ppi->fn_ptr[BLOCK_4X4].vf;
+      for (int i = 0; i < bh; i += MI_SIZE) {
+        const int r = mi_row_in_sb + (i >> MI_SIZE_LOG2);
+        Block4x4VarInfo *const row_var_info =
+            src_var_info ? (src_var_info + r * sb_mi_wide + mi_col_in_sb)
+                         : NULL;
+        const uint8_t *const row_src = src_buf + (ptrdiff_t)i * src_stride;
+        for (int j = 0; j < bw; j += MI_SIZE) {
+          const int var =
+              av1_calc_normalized_variance(vf, row_src + j, src_stride, is_hbd);
+          if (row_var_info != NULL) {
+            row_var_info[j >> MI_SIZE_LOG2].var = var;
+          }
+          min_var_4x4 = AOMMIN(min_var_4x4, var);
+          max_var_4x4 = AOMMAX(max_var_4x4, var);
+        }
+      }
     }
   }
-  *var_min = log1p(min_var_4x4 / 16.0);
-  *var_max = log1p(max_var_4x4 / 16.0);
+
+  if (bs != sb_size || !(min_var_4x4 <= 102 && max_var_4x4 >= 858)) {
+    const int64_t var_a = (int64_t)max_var_4x4 + 16;
+    const int64_t var_b = (int64_t)min_var_4x4 + 16;
+    if (var_a * 10000 <= 200855 * var_b) {
+      *var_min = (min_var_4x4 <= 5) ? 0.0 : 2.0;
+      *var_max = *var_min;
+    } else if (var_a * 10000 >= 200856 * var_b) {
+      *var_min = (min_var_4x4 <= 5) ? 0.0 : 2.0;
+      *var_max = (min_var_4x4 <= 5) ? 4.0 : 8.0;
+    } else {
+      *var_min = log1p((double)min_var_4x4 / 16.0);
+      *var_max = log1p((double)max_var_4x4 / 16.0);
+    }
+  } else {
+    *var_min = log1p((double)min_var_4x4 / 16.0);
+    *var_max = log1p((double)max_var_4x4 / 16.0);
+  }
+#if !defined(NDEBUG)
+  {
+    const double exact_min = log1p((double)min_var_4x4 / 16.0);
+    const double exact_max = log1p((double)max_var_4x4 / 16.0);
+    assert((exact_min < 0.272) == (*var_min < 0.272));
+    assert(((exact_max - exact_min) > 3.0) == ((*var_max - *var_min) > 3.0));
+    assert(((exact_max - exact_min) < 3.0) == ((*var_max - *var_min) < 3.0));
+    if (bs == sb_size) {
+      assert(((exact_min < 2.0) && (exact_max > 4.0)) ==
+             ((*var_min < 2.0) && (*var_max > 4.0)));
+    }
+  }
+#endif
 }
 
 static inline void set_sms_tree_partitioning(SIMPLE_MOTION_DATA_TREE *sms_tree,
@@ -5810,17 +5966,19 @@ bool av1_rd_pick_partition(AV1_COMP *const cpi, ThreadData *td,
   // Set buffers and offsets.
   av1_set_offsets(cpi, tile_info, x, mi_row, mi_col, bsize);
 
+  double sb_var_min = 0.0, sb_var_max = 0.0;
+  bool sb_var_valid = false;
   if (cpi->oxcf.mode == ALLINTRA) {
     if (bsize == cm->seq_params->sb_size) {
-      double var_min, var_max;
-      log_sub_block_var(cpi, x, bsize, &var_min, &var_max);
+      log_sub_block_var(cpi, x, bsize, &sb_var_min, &sb_var_max);
+      sb_var_valid = true;
 
       x->intra_sb_rdmult_modifier = 128;
-      if ((var_min < 2.0) && (var_max > 4.0)) {
-        if ((var_max - var_min) > 8.0) {
+      if ((sb_var_min < 2.0) && (sb_var_max > 4.0)) {
+        if ((sb_var_max - sb_var_min) > 8.0) {
           x->intra_sb_rdmult_modifier -= 48;
         } else {
-          x->intra_sb_rdmult_modifier -= (int)((var_max - var_min) * 6);
+          x->intra_sb_rdmult_modifier -= (int)((sb_var_max - sb_var_min) * 6);
         }
       }
     }
@@ -5899,7 +6057,12 @@ BEGIN_PARTITION_SEARCH:
 
     if (bsize_at_least_16x16 || prune_rect_part_using_4x4_var_deviation) {
       double var_min, var_max;
-      log_sub_block_var(cpi, x, bsize, &var_min, &var_max);
+      if (sb_var_valid) {
+        var_min = sb_var_min;
+        var_max = sb_var_max;
+      } else {
+        log_sub_block_var(cpi, x, bsize, &var_min, &var_max);
+      }
 
       // Further pruning or in some cases reverse pruning when allintra is set.
       // This code helps visual and in some cases metrics quality where the
