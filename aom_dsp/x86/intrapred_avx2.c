@@ -729,45 +729,54 @@ void aom_v_predictor_64x16_avx2(uint8_t *dst, ptrdiff_t stride,
 // -----------------------------------------------------------------------------
 // PAETH_PRED
 
-// Return 16 16-bit pixels in one row (__m256i)
-static inline __m256i paeth_pred(const __m256i *left, const __m256i *top,
-                                 const __m256i *topleft) {
-  const __m256i base =
-      _mm256_sub_epi16(_mm256_add_epi16(*top, *left), *topleft);
+// Disable loop unrolling on strip loops to avoid code bloat and YMM spills.
+// Note: GCC 15 keeps outer `j` strip loops rolled automatically, whereas
+// `#pragma GCC unroll 1` on outer loops causes GCC 15 to unroll height == 32;
+// keep AOM_PAETH_OUTER_NO_UNROLL Clang-only.
+#if defined(__clang__)
+#define AOM_PAETH_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#define AOM_PAETH_OUTER_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__) && !defined(__INTEL_COMPILER) && __GNUC__ >= 8
+#define AOM_PAETH_NO_UNROLL _Pragma("GCC unroll 1")
+#define AOM_PAETH_OUTER_NO_UNROLL
+#else
+#define AOM_PAETH_NO_UNROLL
+#define AOM_PAETH_OUTER_NO_UNROLL
+#endif
 
-  __m256i pl = _mm256_abs_epi16(_mm256_sub_epi16(base, *left));
-  __m256i pt = _mm256_abs_epi16(_mm256_sub_epi16(base, *top));
-  __m256i ptl = _mm256_abs_epi16(_mm256_sub_epi16(base, *topleft));
-
-  __m256i mask1 = _mm256_cmpgt_epi16(pl, pt);
-  mask1 = _mm256_or_si256(mask1, _mm256_cmpgt_epi16(pl, ptl));
-  __m256i mask2 = _mm256_cmpgt_epi16(pt, ptl);
-
-  pl = _mm256_andnot_si256(mask1, *left);
-
-  ptl = _mm256_and_si256(mask2, *topleft);
-  pt = _mm256_andnot_si256(mask2, *top);
-  pt = _mm256_or_si256(pt, ptl);
-  pt = _mm256_and_si256(mask1, pt);
-
-  return _mm256_or_si256(pt, pl);
+// Return 16 16-bit pixels in one row (__m256i) using precomputed differences:
+// For base = top + left - topleft:
+//   diff_top  = top - topleft,   pl  = |base - left|    = |diff_top|
+//   diff_left = left - topleft,  pt  = |base - top|     = |diff_left|
+//   ptl       = |base - topleft| = |diff_top + diff_left|
+static AOM_FORCE_INLINE __m256i
+paeth_pred_pre(const __m256i *left, const __m256i *top, const __m256i *topleft,
+               const __m256i *diff_top, const __m256i *pl,
+               const __m256i *diff_left, const __m256i *pt) {
+  const __m256i ptl = _mm256_abs_epi16(_mm256_add_epi16(*diff_top, *diff_left));
+  const __m256i mask2 = _mm256_cmpgt_epi16(*pt, ptl);
+  const __m256i top_or_tl = _mm256_blendv_epi8(*top, *topleft, mask2);
+  const __m256i min_pt_ptl = _mm256_min_epi16(*pt, ptl);
+  const __m256i mask1 = _mm256_cmpgt_epi16(*pl, min_pt_ptl);
+  return _mm256_blendv_epi8(*left, top_or_tl, mask1);
 }
 
 // Return 16 8-bit pixels in one row (__m128i)
-static inline __m128i paeth_16x1_pred(const __m256i *left, const __m256i *top,
-                                      const __m256i *topleft) {
-  const __m256i p0 = paeth_pred(left, top, topleft);
-  const __m256i p1 = _mm256_permute4x64_epi64(p0, 0xe);
-  const __m256i p = _mm256_packus_epi16(p0, p1);
-  return _mm256_castsi256_si128(p);
+static AOM_FORCE_INLINE __m128i paeth_16x1_pred_pre(const __m256i *left,
+                                                    const __m256i *top,
+                                                    const __m256i *topleft,
+                                                    const __m256i *diff_top,
+                                                    const __m256i *pl) {
+  const __m256i diff_left = _mm256_sub_epi16(*left, *topleft);
+  const __m256i pt = _mm256_abs_epi16(diff_left);
+  const __m256i p0 =
+      paeth_pred_pre(left, top, topleft, diff_top, pl, &diff_left, &pt);
+  return _mm_packus_epi16(_mm256_castsi256_si128(p0),
+                          _mm256_extracti128_si256(p0, 1));
 }
 
 static inline __m256i get_top_vector(const uint8_t *above) {
-  const __m128i x = _mm_load_si128((const __m128i *)above);
-  const __m128i zero = _mm_setzero_si128();
-  const __m128i t0 = _mm_unpacklo_epi8(x, zero);
-  const __m128i t1 = _mm_unpackhi_epi8(x, zero);
-  return _mm256_inserti128_si256(_mm256_castsi128_si256(t0), t1, 1);
+  return _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)above));
 }
 
 void aom_paeth_predictor_16x8_avx2(uint8_t *dst, ptrdiff_t stride,
@@ -778,291 +787,166 @@ void aom_paeth_predictor_16x8_avx2(uint8_t *dst, ptrdiff_t stride,
   __m256i rep = _mm256_set1_epi16((short)0x8000);
   const __m256i one = _mm256_set1_epi16(1);
   const __m256i top = get_top_vector(above);
+  const __m256i diff_top = _mm256_sub_epi16(top, tl16);
+  const __m256i pl = _mm256_abs_epi16(diff_top);
 
-  int i;
-  for (i = 0; i < 8; ++i) {
+  AOM_PAETH_NO_UNROLL
+  for (int i = 0; i < 8; ++i) {
     const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-    const __m128i row = paeth_16x1_pred(&l16, &top, &tl16);
+    const __m128i row = paeth_16x1_pred_pre(&l16, &top, &tl16, &diff_top, &pl);
 
-    _mm_store_si128((__m128i *)dst, row);
-    dst += stride;
+    _mm_storeu_si128((__m128i *)(dst + i * stride), row);
     rep = _mm256_add_epi16(rep, one);
   }
 }
 
 static inline __m256i get_left_vector(const uint8_t *left) {
-  const __m128i x = _mm_load_si128((const __m128i *)left);
-  return _mm256_inserti128_si256(_mm256_castsi128_si256(x), x, 1);
+  return _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)left));
+}
+
+static AOM_FORCE_INLINE void paeth_16col_strip_avx2(uint8_t *dst,
+                                                    ptrdiff_t stride,
+                                                    const uint8_t *above,
+                                                    const uint8_t *left,
+                                                    int height) {
+  assert(height >= 16 && (height & 15) == 0);
+  const __m256i tl16 = _mm256_set1_epi16((int16_t)above[-1]);
+  const __m256i one = _mm256_set1_epi16(1);
+  const __m256i top = get_top_vector(above);
+  const __m256i diff_top = _mm256_sub_epi16(top, tl16);
+  const __m256i pl = _mm256_abs_epi16(diff_top);
+
+  AOM_PAETH_OUTER_NO_UNROLL
+  for (int j = 0; j < height; j += 16) {
+    const __m256i l = get_left_vector(left + j);
+    __m256i rep = _mm256_set1_epi16((short)0x8000);
+    uint8_t *const row_base = dst + j * stride;
+    AOM_PAETH_NO_UNROLL
+    for (int i = 0; i < 16; ++i) {
+      const __m256i l16 = _mm256_shuffle_epi8(l, rep);
+      const __m128i row =
+          paeth_16x1_pred_pre(&l16, &top, &tl16, &diff_top, &pl);
+
+      _mm_storeu_si128((__m128i *)(row_base + i * stride), row);
+      rep = _mm256_add_epi16(rep, one);
+    }
+  }
 }
 
 void aom_paeth_predictor_16x16_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  const __m256i l = get_left_vector(left);
-  const __m256i tl16 = _mm256_set1_epi16((int16_t)above[-1]);
-  __m256i rep = _mm256_set1_epi16((short)0x8000);
-  const __m256i one = _mm256_set1_epi16(1);
-  const __m256i top = get_top_vector(above);
-
-  int i;
-  for (i = 0; i < 16; ++i) {
-    const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-    const __m128i row = paeth_16x1_pred(&l16, &top, &tl16);
-
-    _mm_store_si128((__m128i *)dst, row);
-    dst += stride;
-    rep = _mm256_add_epi16(rep, one);
-  }
+  paeth_16col_strip_avx2(dst, stride, above, left, 16);
 }
 
 void aom_paeth_predictor_16x32_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  __m256i l = get_left_vector(left);
-  const __m256i tl16 = _mm256_set1_epi16((int16_t)above[-1]);
-  __m256i rep = _mm256_set1_epi16((short)0x8000);
-  const __m256i one = _mm256_set1_epi16(1);
-  const __m256i top = get_top_vector(above);
-
-  int i;
-  for (i = 0; i < 16; ++i) {
-    const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-    const __m128i row = paeth_16x1_pred(&l16, &top, &tl16);
-
-    _mm_store_si128((__m128i *)dst, row);
-    dst += stride;
-    rep = _mm256_add_epi16(rep, one);
-  }
-
-  l = get_left_vector(left + 16);
-  rep = _mm256_set1_epi16((short)0x8000);
-  for (i = 0; i < 16; ++i) {
-    const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-    const __m128i row = paeth_16x1_pred(&l16, &top, &tl16);
-
-    _mm_store_si128((__m128i *)dst, row);
-    dst += stride;
-    rep = _mm256_add_epi16(rep, one);
-  }
+  paeth_16col_strip_avx2(dst, stride, above, left, 32);
 }
 
 #if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 void aom_paeth_predictor_16x64_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  const __m256i tl16 = _mm256_set1_epi16((int16_t)above[-1]);
-  const __m256i one = _mm256_set1_epi16(1);
-  const __m256i top = get_top_vector(above);
-
-  for (int j = 0; j < 4; ++j) {
-    const __m256i l = get_left_vector(left + j * 16);
-    __m256i rep = _mm256_set1_epi16((short)0x8000);
-    for (int i = 0; i < 16; ++i) {
-      const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-      const __m128i row = paeth_16x1_pred(&l16, &top, &tl16);
-
-      _mm_store_si128((__m128i *)dst, row);
-      dst += stride;
-      rep = _mm256_add_epi16(rep, one);
-    }
-  }
+  paeth_16col_strip_avx2(dst, stride, above, left, 64);
 }
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 
 // Return 32 8-bit pixels in one row (__m256i)
-static inline __m256i paeth_32x1_pred(const __m256i *left, const __m256i *top0,
-                                      const __m256i *top1,
-                                      const __m256i *topleft) {
-  __m256i p0 = paeth_pred(left, top0, topleft);
-  __m256i p1 = _mm256_permute4x64_epi64(p0, 0xe);
-  const __m256i x0 = _mm256_packus_epi16(p0, p1);
+static AOM_FORCE_INLINE __m256i paeth_32x1_pred_pre(
+    const __m256i *left, const __m256i *top0, const __m256i *top1,
+    const __m256i *topleft, const __m256i *diff_top0, const __m256i *pl0,
+    const __m256i *diff_top1, const __m256i *pl1, const __m256i *diff_left,
+    const __m256i *pt) {
+  const __m256i p0 =
+      paeth_pred_pre(left, top0, topleft, diff_top0, pl0, diff_left, pt);
+  const __m256i p1 =
+      paeth_pred_pre(left, top1, topleft, diff_top1, pl1, diff_left, pt);
+  return _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xd8);
+}
 
-  p0 = paeth_pred(left, top1, topleft);
-  p1 = _mm256_permute4x64_epi64(p0, 0xe);
-  const __m256i x1 = _mm256_packus_epi16(p0, p1);
+// Process a 32-column strip so all live vectors fit in 16 YMM registers on
+// x86-64 without stack spills on 64-wide blocks. Pass `tl` explicitly because
+// the right-hand strip of 64-wide blocks uses above_strip = above + 32, where
+// above_strip[-1] is above[31] rather than above[-1].
+static AOM_FORCE_INLINE void paeth_32col_strip_avx2(
+    uint8_t *dst, ptrdiff_t stride, const uint8_t *above_strip,
+    const uint8_t *left, int height, const __m256i *tl) {
+  assert(height >= 16 && (height & 15) == 0);
+  const __m256i t0 = get_top_vector(above_strip);
+  const __m256i t1 = get_top_vector(above_strip + 16);
+  const __m256i diff_top0 = _mm256_sub_epi16(t0, *tl);
+  const __m256i pl0 = _mm256_abs_epi16(diff_top0);
+  const __m256i diff_top1 = _mm256_sub_epi16(t1, *tl);
+  const __m256i pl1 = _mm256_abs_epi16(diff_top1);
+  const __m256i one = _mm256_set1_epi16(1);
 
-  return _mm256_permute2x128_si256(x0, x1, 0x20);
+  AOM_PAETH_OUTER_NO_UNROLL
+  for (int j = 0; j < height; j += 16) {
+    const __m256i l = get_left_vector(left + j);
+    __m256i rep = _mm256_set1_epi16((short)0x8000);
+    uint8_t *const row_base = dst + j * stride;
+    AOM_PAETH_NO_UNROLL
+    for (int i = 0; i < 16; ++i) {
+      const __m256i l16 = _mm256_shuffle_epi8(l, rep);
+      const __m256i diff_left = _mm256_sub_epi16(l16, *tl);
+      const __m256i pt = _mm256_abs_epi16(diff_left);
+      const __m256i r =
+          paeth_32x1_pred_pre(&l16, &t0, &t1, tl, &diff_top0, &pl0, &diff_top1,
+                              &pl1, &diff_left, &pt);
+      _mm256_storeu_si256((__m256i *)(row_base + i * stride), r);
+      rep = _mm256_add_epi16(rep, one);
+    }
+  }
 }
 
 void aom_paeth_predictor_32x16_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  const __m256i l = get_left_vector(left);
-  const __m256i t0 = get_top_vector(above);
-  const __m256i t1 = get_top_vector(above + 16);
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  __m256i rep = _mm256_set1_epi16((short)0x8000);
-  const __m256i one = _mm256_set1_epi16(1);
-
-  int i;
-  for (i = 0; i < 16; ++i) {
-    const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-
-    const __m256i r = paeth_32x1_pred(&l16, &t0, &t1, &tl);
-
-    _mm256_storeu_si256((__m256i *)dst, r);
-
-    dst += stride;
-    rep = _mm256_add_epi16(rep, one);
-  }
+  paeth_32col_strip_avx2(dst, stride, above, left, 16, &tl);
 }
 
 void aom_paeth_predictor_32x32_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  __m256i l = get_left_vector(left);
-  const __m256i t0 = get_top_vector(above);
-  const __m256i t1 = get_top_vector(above + 16);
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  __m256i rep = _mm256_set1_epi16((short)0x8000);
-  const __m256i one = _mm256_set1_epi16(1);
-
-  int i;
-  for (i = 0; i < 16; ++i) {
-    const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-
-    const __m128i r0 = paeth_16x1_pred(&l16, &t0, &tl);
-    const __m128i r1 = paeth_16x1_pred(&l16, &t1, &tl);
-
-    _mm_store_si128((__m128i *)dst, r0);
-    _mm_store_si128((__m128i *)(dst + 16), r1);
-
-    dst += stride;
-    rep = _mm256_add_epi16(rep, one);
-  }
-
-  l = get_left_vector(left + 16);
-  rep = _mm256_set1_epi16((short)0x8000);
-  for (i = 0; i < 16; ++i) {
-    const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-
-    const __m128i r0 = paeth_16x1_pred(&l16, &t0, &tl);
-    const __m128i r1 = paeth_16x1_pred(&l16, &t1, &tl);
-
-    _mm_store_si128((__m128i *)dst, r0);
-    _mm_store_si128((__m128i *)(dst + 16), r1);
-
-    dst += stride;
-    rep = _mm256_add_epi16(rep, one);
-  }
+  paeth_32col_strip_avx2(dst, stride, above, left, 32, &tl);
 }
 
 void aom_paeth_predictor_32x64_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  const __m256i t0 = get_top_vector(above);
-  const __m256i t1 = get_top_vector(above + 16);
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  const __m256i one = _mm256_set1_epi16(1);
-
-  int i, j;
-  for (j = 0; j < 4; ++j) {
-    const __m256i l = get_left_vector(left + j * 16);
-    __m256i rep = _mm256_set1_epi16((short)0x8000);
-    for (i = 0; i < 16; ++i) {
-      const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-
-      const __m128i r0 = paeth_16x1_pred(&l16, &t0, &tl);
-      const __m128i r1 = paeth_16x1_pred(&l16, &t1, &tl);
-
-      _mm_store_si128((__m128i *)dst, r0);
-      _mm_store_si128((__m128i *)(dst + 16), r1);
-
-      dst += stride;
-      rep = _mm256_add_epi16(rep, one);
-    }
-  }
+  paeth_32col_strip_avx2(dst, stride, above, left, 64, &tl);
 }
 
 void aom_paeth_predictor_64x32_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  const __m256i t0 = get_top_vector(above);
-  const __m256i t1 = get_top_vector(above + 16);
-  const __m256i t2 = get_top_vector(above + 32);
-  const __m256i t3 = get_top_vector(above + 48);
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  const __m256i one = _mm256_set1_epi16(1);
-
-  int i, j;
-  for (j = 0; j < 2; ++j) {
-    const __m256i l = get_left_vector(left + j * 16);
-    __m256i rep = _mm256_set1_epi16((short)0x8000);
-    for (i = 0; i < 16; ++i) {
-      const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-
-      const __m128i r0 = paeth_16x1_pred(&l16, &t0, &tl);
-      const __m128i r1 = paeth_16x1_pred(&l16, &t1, &tl);
-      const __m128i r2 = paeth_16x1_pred(&l16, &t2, &tl);
-      const __m128i r3 = paeth_16x1_pred(&l16, &t3, &tl);
-
-      _mm_store_si128((__m128i *)dst, r0);
-      _mm_store_si128((__m128i *)(dst + 16), r1);
-      _mm_store_si128((__m128i *)(dst + 32), r2);
-      _mm_store_si128((__m128i *)(dst + 48), r3);
-
-      dst += stride;
-      rep = _mm256_add_epi16(rep, one);
-    }
+  AOM_PAETH_OUTER_NO_UNROLL
+  for (int col = 0; col < 64; col += 32) {
+    paeth_32col_strip_avx2(dst + col, stride, above + col, left, 32, &tl);
   }
 }
 
 void aom_paeth_predictor_64x64_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  const __m256i t0 = get_top_vector(above);
-  const __m256i t1 = get_top_vector(above + 16);
-  const __m256i t2 = get_top_vector(above + 32);
-  const __m256i t3 = get_top_vector(above + 48);
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  const __m256i one = _mm256_set1_epi16(1);
-
-  int i, j;
-  for (j = 0; j < 4; ++j) {
-    const __m256i l = get_left_vector(left + j * 16);
-    __m256i rep = _mm256_set1_epi16((short)0x8000);
-    for (i = 0; i < 16; ++i) {
-      const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-
-      const __m128i r0 = paeth_16x1_pred(&l16, &t0, &tl);
-      const __m128i r1 = paeth_16x1_pred(&l16, &t1, &tl);
-      const __m128i r2 = paeth_16x1_pred(&l16, &t2, &tl);
-      const __m128i r3 = paeth_16x1_pred(&l16, &t3, &tl);
-
-      _mm_store_si128((__m128i *)dst, r0);
-      _mm_store_si128((__m128i *)(dst + 16), r1);
-      _mm_store_si128((__m128i *)(dst + 32), r2);
-      _mm_store_si128((__m128i *)(dst + 48), r3);
-
-      dst += stride;
-      rep = _mm256_add_epi16(rep, one);
-    }
+  AOM_PAETH_OUTER_NO_UNROLL
+  for (int col = 0; col < 64; col += 32) {
+    paeth_32col_strip_avx2(dst + col, stride, above + col, left, 64, &tl);
   }
 }
 
 #if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 void aom_paeth_predictor_64x16_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
-  const __m256i t0 = get_top_vector(above);
-  const __m256i t1 = get_top_vector(above + 16);
-  const __m256i t2 = get_top_vector(above + 32);
-  const __m256i t3 = get_top_vector(above + 48);
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  const __m256i one = _mm256_set1_epi16(1);
-
-  int i;
-  const __m256i l = get_left_vector(left);
-  __m256i rep = _mm256_set1_epi16((short)0x8000);
-  for (i = 0; i < 16; ++i) {
-    const __m256i l16 = _mm256_shuffle_epi8(l, rep);
-
-    const __m128i r0 = paeth_16x1_pred(&l16, &t0, &tl);
-    const __m128i r1 = paeth_16x1_pred(&l16, &t1, &tl);
-    const __m128i r2 = paeth_16x1_pred(&l16, &t2, &tl);
-    const __m128i r3 = paeth_16x1_pred(&l16, &t3, &tl);
-
-    _mm_store_si128((__m128i *)dst, r0);
-    _mm_store_si128((__m128i *)(dst + 16), r1);
-    _mm_store_si128((__m128i *)(dst + 32), r2);
-    _mm_store_si128((__m128i *)(dst + 48), r3);
-
-    dst += stride;
-    rep = _mm256_add_epi16(rep, one);
+  AOM_PAETH_OUTER_NO_UNROLL
+  for (int col = 0; col < 64; col += 32) {
+    paeth_32col_strip_avx2(dst + col, stride, above + col, left, 16, &tl);
   }
 }
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+#undef AOM_PAETH_NO_UNROLL
+#undef AOM_PAETH_OUTER_NO_UNROLL
 
 #if CONFIG_AV1_HIGHBITDEPTH
 
