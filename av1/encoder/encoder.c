@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include "av1/common/scale.h"
@@ -39,6 +40,7 @@
 #include "aom_ports/aom_timer.h"
 #include "aom_ports/mem.h"
 #include "aom_util/aom_pthread.h"
+#include "aom_util/aom_thread.h"
 #if CONFIG_BITSTREAM_DEBUG
 #include "aom_util/debug_util.h"
 #endif  // CONFIG_BITSTREAM_DEBUG
@@ -2152,6 +2154,51 @@ uint8_t av1_find_dominant_value(const uint8_t *src, int stride, int rows,
  */
 void av1_dilate_block(const uint8_t *src, int src_stride, uint8_t *dilated,
                       int dilated_stride, int rows, int cols) {
+  assert(src != NULL && dilated != NULL && rows > 0 && cols > 0);
+  if (rows == 16 && cols == 16) {
+    // Sole hot-path geometry from screen detection mode 2. Breaking once
+    // dominant_value_count >= 128 at row end keeps every bin <= 143 (fitting in
+    // uint8_t), and av1_find_dominant_value()'s strict '>' ensures an exact
+    // 128-128 tie retains the earlier color.
+    uint8_t value_count[256];
+    memset(value_count, 0, sizeof(value_count));
+    uint32_t dominant_value_count = 0;
+    uint8_t dominant_value = 0;
+    for (int r = 0; r < 16; ++r) {
+      const uint8_t *const row = src + r * (ptrdiff_t)src_stride;
+      for (int c = 0; c < 16; ++c) {
+        const uint8_t val = row[c];
+        const uint32_t cnt = ++value_count[val];
+        if (cnt > dominant_value_count) {
+          dominant_value = val;
+          dominant_value_count = cnt;
+        }
+      }
+      if (dominant_value_count >= 128) break;
+    }
+
+    uint16_t horiz_mask[16];
+    for (int r = 0; r < 16; ++r) {
+      const uint8_t *const row = src + r * (ptrdiff_t)src_stride;
+      uint16_t dominant_mask = 0;
+      for (int c = 0; c < 16; ++c) {
+        dominant_mask |=
+            (uint16_t)((unsigned int)(row[c] == dominant_value) << c);
+      }
+      horiz_mask[r] = dominant_mask | (uint16_t)(dominant_mask << 1) |
+                      (uint16_t)(dominant_mask >> 1);
+    }
+    for (int r = 0; r < 16; ++r) {
+      const uint16_t mask = horiz_mask[r] | (r > 0 ? horiz_mask[r - 1] : 0) |
+                            (r < 15 ? horiz_mask[r + 1] : 0);
+      const uint8_t *const srow = src + r * (ptrdiff_t)src_stride;
+      uint8_t *const drow = dilated + r * (ptrdiff_t)dilated_stride;
+      for (int c = 0; c < 16; ++c) {
+        drow[c] = ((mask >> c) & 1u) ? dominant_value : srow[c];
+      }
+    }
+    return;
+  }
   uint8_t dominant_value = av1_find_dominant_value(src, src_stride, rows, cols);
 
   for (int r = 0; r < rows; ++r) {
@@ -2204,6 +2251,41 @@ void av1_dilate_block(const uint8_t *src, int src_stride, uint8_t *dilated,
   }
 }
 
+// Per-strip worker of estimate_screen_content_antialiasing_aware(): classifies
+// the 16x16 luma blocks whose top row lies in [r_begin, r_end) and accumulates
+// the integer block counts. Strips are independent and the counts are summed,
+// so splitting the frame across threads is equivalent to the serial scan.
+/*!\cond */
+typedef struct {
+  const AV1_COMP *cpi;
+  const MACROBLOCKD *xd;
+  const uint8_t *src;
+  int stride;
+  int width;
+  bool use_hbd;
+  int bd;
+  bool fast_detection;
+  int r_begin;
+  int r_end;
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+  FILE *stats_file;
+#endif
+  int64_t count_palette;
+  int64_t count_intrabc;
+  int64_t count_photo;
+} ScreenContentStrip;
+/*!\endcond */
+
+static void screen_content_strip(ScreenContentStrip *job);
+
+#if CONFIG_MULTITHREAD && !defined(OUTPUT_SCR_DET_MODE2_STATS)
+static int screen_content_strip_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  screen_content_strip((ScreenContentStrip *)arg1);
+  return 1;
+}
+#endif  // CONFIG_MULTITHREAD && !defined(OUTPUT_SCR_DET_MODE2_STATS)
+
 /*!\brief Estimates if the source frame is a candidate to enable palette mode
  * and intra block copy, with an accurate detection of anti-aliased text and
  * graphics.
@@ -2227,47 +2309,21 @@ static void estimate_screen_content_antialiasing_aware(AV1_COMP *cpi,
     kBlockHeight = 16,
     kBlockArea = kBlockWidth * kBlockHeight
   };
-
-  const bool fast_detection =
-      cpi->sf.hl_sf.screen_detection_mode2_fast_detection;
   const AV1_COMMON *const cm = &cpi->common;
-  const MACROBLOCKD *const xd = &cpi->td.mb.e_mbd;
   const uint8_t *src = cpi->unfiltered_source->y_buffer;
   assert(src != NULL);
-  const int use_hbd = cpi->unfiltered_source->flags & YV12_FLAG_HIGHBITDEPTH;
-  const int stride = cpi->unfiltered_source->y_stride;
   const int width = cpi->unfiltered_source->y_width;
   const int height = cpi->unfiltered_source->y_height;
   const int64_t area = (int64_t)width * height;
-  const int bd = cm->seq_params->bit_depth;
-  // Holds the down-converted block to 8 bit (if source is HBD)
-  uint8_t downconv_blk[kBlockArea];
-  // Holds the block after a round of dilation
-  uint8_t dilated_blk[kBlockArea];
-
-  // These threshold values are selected experimentally
-  // Detects text and glyphs without anti-aliasing, and graphics with a 4-color
-  // palette
-  const int kSimpleColorThresh = 4;
-  // Detects potential text and glyphs with anti-aliasing, and graphics with a
-  // more extended color palette
-  const int kComplexInitialColorThresh = 40;
-  // Detects text and glyphs with anti-aliasing, and graphics with a more
-  // extended color palette
-  const int kComplexFinalColorThresh = 6;
-  // Threshold used to classify low-variance and high-variance blocks
-  const int kVarThresh = 5;
-  // Count of blocks that are candidates for using palette mode
-  int64_t count_palette = 0;
-  // Count of blocks that are candidates for using IntraBC
-  int64_t count_intrabc = 0;
-  // Count of "photo-like" blocks (i.e. can't use palette mode or IntraBC)
-  int64_t count_photo = 0;
+  // Note: for higher speed levels, we skip half of the blocks in a
+  // "checkerboard" fashion
+  const bool fast_detection =
+      cpi->sf.hl_sf.screen_detection_mode2_fast_detection != 0;
+  const int multiplier = fast_detection ? 2 : 1;
+  const int num_block_rows = height / kBlockHeight;
 
 #ifdef OUTPUT_SCR_DET_MODE2_STATS
-  FILE *stats_file;
-  stats_file = fopen("scrdetm2.stt", "a");
-
+  FILE *stats_file = fopen("scrdetm2.stt", "a");
   fprintf(stats_file, "\n");
   fprintf(stats_file, "Screen detection mode 2 image map legend\n");
   if (fast_detection) {
@@ -2287,115 +2343,70 @@ static void estimate_screen_content_antialiasing_aware(AV1_COMP *cpi,
           "-------------------------------------------------------\n");
 #endif
 
-  // Skip every other block and weigh each block twice as much when performing
-  // fast detection
-  const int multiplier = fast_detection ? 2 : 1;
-
-  for (int r = 0; r + kBlockHeight <= height; r += kBlockHeight) {
-    // Alternate skipping in a "checkerboard" pattern when performing fast
-    // detection
-    const int initial_col =
-        (fast_detection && (r / kBlockHeight) % 2) ? kBlockWidth : 0;
-
-    for (int c = initial_col; c + kBlockWidth <= width;
-         c += kBlockWidth * multiplier) {
-      const uint8_t *blk_src = src + r * (ptrdiff_t)stride + c;
-      const uint8_t *blk = blk_src;
-      int blk_stride = stride;
-
-      // Down-convert pixels to 8-bit domain if source is HBD
-      if (use_hbd) {
-        const uint16_t *blk_src_hbd = CONVERT_TO_SHORTPTR(blk_src);
-
-        for (int blk_r = 0; blk_r < kBlockHeight; ++blk_r) {
-          for (int blk_c = 0; blk_c < kBlockWidth; ++blk_c) {
-            const int downconv_val =
-                (blk_src_hbd[blk_r * (ptrdiff_t)stride + blk_c]) >> (bd - 8);
-
-            // Ensure down-converted value is 8-bit
-            assert(downconv_val < (1 << 8));
-            downconv_blk[blk_r * (ptrdiff_t)kBlockWidth + blk_c] = downconv_val;
-          }
-        }
-
-        // Switch block source and stride to down-converted buffer and its width
-        blk = downconv_blk;
-        blk_stride = kBlockWidth;
-      }
-
-      // First, find if the block could be palettized
-      int number_of_colors;
-      bool under_threshold = av1_count_colors_with_threshold(
-          blk, blk_stride, /*rows=*/kBlockHeight,
-          /*cols=*/kBlockWidth, kComplexInitialColorThresh, &number_of_colors);
-      if (number_of_colors > 1 && under_threshold) {
-        struct buf_2d buf;
-        buf.stride = stride;
-        buf.buf = (uint8_t *)blk_src;
-
-        if (number_of_colors <= kSimpleColorThresh) {
-          // Simple block detected, add to block count with no further
-          // processing required
-          ++count_palette;
-          // Variance always comes from the source image with no down-conversion
-          int var = av1_get_perpixel_variance(cpi, xd, &buf, BLOCK_16X16,
-                                              AOM_PLANE_Y, use_hbd);
-
-          if (var > kVarThresh) {
-            ++count_intrabc;
-#ifdef OUTPUT_SCR_DET_MODE2_STATS
-            fprintf(stats_file, "S");
-          } else {
-            fprintf(stats_file, "-");
+#if CONFIG_MULTITHREAD && !defined(OUTPUT_SCR_DET_MODE2_STATS)
+  enum { kMaxStrips = 16 };
+#else
+  enum { kMaxStrips = 1 };
 #endif
-          }
-        } else {
-          // Complex block detected, try to find if it's palettizable
-          // Dilate block with dominant color, to exclude anti-aliased pixels
-          // from final palette count
-          av1_dilate_block(blk, blk_stride, dilated_blk, kBlockWidth,
-                           /*rows=*/kBlockHeight, /*cols=*/kBlockWidth);
-          under_threshold = av1_count_colors_with_threshold(
-              dilated_blk, kBlockWidth, /*rows=*/kBlockHeight,
-              /*cols=*/kBlockWidth, kComplexFinalColorThresh,
-              &number_of_colors);
-
-          if (under_threshold) {
-            // Variance always comes from the source image with no
-            // down-conversion
-            int var = av1_get_perpixel_variance(cpi, xd, &buf, BLOCK_16X16,
-                                                AOM_PLANE_Y, use_hbd);
-
-            if (var > kVarThresh) {
-              ++count_palette;
-              ++count_intrabc;
-#ifdef OUTPUT_SCR_DET_MODE2_STATS
-              fprintf(stats_file, "C");
-            } else {
-              fprintf(stats_file, "=");
-#endif
-            }
-#ifdef OUTPUT_SCR_DET_MODE2_STATS
-          } else {
-            fprintf(stats_file, ".");
-#endif
-          }
-        }
-      } else {
-        if (number_of_colors > kComplexInitialColorThresh) {
-          ++count_photo;
-#ifdef OUTPUT_SCR_DET_MODE2_STATS
-          fprintf(stats_file, "x");
-        } else {
-          fprintf(stats_file, " ");  // Solid block (1 color)
-#endif
-        }
-      }
-    }
-#ifdef OUTPUT_SCR_DET_MODE2_STATS
-    fprintf(stats_file, "\n");
-#endif
+  ScreenContentStrip jobs[kMaxStrips];
+  memset(&jobs[0], 0, sizeof(jobs[0]));
+  int num_strips = 1;
+#if CONFIG_MULTITHREAD && !defined(OUTPUT_SCR_DET_MODE2_STATS)
+  const int max_workers =
+      AOMMIN(cpi->mt_info.num_workers, cpi->oxcf.max_threads);
+  if (cpi->mt_info.workers != NULL && max_workers > 1 && num_block_rows >= 8) {
+    num_strips = AOMMIN(AOMMIN(max_workers, kMaxStrips), num_block_rows / 4);
   }
+#endif
+  assert(num_strips >= 1 && num_strips <= kMaxStrips);
+  const bool use_hbd =
+      (cpi->unfiltered_source->flags & YV12_FLAG_HIGHBITDEPTH) != 0;
+  for (int i = 0; i < num_strips; ++i) {
+    ScreenContentStrip *const job = &jobs[i];
+    job->cpi = cpi;
+    job->xd = &cpi->td.mb.e_mbd;
+    job->src = src;
+    job->stride = cpi->unfiltered_source->y_stride;
+    job->width = width;
+    job->use_hbd = use_hbd;
+    job->bd = cm->seq_params->bit_depth;
+    job->fast_detection = fast_detection;
+    job->r_begin = (num_block_rows * i / num_strips) * kBlockHeight;
+    job->r_end = (num_block_rows * (i + 1) / num_strips) * kBlockHeight;
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+    job->stats_file = stats_file;
+#endif
+    job->count_palette = 0;
+    job->count_intrabc = 0;
+    job->count_photo = 0;
+  }
+#if CONFIG_MULTITHREAD && !defined(OUTPUT_SCR_DET_MODE2_STATS)
+  const AVxWorkerInterface *const winterface =
+      (num_strips > 1) ? aom_get_worker_interface() : NULL;
+  for (int i = 1; i < num_strips; ++i) {
+    AVxWorker *const worker = &cpi->mt_info.workers[i];
+    worker->hook = screen_content_strip_worker_hook;
+    worker->data1 = &jobs[i];
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+#endif
+  screen_content_strip(&jobs[0]);
+  int64_t count_palette = jobs[0].count_palette;
+  int64_t count_intrabc = jobs[0].count_intrabc;
+  int64_t count_photo = jobs[0].count_photo;
+#if CONFIG_MULTITHREAD && !defined(OUTPUT_SCR_DET_MODE2_STATS)
+  for (int i = 1; i < num_strips; ++i) {
+    AVxWorker *const worker = &cpi->mt_info.workers[i];
+    winterface->sync(worker);
+    worker->hook = NULL;
+    worker->data1 = NULL;
+    count_palette += jobs[i].count_palette;
+    count_intrabc += jobs[i].count_intrabc;
+    count_photo += jobs[i].count_photo;
+  }
+#endif
 
   // Normalize counts to account for the blocks that were skipped
   if (fast_detection) {
@@ -2435,6 +2446,146 @@ static void estimate_screen_content_antialiasing_aware(AV1_COMP *cpi,
   fprintf(stats_file, "allow sct: %d, allow ibc: %d\n",
           features->allow_screen_content_tools, features->allow_intrabc);
 #endif
+}
+
+static void screen_content_strip(ScreenContentStrip *job) {
+  enum {
+    kBlockWidth = 16,
+    kBlockHeight = 16,
+    kBlockArea = kBlockWidth * kBlockHeight
+  };
+  // These threshold values are selected experimentally
+  // Detects text and glyphs without anti-aliasing, and graphics with a 4-color
+  // palette
+  const int kSimpleColorThresh = 4;
+  // Detects potential text and glyphs with anti-aliasing, and graphics with a
+  // more extended color palette
+  const int kComplexInitialColorThresh = 40;
+  // Detects text and glyphs with anti-aliasing, and graphics with a more
+  // extended color palette
+  const int kComplexFinalColorThresh = 6;
+  // Threshold used to classify low-variance and high-variance blocks
+  const int kVarThresh = 5;
+  const AV1_COMP *const cpi = job->cpi;
+  const MACROBLOCKD *const xd = job->xd;
+  const uint8_t *const src = job->src;
+  const int stride = job->stride;
+  const int width = job->width;
+  const bool use_hbd = job->use_hbd;
+  const int bd = job->bd;
+  const bool fast_detection = job->fast_detection;
+  const int multiplier = fast_detection ? 2 : 1;
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+  FILE *const stats_file = job->stats_file;
+#endif
+  // Holds the down-converted block to 8 bit (if source is HBD)
+  uint8_t downconv_blk[kBlockArea];
+  // Holds the block after a round of dilation
+  uint8_t dilated_blk[kBlockArea];
+  int64_t count_palette = 0, count_intrabc = 0, count_photo = 0;
+
+  for (int r = job->r_begin; r < job->r_end; r += kBlockHeight) {
+    // Alternate skipping in a "checkerboard" pattern when performing fast
+    // detection
+    const int initial_col =
+        (fast_detection && (r / kBlockHeight) % 2) ? kBlockWidth : 0;
+    for (int c = initial_col; c + kBlockWidth <= width;
+         c += kBlockWidth * multiplier) {
+      const uint8_t *blk_src = src + r * (ptrdiff_t)stride + c;
+      const uint8_t *blk = blk_src;
+      int blk_stride = stride;
+
+      // Down-convert pixels to 8-bit domain if source is HBD
+      if (use_hbd) {
+        const uint16_t *blk_src_hbd = CONVERT_TO_SHORTPTR(blk_src);
+        for (int blk_r = 0; blk_r < kBlockHeight; ++blk_r) {
+          for (int blk_c = 0; blk_c < kBlockWidth; ++blk_c) {
+            const int downconv_val =
+                (blk_src_hbd[blk_r * (ptrdiff_t)stride + blk_c]) >> (bd - 8);
+
+            // Ensure down-converted value is 8-bit
+            assert(downconv_val < (1 << 8));
+            downconv_blk[blk_r * (ptrdiff_t)kBlockWidth + blk_c] = downconv_val;
+          }
+        }
+
+        // Switch block source and stride to down-converted buffer and its width
+        blk = downconv_blk;
+        blk_stride = kBlockWidth;
+      }
+
+      // First, find if the block could be palettized
+      int number_of_colors;
+      bool under_threshold = av1_count_colors_with_threshold(
+          blk, blk_stride, /*rows=*/kBlockHeight,
+          /*cols=*/kBlockWidth, kComplexInitialColorThresh, &number_of_colors);
+      if (number_of_colors > 1 && under_threshold) {
+        struct buf_2d buf;
+        buf.stride = stride;
+        buf.buf = (uint8_t *)blk_src;
+        if (number_of_colors <= kSimpleColorThresh) {
+          // Simple block detected, add to block count with no further
+          // processing required
+          ++count_palette;
+          // Variance always comes from the source image with no down-conversion
+          int var = av1_get_perpixel_variance(cpi, xd, &buf, BLOCK_16X16,
+                                              AOM_PLANE_Y, use_hbd);
+          if (var > kVarThresh) {
+            ++count_intrabc;
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+            fprintf(stats_file, "S");
+          } else {
+            fprintf(stats_file, "-");
+#endif
+          }
+        } else {
+          // Complex block detected, try to find if it's palettizable
+          // Dilate block with dominant color, to exclude anti-aliased pixels
+          // from final palette count
+          av1_dilate_block(blk, blk_stride, dilated_blk, kBlockWidth,
+                           /*rows=*/kBlockHeight, /*cols=*/kBlockWidth);
+          under_threshold = av1_count_colors_with_threshold(
+              dilated_blk, kBlockWidth, /*rows=*/kBlockHeight,
+              /*cols=*/kBlockWidth, kComplexFinalColorThresh,
+              &number_of_colors);
+          if (under_threshold) {
+            // Variance always comes from the source image with no
+            // down-conversion
+            int var = av1_get_perpixel_variance(cpi, xd, &buf, BLOCK_16X16,
+                                                AOM_PLANE_Y, use_hbd);
+            if (var > kVarThresh) {
+              ++count_palette;
+              ++count_intrabc;
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+              fprintf(stats_file, "C");
+            } else {
+              fprintf(stats_file, "=");
+#endif
+            }
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+          } else {
+            fprintf(stats_file, ".");
+#endif
+          }
+        }
+      } else {
+        if (number_of_colors > kComplexInitialColorThresh) {
+          ++count_photo;
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+          fprintf(stats_file, "x");
+        } else {
+          fprintf(stats_file, " ");  // Solid block (1 color)
+#endif
+        }
+      }
+    }
+#ifdef OUTPUT_SCR_DET_MODE2_STATS
+    fprintf(stats_file, "\n");
+#endif
+  }
+  job->count_palette = count_palette;
+  job->count_intrabc = count_intrabc;
+  job->count_photo = count_photo;
 }
 
 void av1_set_screen_content_options(AV1_COMP *cpi, FeatureFlags *features) {
