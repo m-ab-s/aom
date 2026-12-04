@@ -1519,6 +1519,10 @@ typedef struct ThreadData {
   Block4x4VarInfo *src_var_info_of_4x4_sub_blocks;
   // Pointer to pc tree root.
   PC_TREE *pc_root;
+#if !CONFIG_REALTIME_ONLY
+  // Lazily allocated reusable superblock PC_TREE arena.
+  struct PcTreeArena *sb_pc_arena;
+#endif
 } ThreadData;
 
 struct EncWorkerData;

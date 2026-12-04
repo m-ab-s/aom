@@ -23,7 +23,13 @@
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
+#include "aom/aom_encoder.h"
 #include "aom/aom_image.h"
+#include "aom/aomcx.h"
+#if CONFIG_AV1_DECODER
+#include "aom/aom_decoder.h"
+#include "aom/aomdx.h"
+#endif
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_mem/aom_mem.h"
 #include "aom_ports/mem.h"
@@ -1733,5 +1739,478 @@ TEST_F(CyclicRefreshTest, ResizeResetClearsSegmentBlockCounts) {
   EXPECT_EQ(cr_.counter_encode_maxq_scene_change, 0);
   cpi_->common.prev_frame = nullptr;
 }
+
+#if !CONFIG_REALTIME_ONLY
+TEST(EncodeInternal, PcTreeArenaTeardownAndDrainPal) {
+  std::unique_ptr<AV1_COMP> cpi_test(new AV1_COMP());
+  SequenceHeader seq_params = {};
+  seq_params.sb_size = BLOCK_64X64;
+  seq_params.subsampling_x = 1;
+  seq_params.subsampling_y = 1;
+  cpi_test->common.seq_params = &seq_params;
+  std::unique_ptr<PC_TREE_SHARED_BUFFERS> shared_bufs(
+      new PC_TREE_SHARED_BUFFERS());
+  struct SharedBufGuard {
+    PC_TREE_SHARED_BUFFERS *const bufs;
+    ~SharedBufGuard() { av1_free_shared_coeff_buffer(bufs); }
+  } shared_guard = { shared_bufs.get() };
+  struct aom_internal_error_info error = {};
+  if (setjmp(error.jmp)) {
+    error.setjmp = 0;
+    FAIL();
+  }
+  error.setjmp = 1;
+
+  av1_setup_shared_coeff_buffer(&seq_params, shared_bufs.get(), &error);
+  error.setjmp = 0;
+  struct PmcPool *const pool = shared_bufs->pmc_pool;
+  ASSERT_NE(pool, nullptr);
+
+  struct PmcGuard {
+    PICK_MODE_CONTEXT *ctx;
+    ~PmcGuard() { av1_free_pmc(ctx, 3); }
+  };
+
+  // Verify av1_free_pc_tree_recursive handles from_arena nodes, uninitialized
+  // split[] on BLOCK_4X4 arena nodes, keep_best=1/keep_none=1 on BLOCK_4X4, and
+  // sparse slots where [0] is NULL.
+  PC_TREE arena_child = {};
+  arena_child.from_arena = 1;
+  arena_child.block_size = BLOCK_16X16;
+
+  PC_TREE arena_4x4 = {};
+  arena_4x4.from_arena = 1;
+  arena_4x4.partitioning = PARTITION_NONE;
+  arena_4x4.block_size = BLOCK_4X4;
+  // Simulate stale split[] in unzeroed BLOCK_4X4 arena node; must not deref.
+  arena_4x4.split[0] = reinterpret_cast<PC_TREE *>(uintptr_t{ 0x1234 });
+
+  PC_TREE *const root = av1_alloc_pc_tree_node(BLOCK_32X32);
+  ASSERT_NE(root, nullptr);
+  arena_child.split[2] = &arena_4x4;
+  root->split[1] = &arena_child;
+  struct RootGuard {
+    PC_TREE *node;
+    PC_TREE_SHARED_BUFFERS *bufs;
+    ~RootGuard() {
+      av1_free_pc_tree_recursive(node, 3, 0, 0, SEARCH_PARTITION, bufs);
+    }
+  } root_guard = { root, shared_bufs.get() };
+  EXPECT_EQ(root->from_arena, 0);
+
+  arena_child.horizontal[1] =
+      av1_alloc_pmc(cpi_test.get(), BLOCK_16X8, shared_bufs.get());
+  ASSERT_NE(arena_child.horizontal[1], nullptr);
+  arena_child.horizontala[1] =
+      av1_alloc_pmc(cpi_test.get(), BLOCK_8X8, shared_bufs.get());
+  ASSERT_NE(arena_child.horizontala[1], nullptr);
+  arena_child.horizontala[2] =
+      av1_alloc_pmc(cpi_test.get(), BLOCK_16X8, shared_bufs.get());
+  ASSERT_NE(arena_child.horizontala[2], nullptr);
+  arena_child.horizontal4[2] =
+      av1_alloc_pmc(cpi_test.get(), BLOCK_16X4, shared_bufs.get());
+  ASSERT_NE(arena_child.horizontal4[2], nullptr);
+
+  arena_4x4.none = av1_alloc_pmc(cpi_test.get(), BLOCK_4X4, shared_bufs.get());
+  ASSERT_NE(arena_4x4.none, nullptr);
+
+  // Prune keep_best=1, keep_none=1 on a BLOCK_4X4 arena node first.
+  av1_free_pc_tree_recursive(&arena_4x4, 3, 1, 1, SEARCH_PARTITION,
+                             shared_bufs.get());
+  EXPECT_NE(arena_4x4.none, nullptr);
+  EXPECT_EQ(arena_4x4.split[0],
+            reinterpret_cast<PC_TREE *>(uintptr_t{ 0x1234 }));
+
+  av1_free_pc_tree_recursive(root, 3, 0, 0, SEARCH_PARTITION,
+                             shared_bufs.get());
+  root_guard.node = nullptr;
+
+  EXPECT_EQ(arena_child.horizontal[1], nullptr);
+  EXPECT_EQ(arena_child.split[2], nullptr);
+  EXPECT_EQ(arena_4x4.none, nullptr);
+  EXPECT_EQ(arena_4x4.split[0],
+            reinterpret_cast<PC_TREE *>(uintptr_t{ 0x1234 }));
+  EXPECT_EQ(pool->count[0][0], 1);
+  EXPECT_EQ(arena_child.horizontala[1], nullptr);
+  EXPECT_EQ(arena_child.horizontala[2], nullptr);
+  EXPECT_EQ(arena_child.horizontal4[2], nullptr);
+
+  // Verify screen-content palette bucket draining leaves non-palette pools.
+  cpi_test->common.features.allow_screen_content_tools = true;
+  PmcGuard pal_guard = { av1_alloc_pmc(cpi_test.get(), BLOCK_4X4,
+                                       shared_bufs.get()) };
+  PICK_MODE_CONTEXT *const pal_ctx = pal_guard.ctx;
+  ASSERT_NE(pal_ctx, nullptr);
+  av1_pmc_pool_push(shared_bufs.get(), pal_ctx);
+  pal_guard.ctx = nullptr;
+  EXPECT_EQ(pool->has_pal_cached, 1);
+  EXPECT_EQ(pool->count[1][0], 1);
+  av1_pmc_pool_drain_pal(pool);
+  EXPECT_EQ(pool->has_pal_cached, 0);
+  EXPECT_EQ(pool->count[1][0], 0);
+  EXPECT_EQ(pool->count[0][0], 1);
+
+  av1_free_pc_tree_arena(nullptr);
+}
+
+namespace {
+struct EncDestroyGuard {
+  aom_codec_ctx_t *ctx;
+  ~EncDestroyGuard() {
+    if (ctx != nullptr) aom_codec_destroy(ctx);
+  }
+};
+
+struct ImgFreeGuard {
+  aom_image_t *im;
+  ~ImgFreeGuard() {
+    if (im != nullptr) aom_img_free(im);
+  }
+};
+
+void FillTexturedImage(aom_image_t *img, int monochrome, int frame) {
+  libaom_test::ACMRandom rnd(static_cast<unsigned int>(frame * 7919 + 17));
+  const int planes = monochrome ? 1 : 3;
+  for (int plane = 0; plane < planes; ++plane) {
+    const int pw = aom_img_plane_width(img, plane);
+    const int ph = aom_img_plane_height(img, plane);
+    if (img->fmt & AOM_IMG_FMT_HIGHBITDEPTH) {
+      for (int r = 0; r < ph; ++r) {
+        uint16_t *const row = reinterpret_cast<uint16_t *>(
+            img->planes[plane] +
+            static_cast<ptrdiff_t>(r) * img->stride[plane]);
+        for (int c = 0; c < pw; ++c) {
+          const int edge = ((r >> 2) ^ (c >> 3)) & 1 ? 120 : 0;
+          const int noise = static_cast<int>(rnd.Rand8() & 0x3f);
+          row[c] = static_cast<uint16_t>(
+              ((r * 7 + c * 13 + frame * 31 + edge + noise) * 4) & 0x3ff);
+        }
+      }
+    } else {
+      for (int r = 0; r < ph; ++r) {
+        uint8_t *const row =
+            img->planes[plane] + static_cast<ptrdiff_t>(r) * img->stride[plane];
+        for (int c = 0; c < pw; ++c) {
+          const int edge = ((r >> 2) ^ (c >> 3)) & 1 ? 48 : 0;
+          const int noise = static_cast<int>(rnd.Rand8() & 0x3f);
+          row[c] = static_cast<uint8_t>(
+              (r * 7 + c * 13 + frame * 31 + edge + noise) & 0xff);
+        }
+      }
+    }
+  }
+}
+
+void EncodeFrames(aom_codec_iface_t *iface, aom_codec_enc_cfg_t cfg,
+                  aom_codec_flags_t flags, aom_img_fmt_t fmt, int cpu_used,
+                  aom_tune_metric tuning, int superblock_size, int deltaq_mode,
+                  int min_part_size, int num_frames, bool toggle_sc,
+                  std::vector<std::vector<uint8_t>> *pkts_out) {
+  pkts_out->clear();
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, flags), AOM_CODEC_OK);
+  EncDestroyGuard enc_guard = { &enc };
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, cpu_used), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_TUNING, tuning), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SUPERBLOCK_SIZE, superblock_size),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_DELTAQ_MODE, deltaq_mode),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MIN_PARTITION_SIZE, min_part_size),
+            AOM_CODEC_OK);
+  if (cfg.g_threads > 1) {
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ROW_MT, 1), AOM_CODEC_OK);
+  }
+
+  aom_image_t img;
+  ASSERT_NE(aom_img_alloc(&img, fmt, cfg.g_w, cfg.g_h, 16), nullptr);
+  ImgFreeGuard img_guard = { &img };
+  for (int frame = 0; frame < num_frames; ++frame) {
+    if (toggle_sc) {
+      ASSERT_EQ(aom_codec_control(
+                    &enc, AV1E_SET_TUNE_CONTENT,
+                    frame == 0 ? AOM_CONTENT_SCREEN : AOM_CONTENT_DEFAULT),
+                AOM_CODEC_OK);
+    }
+    FillTexturedImage(&img, cfg.monochrome, frame);
+    ASSERT_EQ(aom_codec_encode(&enc, &img, frame, 1, 0), AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        const auto *bytes = static_cast<const uint8_t *>(pkt->data.frame.buf);
+        pkts_out->emplace_back(bytes, bytes + pkt->data.frame.sz);
+      }
+    }
+  }
+  bool got_data;
+  do {
+    got_data = false;
+    ASSERT_EQ(aom_codec_encode(&enc, nullptr, -1, 0, 0), AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(&enc, &iter)) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        const auto *bytes = static_cast<const uint8_t *>(pkt->data.frame.buf);
+        pkts_out->emplace_back(bytes, bytes + pkt->data.frame.sz);
+        got_data = true;
+      }
+    }
+  } while (got_data);
+  aom_img_free(&img);
+  img_guard.im = nullptr;
+  enc_guard.ctx = nullptr;
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+#if CONFIG_AV1_DECODER
+void VerifyDecodePackets(const std::vector<std::vector<uint8_t>> &pkts,
+                         unsigned int expected_w, unsigned int expected_h,
+                         int expected_frames) {
+  aom_codec_iface_t *const dec_iface = aom_codec_av1_dx();
+  ASSERT_NE(dec_iface, nullptr);
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, dec_iface, nullptr, 0), AOM_CODEC_OK);
+  EncDestroyGuard dec_guard = { &dec };
+  int decoded_frames = 0;
+  for (const auto &pkt : pkts) {
+    ASSERT_EQ(aom_codec_decode(&dec, pkt.data(), pkt.size(), nullptr),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (const aom_image_t *out = aom_codec_get_frame(&dec, &iter)) {
+      EXPECT_EQ(out->d_w, expected_w);
+      EXPECT_EQ(out->d_h, expected_h);
+      ++decoded_frames;
+    }
+  }
+  EXPECT_EQ(decoded_frames, expected_frames);
+  dec_guard.ctx = nullptr;
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+}
+#endif
+}  // namespace
+
+TEST(EncodeInternal, AllIntraPartitionArenaAndLeafFastPath) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  ASSERT_NE(iface, nullptr);
+
+  struct Case {
+    unsigned int width;
+    unsigned int height;
+    aom_img_fmt_t fmt;
+    int monochrome;
+    aom_tune_metric tuning;
+    int superblock_size;
+    int deltaq_mode;
+    int min_part_size;
+    int cpu_used;
+    aom_bit_depth_t bit_depth;
+    bool check_mt_parity;
+  };
+  static constexpr Case kCases[] = {
+    { 96, 80, AOM_IMG_FMT_I420, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64, 0,
+      4, 6, AOM_BITS_8, true },
+    { 96, 80, AOM_IMG_FMT_I422, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64, 0,
+      4, 6, AOM_BITS_8, false },
+    { 84, 68, AOM_IMG_FMT_I422, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64, 0,
+      8, 6, AOM_BITS_8, false },
+    { 96, 80, AOM_IMG_FMT_I444, 0, AOM_TUNE_SSIM, AOM_SUPERBLOCK_SIZE_64X64, 0,
+      4, 6, AOM_BITS_8, false },
+    { 96, 80, AOM_IMG_FMT_I420, 0, AOM_TUNE_IQ, AOM_SUPERBLOCK_SIZE_64X64, 0, 4,
+      6, AOM_BITS_8, false },
+    { 96, 80, AOM_IMG_FMT_I420, 1, AOM_TUNE_SSIMULACRA2,
+      AOM_SUPERBLOCK_SIZE_64X64, 0, 4, 6, AOM_BITS_8, false },
+    { 96, 80, AOM_IMG_FMT_I420, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64, 0,
+      8, 6, AOM_BITS_8, false },
+    { 144, 144, AOM_IMG_FMT_I420, 0, AOM_TUNE_SSIM, AOM_SUPERBLOCK_SIZE_128X128,
+      3, 4, 6, AOM_BITS_8, true },
+    { 84, 68, AOM_IMG_FMT_I420, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64, 0,
+      4, 6, AOM_BITS_8, false },
+    { 96, 80, AOM_IMG_FMT_I420, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64, 3,
+      4, 6, AOM_BITS_8, false },
+    { 96, 80, AOM_IMG_FMT_I420, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64, 0,
+      4, 5, AOM_BITS_8, false },
+#if CONFIG_AV1_HIGHBITDEPTH
+    { 96, 80, AOM_IMG_FMT_I42016, 0, AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64,
+      0, 4, 6, AOM_BITS_10, false },
+#endif
+  };
+
+  for (const Case &tc : kCases) {
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_ALL_INTRA),
+              AOM_CODEC_OK);
+    cfg.g_w = tc.width;
+    cfg.g_h = tc.height;
+    cfg.g_threads = 1;
+    cfg.monochrome = tc.monochrome;
+    cfg.rc_end_usage = AOM_Q;
+    cfg.g_bit_depth = tc.bit_depth;
+    cfg.g_input_bit_depth = static_cast<unsigned int>(tc.bit_depth);
+    cfg.g_profile =
+        (tc.fmt == AOM_IMG_FMT_I444 || tc.fmt == AOM_IMG_FMT_I44416)
+            ? 1
+            : ((tc.fmt == AOM_IMG_FMT_I422 || tc.fmt == AOM_IMG_FMT_I42216)
+                   ? 2
+                   : 0);
+    const aom_codec_flags_t flags =
+        tc.bit_depth > AOM_BITS_8 ? AOM_CODEC_USE_HIGHBITDEPTH : 0;
+
+    std::vector<std::vector<uint8_t>> pkts_1t;
+    ASSERT_NO_FATAL_FAILURE(EncodeFrames(
+        iface, cfg, flags, tc.fmt, tc.cpu_used, tc.tuning, tc.superblock_size,
+        tc.deltaq_mode, tc.min_part_size, 2, true, &pkts_1t));
+    ASSERT_EQ(pkts_1t.size(), size_t{ 2 });
+    EXPECT_GT(pkts_1t[0].size(), size_t{ 0 });
+    EXPECT_GT(pkts_1t[1].size(), size_t{ 0 });
+#if CONFIG_AV1_DECODER
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyDecodePackets(pkts_1t, tc.width, tc.height, 2));
+#endif
+    if (tc.check_mt_parity) {
+      cfg.g_threads = 2;
+      std::vector<std::vector<uint8_t>> pkts_2t;
+      ASSERT_NO_FATAL_FAILURE(EncodeFrames(
+          iface, cfg, flags, tc.fmt, tc.cpu_used, tc.tuning, tc.superblock_size,
+          tc.deltaq_mode, tc.min_part_size, 2, true, &pkts_2t));
+      EXPECT_EQ(pkts_1t, pkts_2t);
+    }
+  }
+}
+
+TEST(EncodeInternal, PartitionArenaGoodInterAndSbReconfig) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  ASSERT_NE(iface, nullptr);
+
+  // 1. AOM_USAGE_GOOD_QUALITY inter + lag-in-frames + 2-thread row-MT + decode
+  // verification, exercising sb_pc_arena with fast_intra_sb=false, AB/4-way
+  // searches, and worker thread teardown. (Also verify 1T == 2T tile-parallel
+  // parity on 144x80 with row-mt=0.)
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+            AOM_CODEC_OK);
+  cfg.g_w = 144;
+  cfg.g_h = 80;
+  cfg.g_lag_in_frames = 3;
+  cfg.rc_end_usage = AOM_Q;
+  cfg.g_threads = 2;
+  std::vector<std::vector<uint8_t>> good_2t_rowmt;
+  ASSERT_NO_FATAL_FAILURE(EncodeFrames(iface, cfg, 0, AOM_IMG_FMT_I420, 2,
+                                       AOM_TUNE_PSNR, AOM_SUPERBLOCK_SIZE_64X64,
+                                       0, 4, 4, false, &good_2t_rowmt));
+  ASSERT_FALSE(good_2t_rowmt.empty());
+#if CONFIG_AV1_DECODER
+  ASSERT_NO_FATAL_FAILURE(VerifyDecodePackets(good_2t_rowmt, 144, 80, 4));
+#endif
+  auto encode_good_tile_parallel = [&](unsigned int threads,
+                                       std::vector<std::vector<uint8_t>> *out) {
+    out->clear();
+    aom_codec_enc_cfg_t tcfg = cfg;
+    tcfg.g_threads = threads;
+    aom_codec_ctx_t tenc;
+    ASSERT_EQ(aom_codec_enc_init(&tenc, iface, &tcfg, 0), AOM_CODEC_OK);
+    EncDestroyGuard guard = { &tenc };
+    ASSERT_EQ(aom_codec_control(&tenc, AOME_SET_CPUUSED, 2), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&tenc, AV1E_SET_TILE_COLUMNS, 1), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&tenc, AV1E_SET_ROW_MT, 0), AOM_CODEC_OK);
+    aom_image_t tim;
+    ASSERT_NE(aom_img_alloc(&tim, AOM_IMG_FMT_I420, tcfg.g_w, tcfg.g_h, 16),
+              nullptr);
+    ImgFreeGuard im_guard = { &tim };
+    auto grab = [&]() {
+      aom_codec_iter_t it = nullptr;
+      bool got = false;
+      while (const aom_codec_cx_pkt_t *p = aom_codec_get_cx_data(&tenc, &it)) {
+        if (p->kind == AOM_CODEC_CX_FRAME_PKT) {
+          const auto *b = static_cast<const uint8_t *>(p->data.frame.buf);
+          out->emplace_back(b, b + p->data.frame.sz);
+          got = true;
+        }
+      }
+      return got;
+    };
+    for (int f = 0; f < 4; ++f) {
+      FillTexturedImage(&tim, 0, f);
+      ASSERT_EQ(aom_codec_encode(&tenc, &tim, f, 1, 0), AOM_CODEC_OK);
+      grab();
+    }
+    do {
+      ASSERT_EQ(aom_codec_encode(&tenc, nullptr, -1, 0, 0), AOM_CODEC_OK);
+    } while (grab());
+    aom_img_free(&tim);
+    im_guard.im = nullptr;
+    guard.ctx = nullptr;
+    ASSERT_EQ(aom_codec_destroy(&tenc), AOM_CODEC_OK);
+  };
+  std::vector<std::vector<uint8_t>> good_tile_1t, good_tile_2t;
+  ASSERT_NO_FATAL_FAILURE(encode_good_tile_parallel(1, &good_tile_1t));
+  ASSERT_NO_FATAL_FAILURE(encode_good_tile_parallel(2, &good_tile_2t));
+  EXPECT_EQ(good_tile_1t, good_tile_2t);
+#if CONFIG_AV1_DECODER
+  ASSERT_NO_FATAL_FAILURE(VerifyDecodePackets(good_tile_2t, 144, 80, 4));
+#endif
+
+  // 2. Dynamic resolution reconfig (96x80 -> 144x144) via
+  // aom_codec_enc_config_set(), exercising av1_change_config() pc_root and
+  // sb_pc_arena teardown with 64x64 superblocks and multi-thread encoding.
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_ALL_INTRA),
+            AOM_CODEC_OK);
+  cfg.g_w = 96;
+  cfg.g_h = 80;
+  cfg.g_threads = 2;
+  cfg.rc_end_usage = AOM_Q;
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  EncDestroyGuard enc_guard = { &enc };
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 6), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SUPERBLOCK_SIZE,
+                              AOM_SUPERBLOCK_SIZE_64X64),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ROW_MT, 1), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TILE_COLUMNS, 1), AOM_CODEC_OK);
+
+  auto drain_pkts = [](aom_codec_ctx_t *codec,
+                       std::vector<std::vector<uint8_t>> *out) {
+    aom_codec_iter_t it = nullptr;
+    while (const aom_codec_cx_pkt_t *pkt = aom_codec_get_cx_data(codec, &it)) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        const auto *b = static_cast<const uint8_t *>(pkt->data.frame.buf);
+        out->emplace_back(b, b + pkt->data.frame.sz);
+      }
+    }
+  };
+
+  aom_image_t img1;
+  ASSERT_NE(aom_img_alloc(&img1, AOM_IMG_FMT_I420, 96, 80, 16), nullptr);
+  ImgFreeGuard img1_guard = { &img1 };
+  FillTexturedImage(&img1, 0, 0);
+  ASSERT_EQ(aom_codec_encode(&enc, &img1, 0, 1, 0), AOM_CODEC_OK);
+  std::vector<std::vector<uint8_t>> pkts1;
+  drain_pkts(&enc, &pkts1);
+  ASSERT_EQ(pkts1.size(), size_t{ 1 });
+
+  cfg.g_w = 144;
+  cfg.g_h = 144;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  aom_image_t img2;
+  ASSERT_NE(aom_img_alloc(&img2, AOM_IMG_FMT_I420, 144, 144, 16), nullptr);
+  ImgFreeGuard img2_guard = { &img2 };
+  FillTexturedImage(&img2, 0, 1);
+  ASSERT_EQ(aom_codec_encode(&enc, &img2, 1, 1, 0), AOM_CODEC_OK);
+  std::vector<std::vector<uint8_t>> pkts2;
+  drain_pkts(&enc, &pkts2);
+  ASSERT_EQ(aom_codec_encode(&enc, nullptr, -1, 0, 0), AOM_CODEC_OK);
+  drain_pkts(&enc, &pkts2);
+  ASSERT_EQ(pkts2.size(), size_t{ 1 });
+#if CONFIG_AV1_DECODER
+  ASSERT_NO_FATAL_FAILURE(VerifyDecodePackets(pkts1, 96, 80, 1));
+  ASSERT_NO_FATAL_FAILURE(VerifyDecodePackets(pkts2, 144, 144, 1));
+#endif
+  aom_img_free(&img2);
+  img2_guard.im = nullptr;
+  aom_img_free(&img1);
+  img1_guard.im = nullptr;
+  enc_guard.ctx = nullptr;
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+#endif  // !CONFIG_REALTIME_ONLY
 
 }  // namespace

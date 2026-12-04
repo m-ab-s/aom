@@ -1078,6 +1078,11 @@ void av1_change_config(struct AV1_COMP *cpi, const AV1EncoderConfig *oxcf,
   }
   if (alloc_width > cpi->data_alloc_width ||
       alloc_height > cpi->data_alloc_height || is_sb_size_changed) {
+    av1_free_pc_tree_root(&cpi->td, av1_num_planes(cm), SEARCH_PARTITION);
+#if !CONFIG_REALTIME_ONLY
+    av1_free_pc_tree_arena(cpi->td.sb_pc_arena);
+    cpi->td.sb_pc_arena = NULL;
+#endif
     av1_free_context_buffers(cm);
     av1_free_shared_coeff_buffer(&cpi->td.shared_coeff_buf);
     av1_free_sms_tree(&cpi->td);
@@ -2790,6 +2795,11 @@ static int set_size_literal(AV1_COMP *cpi, int width, int height) {
 
   if (cm->width > cpi->data_alloc_width ||
       cm->height > cpi->data_alloc_height) {
+    av1_free_pc_tree_root(&cpi->td, av1_num_planes(cm), SEARCH_PARTITION);
+#if !CONFIG_REALTIME_ONLY
+    av1_free_pc_tree_arena(cpi->td.sb_pc_arena);
+    cpi->td.sb_pc_arena = NULL;
+#endif
     av1_free_context_buffers(cm);
     av1_free_shared_coeff_buffer(&cpi->td.shared_coeff_buf);
     av1_free_sms_tree(&cpi->td);

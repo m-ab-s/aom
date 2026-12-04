@@ -18,24 +18,18 @@
 #include <string.h>
 
 #include "aom_dsp/aom_dsp_common.h"
-#include "aom_ports/bitops.h"
 #include "av1/encoder/encoder.h"
 #include "av1/encoder/rd.h"
 
-#define MAX_PMC_POOL_BUCKET_DEPTH 16
-#define PMC_POOL_NUM_PAL 2
-#define PMC_POOL_NUM_SIZES 11  // get_msb(128 * 128 / 16) + 1
-
-// Bounded per-thread free-list pool of PICK_MODE_CONTEXT nodes indexed by
-// [use_palette][get_msb(num_4x4_blk)] (2 * 11 = 22 buckets * up to 16 nodes =
-// 352 nodes max; since 64x128/128x128 exceed MAX_PALETTE_SQUARE, at most 20
-// buckets * 16 = 320 nodes can be populated, bounding worst-case per-thread
-// retained pool memory to ~0.9 MB).
-struct PmcPool {
-  PICK_MODE_CONTEXT *pmc_free[PMC_POOL_NUM_PAL][PMC_POOL_NUM_SIZES];
-  uint8_t count[PMC_POOL_NUM_PAL][PMC_POOL_NUM_SIZES];
-};
-
+#if !CONFIG_REALTIME_ONLY
+// BLOCK_SIZE uses ATTRIBUTE_PACKED (1 byte under __GNUC__ vs 4 bytes
+// otherwise, e.g. MSVC/clang-cl where ATTRIBUTE_PACKED is empty), so
+// PC_TREE->none sits at offset sizeof(void *) under __GNUC__ and offset 8
+// otherwise (even on 32-bit).
+static_assert(offsetof(PC_TREE, none) ==
+                  (sizeof(BLOCK_SIZE) > 2 ? 8 : sizeof(void *)),
+              "from_arena must fit in existing PC_TREE padding");
+#endif  // !CONFIG_REALTIME_ONLY
 static_assert(
     (1 << (PMC_POOL_NUM_SIZES - 1)) == MAX_SB_SQUARE / 16,
     "PMC_POOL_NUM_SIZES must cover all block sizes up to MAX_SB_SIZE");
@@ -60,7 +54,7 @@ static_assert(
             sizeof(((PICK_MODE_CONTEXT *)0)->txb_entropy_ctx) +
             sizeof(((PICK_MODE_CONTEXT *)0)->tx_type_map) +
             sizeof(((PICK_MODE_CONTEXT *)0)->num_4x4_blk),
-    "zero_pmc_fast() preserved region must contain only pointer fields and "
+    "av1_zero_pmc_fast() preserved region must contain only pointer fields and "
     "num_4x4_blk");
 static_assert(offsetof(PICK_MODE_CONTEXT, skippable) >
                   offsetof(PICK_MODE_CONTEXT, num_4x4_blk),
@@ -68,46 +62,6 @@ static_assert(offsetof(PICK_MODE_CONTEXT, skippable) >
 static_assert(offsetof(PICK_MODE_CONTEXT, rd_mode_is_ready) >
                   offsetof(PICK_MODE_CONTEXT, skippable),
               "rd_mode_is_ready must fall within tail-zeroed region");
-
-static inline int pmc_size_idx(int num_blk) {
-  assert(num_blk > 0 && (num_blk & (num_blk - 1)) == 0);
-  const int idx = get_msb(num_blk);
-  assert(idx >= 0 && idx < PMC_POOL_NUM_SIZES);
-  return idx;
-}
-
-static inline PICK_MODE_CONTEXT *pmc_get_next_free(const void *ctx) {
-  PICK_MODE_CONTEXT *next;
-  memcpy(&next, ctx, sizeof(next));
-  return next;
-}
-
-static inline void pmc_set_next_free(void *ctx, PICK_MODE_CONTEXT *next) {
-  memcpy(ctx, &next, sizeof(next));
-}
-
-static inline void zero_tx_type_map(uint8_t *p, int num_blk) {
-  assert(num_blk > 0 && (num_blk & (num_blk - 1)) == 0);
-  if (num_blk <= 2) {
-    p[0] = 0;
-    p[num_blk - 1] = 0;
-  } else if (num_blk == 4) {
-    memset(p, 0, 4);
-  } else if (num_blk == 8) {
-    memset(p, 0, 8);
-  } else if (num_blk == 16) {
-    memset(p, 0, 16);
-  } else {
-    assert((num_blk & 15) == 0);
-    memset(p, 0, (size_t)num_blk);
-  }
-}
-
-static inline void zero_pmc_fast(PICK_MODE_CONTEXT *ctx) {
-  const size_t tail_offset = offsetof(PICK_MODE_CONTEXT, skippable);
-  memset(ctx, 0, offsetof(PICK_MODE_CONTEXT, color_index_map));
-  memset((uint8_t *)ctx + tail_offset, 0, sizeof(*ctx) - tail_offset);
-}
 
 void av1_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
                            PICK_MODE_CONTEXT *src_ctx) {
@@ -150,17 +104,33 @@ void av1_setup_shared_coeff_buffer(const SequenceHeader *const seq_params,
   }
 }
 
+static void free_pmc_bucket_list(PICK_MODE_CONTEXT **head, uint8_t *count) {
+  PICK_MODE_CONTEXT *cur = *head;
+  while (cur != NULL) {
+    PICK_MODE_CONTEXT *next = av1_pmc_get_next_free(cur);
+    aom_free(cur);
+    cur = next;
+  }
+  *head = NULL;
+  *count = 0;
+}
+
+#if !CONFIG_REALTIME_ONLY
+void av1_pmc_pool_drain_pal(struct PmcPool *pool) {
+  if (pool == NULL || !pool->has_pal_cached) return;
+  for (int idx = 0; idx < PMC_POOL_NUM_SIZES; ++idx) {
+    free_pmc_bucket_list(&pool->pmc_free[1][idx], &pool->count[1][idx]);
+  }
+  pool->has_pal_cached = 0;
+}
+#endif  // !CONFIG_REALTIME_ONLY
+
 void av1_free_shared_coeff_buffer(PC_TREE_SHARED_BUFFERS *shared_bufs) {
   if (shared_bufs->pmc_pool != NULL) {
     struct PmcPool *const pool = shared_bufs->pmc_pool;
     for (int pal = 0; pal < PMC_POOL_NUM_PAL; ++pal) {
       for (int idx = 0; idx < PMC_POOL_NUM_SIZES; ++idx) {
-        PICK_MODE_CONTEXT *cur = pool->pmc_free[pal][idx];
-        while (cur != NULL) {
-          PICK_MODE_CONTEXT *next = pmc_get_next_free(cur);
-          aom_free(cur);
-          cur = next;
-        }
+        free_pmc_bucket_list(&pool->pmc_free[pal][idx], &pool->count[pal][idx]);
       }
     }
     aom_free(pool);
@@ -174,28 +144,6 @@ void av1_free_shared_coeff_buffer(PC_TREE_SHARED_BUFFERS *shared_bufs) {
     shared_bufs->qcoeff_buf[i] = NULL;
     shared_bufs->dqcoeff_buf[i] = NULL;
   }
-}
-
-static inline void free_pmc_inline(PICK_MODE_CONTEXT *ctx,
-                                   PC_TREE_SHARED_BUFFERS *shared_bufs) {
-  assert(shared_bufs != NULL);
-  // free_thread_data() tears down shared_coeff_buf (setting pmc_pool = NULL)
-  // before av1_free_pc_tree_root(), and foreign buffers must not enter pool.
-  struct PmcPool *const pool = shared_bufs->pmc_pool;
-  if (pool == NULL ||
-      ctx->coeff[AOM_PLANE_Y] != shared_bufs->coeff_buf[AOM_PLANE_Y]) {
-    aom_free(ctx);
-    return;
-  }
-  const bool use_palette = (ctx->color_index_map[0] != NULL);
-  const int idx = pmc_size_idx(ctx->num_4x4_blk);
-  if (pool->count[use_palette][idx] >= MAX_PMC_POOL_BUCKET_DEPTH) {
-    aom_free(ctx);
-    return;
-  }
-  pmc_set_next_free(ctx, pool->pmc_free[use_palette][idx]);
-  pool->pmc_free[use_palette][idx] = ctx;
-  ++pool->count[use_palette][idx];
 }
 
 // Keep cold PMC allocation out of the hot free-list pop path in av1_alloc_pmc.
@@ -242,7 +190,7 @@ static AOM_NOINLINE PICK_MODE_CONTEXT *alloc_pmc_slow(
   }
 
   ctx->tx_type_map = ptr;
-  zero_tx_type_map(ctx->tx_type_map, num_blk);
+  av1_zero_tx_type_map_fast(ctx->tx_type_map, num_blk);
   av1_invalid_rd_stats(&ctx->rd_stats);
   return ctx;
 }
@@ -252,34 +200,23 @@ PICK_MODE_CONTEXT *av1_alloc_pmc(const struct AV1_COMP *const cpi,
                                  PC_TREE_SHARED_BUFFERS *shared_bufs) {
   assert(shared_bufs != NULL && bsize < BLOCK_SIZES_ALL);
   const AV1_COMMON *const cm = &cpi->common;
-  const int num_pix = block_size_wide[bsize] * block_size_high[bsize];
-  const int num_blk = num_pix / 16;
-  const bool use_palette = (num_pix <= MAX_PALETTE_SQUARE) &&
-                           cm->features.allow_screen_content_tools;
+  int idx;
+  bool use_palette;
+  av1_pmc_bucket_params(bsize, cm->features.allow_screen_content_tools != 0,
+                        &idx, &use_palette);
+  const int num_blk = 1 << idx;
+  const int num_pix = num_blk * 16;
   struct PmcPool *const pool = shared_bufs->pmc_pool;
   if (pool != NULL) {
-    const int idx = pmc_size_idx(num_blk);
-    PICK_MODE_CONTEXT *ctx = pool->pmc_free[use_palette][idx];
-    if (ctx != NULL) {
-      pool->pmc_free[use_palette][idx] = pmc_get_next_free(ctx);
-      assert(pool->count[use_palette][idx] > 0);
-      --pool->count[use_palette][idx];
-      assert(ctx->num_4x4_blk == num_blk);
-      assert(ctx->tx_type_map != NULL);
-      // Clear tx_type_map before zero_pmc_fast(). zero_pmc_fast() preserves
-      // the tx_type_map pointer, but static analyzers may not model its
-      // partial memset() and treat the pointer as nulled afterwards.
-      zero_tx_type_map(ctx->tx_type_map, num_blk);
-      zero_pmc_fast(ctx);
-      av1_invalid_rd_stats(&ctx->rd_stats);
-      return ctx;
-    }
+    PICK_MODE_CONTEXT *const ctx =
+        av1_pmc_pool_pop(pool, use_palette, idx, num_blk);
+    if (ctx != NULL) return ctx;
   }
   return alloc_pmc_slow(num_pix, num_blk, use_palette, shared_bufs);
 }
 
 void av1_reset_pmc(PICK_MODE_CONTEXT *ctx) {
-  zero_tx_type_map(ctx->tx_type_map, ctx->num_4x4_blk);
+  av1_zero_tx_type_map_fast(ctx->tx_type_map, ctx->num_4x4_blk);
   av1_invalid_rd_stats(&ctx->rd_stats);
 }
 
@@ -299,12 +236,24 @@ PC_TREE *av1_alloc_pc_tree_node(BLOCK_SIZE bsize) {
   return pc_tree;
 }
 
-#define FREE_PMC_NODE(CTX)               \
-  do {                                   \
-    if (CTX != NULL) {                   \
-      free_pmc_inline(CTX, shared_bufs); \
-      CTX = NULL;                        \
-    }                                    \
+#if !CONFIG_REALTIME_ONLY
+void av1_free_pc_tree_arena(struct PcTreeArena *arena) { aom_free(arena); }
+#endif
+
+// Keep pooled PMC teardown out-of-line so av1_free_pc_tree_recursive
+// avoids repeating av1_pmc_pool_push across every FREE_PMC_NODE site.
+static AOM_NOINLINE void release_pmc_node(PICK_MODE_CONTEXT *ctx,
+                                          PC_TREE_SHARED_BUFFERS *shared_bufs) {
+  assert(ctx != NULL);
+  av1_pmc_pool_push(shared_bufs, ctx);
+}
+
+#define FREE_PMC_NODE(CTX)                  \
+  do {                                      \
+    if ((CTX) != NULL) {                    \
+      release_pmc_node((CTX), shared_bufs); \
+      (CTX) = NULL;                         \
+    }                                       \
   } while (0)
 
 void av1_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
@@ -316,33 +265,25 @@ void av1_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
 
   const BLOCK_SIZE bsize = pc_tree->block_size;
   if (!keep_best && !keep_none) {
-    if (pc_tree->none != NULL) free_pmc_inline(pc_tree->none, shared_bufs);
+    FREE_PMC_NODE(pc_tree->none);
     if (bsize != BLOCK_4X4) {
       for (int i = 0; i < 2; ++i) {
-        if (pc_tree->horizontal[i] != NULL)
-          free_pmc_inline(pc_tree->horizontal[i], shared_bufs);
-        if (pc_tree->vertical[i] != NULL)
-          free_pmc_inline(pc_tree->vertical[i], shared_bufs);
+        FREE_PMC_NODE(pc_tree->horizontal[i]);
+        FREE_PMC_NODE(pc_tree->vertical[i]);
       }
 #if !CONFIG_REALTIME_ONLY
       // AB partitions require bsize > BLOCK_8X8 and are skipped under
       // VAR_BASED_PARTITION; 4-way partitions also require bsize > BLOCK_8X8.
       if (bsize > BLOCK_8X8 && partition_search_type != VAR_BASED_PARTITION) {
         for (int i = 0; i < 3; ++i) {
-          if (pc_tree->horizontala[i] != NULL)
-            free_pmc_inline(pc_tree->horizontala[i], shared_bufs);
-          if (pc_tree->horizontalb[i] != NULL)
-            free_pmc_inline(pc_tree->horizontalb[i], shared_bufs);
-          if (pc_tree->verticala[i] != NULL)
-            free_pmc_inline(pc_tree->verticala[i], shared_bufs);
-          if (pc_tree->verticalb[i] != NULL)
-            free_pmc_inline(pc_tree->verticalb[i], shared_bufs);
+          FREE_PMC_NODE(pc_tree->horizontala[i]);
+          FREE_PMC_NODE(pc_tree->horizontalb[i]);
+          FREE_PMC_NODE(pc_tree->verticala[i]);
+          FREE_PMC_NODE(pc_tree->verticalb[i]);
         }
         for (int i = 0; i < 4; ++i) {
-          if (pc_tree->horizontal4[i] != NULL)
-            free_pmc_inline(pc_tree->horizontal4[i], shared_bufs);
-          if (pc_tree->vertical4[i] != NULL)
-            free_pmc_inline(pc_tree->vertical4[i], shared_bufs);
+          FREE_PMC_NODE(pc_tree->horizontal4[i]);
+          FREE_PMC_NODE(pc_tree->vertical4[i]);
         }
       }
 #if !defined(NDEBUG)
@@ -360,34 +301,54 @@ void av1_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
       }
 #endif  // !defined(NDEBUG)
 #endif  // !CONFIG_REALTIME_ONLY
+      for (int i = 0; i < 4; ++i) {
+        if (pc_tree->split[i] != NULL) {
+          av1_free_pc_tree_recursive(pc_tree->split[i], num_planes, 0, 0,
+                                     partition_search_type, shared_bufs);
+          pc_tree->split[i] = NULL;
+        }
+      }
 #if !defined(NDEBUG)
     } else {
-      for (int i = 0; i < 2; ++i) {
-        assert(pc_tree->horizontal[i] == NULL);
-        assert(pc_tree->vertical[i] == NULL);
-      }
 #if !CONFIG_REALTIME_ONLY
-      for (int i = 0; i < 3; ++i) {
-        assert(pc_tree->horizontala[i] == NULL);
-        assert(pc_tree->horizontalb[i] == NULL);
-        assert(pc_tree->verticala[i] == NULL);
-        assert(pc_tree->verticalb[i] == NULL);
-      }
-      for (int i = 0; i < 4; ++i) {
-        assert(pc_tree->horizontal4[i] == NULL);
-        assert(pc_tree->vertical4[i] == NULL);
+      if (!pc_tree->from_arena) {
+#endif
+        for (int i = 0; i < 2; ++i) {
+          assert(pc_tree->horizontal[i] == NULL);
+          assert(pc_tree->vertical[i] == NULL);
+        }
+#if !CONFIG_REALTIME_ONLY
+        for (int i = 0; i < 3; ++i) {
+          assert(pc_tree->horizontala[i] == NULL);
+          assert(pc_tree->horizontalb[i] == NULL);
+          assert(pc_tree->verticala[i] == NULL);
+          assert(pc_tree->verticalb[i] == NULL);
+        }
+        for (int i = 0; i < 4; ++i) {
+          assert(pc_tree->horizontal4[i] == NULL);
+          assert(pc_tree->vertical4[i] == NULL);
+        }
+#endif
+        for (int i = 0; i < 4; ++i) {
+          assert(pc_tree->split[i] == NULL);
+        }
+#if !CONFIG_REALTIME_ONLY
       }
 #endif
 #endif  // !defined(NDEBUG)
     }
-    // Traverse split[0..3] defensively regardless of bsize.
-    for (int i = 0; i < 4; ++i) {
-      if (pc_tree->split[i] != NULL) {
-        av1_free_pc_tree_recursive(pc_tree->split[i], num_planes, 0, 0,
-                                   partition_search_type, shared_bufs);
-      }
+#if !CONFIG_REALTIME_ONLY
+    if (!pc_tree->from_arena)
+#endif
+      aom_free(pc_tree);
+    return;
+  }
+
+  if (bsize == BLOCK_4X4) {
+    if (!keep_none &&
+        (!keep_best || (pc_tree->partitioning != PARTITION_NONE))) {
+      FREE_PMC_NODE(pc_tree->none);
     }
-    aom_free(pc_tree);
     return;
   }
 
@@ -395,36 +356,34 @@ void av1_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
   if (!keep_none && (!keep_best || (partition != PARTITION_NONE)))
     FREE_PMC_NODE(pc_tree->none);
 
-  if (bsize != BLOCK_4X4) {
-    for (int i = 0; i < 2; ++i) {
-      if (!keep_best || (partition != PARTITION_HORZ))
-        FREE_PMC_NODE(pc_tree->horizontal[i]);
-      if (!keep_best || (partition != PARTITION_VERT))
-        FREE_PMC_NODE(pc_tree->vertical[i]);
-    }
-#if !CONFIG_REALTIME_ONLY
-    if (bsize > BLOCK_8X8) {
-      if (!keep_best || (partition != PARTITION_HORZ_A)) {
-        for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->horizontala[i]);
-      }
-      if (!keep_best || (partition != PARTITION_HORZ_B)) {
-        for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->horizontalb[i]);
-      }
-      if (!keep_best || (partition != PARTITION_VERT_A)) {
-        for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->verticala[i]);
-      }
-      if (!keep_best || (partition != PARTITION_VERT_B)) {
-        for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->verticalb[i]);
-      }
-      if (!keep_best || (partition != PARTITION_HORZ_4)) {
-        for (int i = 0; i < 4; ++i) FREE_PMC_NODE(pc_tree->horizontal4[i]);
-      }
-      if (!keep_best || (partition != PARTITION_VERT_4)) {
-        for (int i = 0; i < 4; ++i) FREE_PMC_NODE(pc_tree->vertical4[i]);
-      }
-    }
-#endif
+  for (int i = 0; i < 2; ++i) {
+    if (!keep_best || (partition != PARTITION_HORZ))
+      FREE_PMC_NODE(pc_tree->horizontal[i]);
+    if (!keep_best || (partition != PARTITION_VERT))
+      FREE_PMC_NODE(pc_tree->vertical[i]);
   }
+#if !CONFIG_REALTIME_ONLY
+  if (bsize > BLOCK_8X8) {
+    if (!keep_best || (partition != PARTITION_HORZ_A)) {
+      for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->horizontala[i]);
+    }
+    if (!keep_best || (partition != PARTITION_HORZ_B)) {
+      for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->horizontalb[i]);
+    }
+    if (!keep_best || (partition != PARTITION_VERT_A)) {
+      for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->verticala[i]);
+    }
+    if (!keep_best || (partition != PARTITION_VERT_B)) {
+      for (int i = 0; i < 3; ++i) FREE_PMC_NODE(pc_tree->verticalb[i]);
+    }
+    if (!keep_best || (partition != PARTITION_HORZ_4)) {
+      for (int i = 0; i < 4; ++i) FREE_PMC_NODE(pc_tree->horizontal4[i]);
+    }
+    if (!keep_best || (partition != PARTITION_VERT_4)) {
+      for (int i = 0; i < 4; ++i) FREE_PMC_NODE(pc_tree->vertical4[i]);
+    }
+  }
+#endif
   if (!keep_best || (partition != PARTITION_SPLIT)) {
     for (int i = 0; i < 4; ++i) {
       if (pc_tree->split[i] != NULL) {
