@@ -11,13 +11,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 #include "config/aom_config.h"
 #include "aom/aom_codec.h"
+#include "aom/aom_decoder.h"
 #include "aom/aom_encoder.h"
 #include "aom/aom_image.h"
 #include "aom/aomcx.h"
+#include "aom/aomdx.h"
+#include "av1/common/enums.h"
 #include "gtest/gtest.h"
 #include "test/codec_factory.h"
 #include "test/encode_test_driver.h"
@@ -28,6 +33,10 @@
 #include "test/yuv_video_source.h"
 #include "av1/encoder/enc_enums.h"
 #include "av1/encoder/firstpass.h"
+#if CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
+#include "av1/encoder/encoder.h"
+#include "av1/encoder/ethread.h"
+#endif  // CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
 
 namespace {
 const unsigned int kCqLevel = 18;
@@ -1243,4 +1252,304 @@ AV1_INSTANTIATE_TEST_SUITE(AVxEncoderThreadLSTestLarge,
                            ::testing::Values(1, 3), ::testing::Values(0, 6),
                            ::testing::Values(0, 6), ::testing::Values(1));
 #endif  // !CONFIG_REALTIME_ONLY && !defined(AOM_VALGRIND_BUILD)
+
+using ScopedAomImage = std::unique_ptr<aom_image_t, decltype(&aom_img_free)>;
+
+struct ScopedAomCodec {
+  aom_codec_ctx_t ctx = {};
+  bool initialized = false;
+  ScopedAomCodec() = default;
+  ScopedAomCodec(const ScopedAomCodec &) = delete;
+  ScopedAomCodec &operator=(const ScopedAomCodec &) = delete;
+  ~ScopedAomCodec() {
+    if (initialized) {
+      EXPECT_EQ(aom_codec_destroy(&ctx), AOM_CODEC_OK);
+    }
+  }
+};
+
+#if CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
+void FillPatternImage8(aom_image_t *img, int frame_idx) {
+  for (int plane = AOM_PLANE_Y; plane <= AOM_PLANE_V; ++plane) {
+    const int w = aom_img_plane_width(img, plane);
+    const int h = aom_img_plane_height(img, plane);
+    const int stride = img->stride[plane];
+    uint8_t *const buf = img->planes[plane];
+    for (int r = 0; r < h; ++r) {
+      for (int c = 0; c < w; ++c) {
+        buf[r * stride + c] =
+            static_cast<uint8_t>((r * 7 + c * 11 + frame_idx * 29) & 0xff);
+      }
+    }
+  }
+}
+#endif  // CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
+
+void EncodeFrameCollectPackets(aom_codec_ctx_t *enc, const aom_image_t *img,
+                               int64_t pts, aom_enc_frame_flags_t flags,
+                               std::vector<std::vector<uint8_t>> *packets) {
+  ASSERT_EQ(aom_codec_encode(enc, img, pts, 1, flags), AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  const aom_codec_cx_pkt_t *pkt = nullptr;
+  while ((pkt = aom_codec_get_cx_data(enc, &iter)) != nullptr) {
+    if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+      const uint8_t *const data =
+          static_cast<const uint8_t *>(pkt->data.frame.buf);
+      packets->emplace_back(data, data + pkt->data.frame.sz);
+    }
+  }
+}
+
+void FlushEncoderCollectPackets(aom_codec_ctx_t *enc,
+                                std::vector<std::vector<uint8_t>> *packets) {
+  EncodeFrameCollectPackets(enc, nullptr, 0, 0, packets);
+}
+
+#if CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
+TEST(EncodeRowMt0Test, TileReallocWithRestorationDeterminism) {
+  auto encode_stages = [](int threads,
+                          std::vector<std::vector<uint8_t>> *packets) {
+    aom_codec_iface_t *const iface = aom_codec_av1_cx();
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+              AOM_CODEC_OK);
+    cfg.g_w = 512;
+    cfg.g_h = 256;
+    cfg.g_forced_max_frame_width = 512;
+    cfg.g_forced_max_frame_height = 256;
+    cfg.g_threads = threads;
+    cfg.g_lag_in_frames = 0;
+    cfg.g_pass = AOM_RC_ONE_PASS;
+    cfg.rc_end_usage = AOM_Q;
+
+    ScopedAomImage img_512(
+        aom_img_alloc(nullptr, AOM_IMG_FMT_I420, 512, 256, 1), &aom_img_free);
+    ScopedAomImage img_256(
+        aom_img_alloc(nullptr, AOM_IMG_FMT_I420, 256, 128, 1), &aom_img_free);
+    ASSERT_NE(img_512, nullptr);
+    ASSERT_NE(img_256, nullptr);
+
+    ScopedAomCodec enc;
+    ASSERT_EQ(aom_codec_enc_init(&enc.ctx, iface, &cfg, 0), AOM_CODEC_OK);
+    enc.initialized = true;
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ROW_MT, 0u), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CPUUSED, 4), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CQ_LEVEL, 32u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_RESTORATION, 1u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(
+        aom_codec_control(&enc.ctx, AV1E_SET_SUPERBLOCK_SIZE,
+                          static_cast<unsigned int>(AOM_SUPERBLOCK_SIZE_64X64)),
+        AOM_CODEC_OK);
+
+    struct Stage {
+      int w;
+      int h;
+      unsigned int tile_cols_log2;
+      unsigned int tile_rows_log2;
+      aom_image_t *img;
+    };
+    const Stage stages[] = {
+      { 512, 256, 2u, 1u, img_512.get() },
+      { 512, 256, 1u, 2u, img_512.get() },
+      { 256, 128, 1u, 1u, img_256.get() },
+      { 512, 256, 3u, 2u, img_512.get() },
+    };
+
+    int64_t pts = 0;
+    for (int s = 0; s < 4; ++s) {
+      cfg.g_w = stages[s].w;
+      cfg.g_h = stages[s].h;
+      ASSERT_EQ(aom_codec_enc_config_set(&enc.ctx, &cfg), AOM_CODEC_OK);
+      ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_COLUMNS,
+                                  stages[s].tile_cols_log2),
+                AOM_CODEC_OK);
+      ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_ROWS,
+                                  stages[s].tile_rows_log2),
+                AOM_CODEC_OK);
+      for (int f = 0; f < 4; ++f) {
+        FillPatternImage8(stages[s].img, static_cast<int>(pts));
+        ASSERT_NO_FATAL_FAILURE(EncodeFrameCollectPackets(
+            &enc.ctx, stages[s].img, pts++, 0, packets));
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(FlushEncoderCollectPackets(&enc.ctx, packets));
+  };
+
+  std::vector<std::vector<uint8_t>> packets_1t;
+  std::vector<std::vector<uint8_t>> packets_4t;
+  ASSERT_NO_FATAL_FAILURE(encode_stages(1, &packets_1t));
+  ASSERT_NO_FATAL_FAILURE(encode_stages(4, &packets_4t));
+  ASSERT_EQ(packets_1t.size(), 16u);
+  EXPECT_EQ(packets_1t, packets_4t);
+
+  ScopedAomCodec dec;
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.threads = 1;
+  dec_cfg.allow_lowbitdepth = !FORCE_HIGHBITDEPTH_DECODING;
+  ASSERT_EQ(aom_codec_dec_init(&dec.ctx, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  dec.initialized = true;
+  int decoded_frames = 0;
+  for (const auto &pkt : packets_4t) {
+    ASSERT_EQ(aom_codec_decode(&dec.ctx, pkt.data(), pkt.size(), nullptr),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (aom_codec_get_frame(&dec.ctx, &iter) != nullptr) {
+      ++decoded_frames;
+    }
+  }
+  EXPECT_EQ(decoded_frames, 16);
+}
+#endif  // CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
+
+TEST(EncodeRowMt0Test, ExceedMaxTilesMultiFrame) {
+  static_assert(32 * 32 > MAX_TILES, "");
+  auto encode_exceed_max_tiles =
+      [](unsigned int threads, std::vector<std::vector<uint8_t>> *packets) {
+        aom_codec_iface_t *const iface = aom_codec_av1_cx();
+        aom_codec_enc_cfg_t cfg;
+        ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+                  AOM_CODEC_OK);
+        cfg.g_w = 2048;
+        cfg.g_h = 2048;
+        cfg.g_threads = threads;
+        cfg.g_lag_in_frames = 0;
+        cfg.rc_end_usage = AOM_Q;
+
+        ScopedAomImage img(
+            aom_img_alloc(nullptr, AOM_IMG_FMT_I420, 2048, 2048, 1),
+            &aom_img_free);
+        ASSERT_NE(img, nullptr);
+        // Constant mid-grey keeps frame_abs_sum_level == 0 so bitstream packing
+        // stays single-threaded (isolating tile encoding for > MAX_TILES).
+        for (int plane = AOM_PLANE_Y; plane <= AOM_PLANE_V; ++plane) {
+          const int h = aom_img_plane_height(img.get(), plane);
+          const int w = aom_img_plane_width(img.get(), plane);
+          for (int r = 0; r < h; ++r) {
+            std::memset(img->planes[plane] + r * img->stride[plane], 128,
+                        static_cast<size_t>(w));
+          }
+        }
+
+        ScopedAomCodec enc;
+        ASSERT_EQ(aom_codec_enc_init(&enc.ctx, iface, &cfg, 0), AOM_CODEC_OK);
+        enc.initialized = true;
+        ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ROW_MT, 0u),
+                  AOM_CODEC_OK);
+        ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CPUUSED, 8),
+                  AOM_CODEC_OK);
+        ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CQ_LEVEL, 63u),
+                  AOM_CODEC_OK);
+        ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_RESTORATION, 0u),
+                  AOM_CODEC_OK);
+        ASSERT_EQ(aom_codec_control(
+                      &enc.ctx, AV1E_SET_SUPERBLOCK_SIZE,
+                      static_cast<unsigned int>(AOM_SUPERBLOCK_SIZE_64X64)),
+                  AOM_CODEC_OK);
+        // 32 x 32 = 1024 tiles (> MAX_TILES = 512).
+        ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_COLUMNS, 5u),
+                  AOM_CODEC_OK);
+        ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_ROWS, 5u),
+                  AOM_CODEC_OK);
+
+        for (int f = 0; f < 3; ++f) {
+          ASSERT_NO_FATAL_FAILURE(
+              EncodeFrameCollectPackets(&enc.ctx, img.get(), f, 0, packets));
+        }
+        ASSERT_NO_FATAL_FAILURE(FlushEncoderCollectPackets(&enc.ctx, packets));
+      };
+
+  std::vector<std::vector<uint8_t>> packets_1t;
+  std::vector<std::vector<uint8_t>> packets_2t;
+  ASSERT_NO_FATAL_FAILURE(encode_exceed_max_tiles(1u, &packets_1t));
+  ASSERT_NO_FATAL_FAILURE(encode_exceed_max_tiles(2u, &packets_2t));
+  ASSERT_EQ(packets_1t.size(), 3u);
+  EXPECT_EQ(packets_1t, packets_2t);
+
+  ScopedAomCodec dec;
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.threads = 1;
+  dec_cfg.allow_lowbitdepth = !FORCE_HIGHBITDEPTH_DECODING;
+  ASSERT_EQ(aom_codec_dec_init(&dec.ctx, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  dec.initialized = true;
+  int decoded_frames = 0;
+  for (const auto &pkt : packets_2t) {
+    ASSERT_EQ(aom_codec_decode(&dec.ctx, pkt.data(), pkt.size(), nullptr),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (aom_codec_get_frame(&dec.ctx, &iter) != nullptr) {
+      aom_tile_info tile_info = {};
+      ASSERT_EQ(aom_codec_control(&dec.ctx, AOMD_GET_TILE_INFO, &tile_info),
+                AOM_CODEC_OK);
+      EXPECT_EQ(tile_info.tile_columns, 32);
+      EXPECT_EQ(tile_info.tile_rows, 32);
+      ++decoded_frames;
+    }
+  }
+  EXPECT_EQ(decoded_frames, 3);
+}
+
+#if CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
+TEST(EncodeRowMt0Test, TplZeroCostPreservesPrevLevelFallback) {
+  auto ppi = std::make_unique<AV1_PRIMARY>();
+  auto cpi = std::make_unique<AV1_COMP>();
+  cpi->ppi = ppi.get();
+
+  AV1_COMMON *const cm = &cpi->common;
+  cm->current_frame.frame_type = INTER_FRAME;
+  cm->tiles.rows = 2;
+  cm->tiles.cols = 2;
+  cm->mi_params.mi_rows = 32;
+  cm->mi_params.mi_cols = 32;
+  cm->superres_scale_denominator = SCALE_NUMERATOR;
+  cm->superres_upscaled_width = 128;
+
+  std::vector<TileDataEnc> tiles(4);
+  for (int r = 0; r < 2; ++r) {
+    for (int c = 0; c < 2; ++c) {
+      TileInfo *const ti = &tiles[r * 2 + c].tile_info;
+      ti->tile_row = r;
+      ti->tile_col = c;
+      ti->mi_row_start = r * 16;
+      ti->mi_row_end = (r + 1) * 16;
+      ti->mi_col_start = c * 16;
+      ti->mi_col_end = (c + 1) * 16;
+    }
+  }
+  cpi->tile_data = tiles.data();
+
+  cpi->gf_frame_index = 1;
+  ppi->tpl_data.ready = 1;
+  ppi->tpl_data.tpl_stats_block_mis_log2 = 2;
+  ppi->tpl_data.tpl_frame = ppi->tpl_data.tpl_stats_buffer;
+  TplDepFrame *const tpl_frame = &ppi->tpl_data.tpl_frame[cpi->gf_frame_index];
+  tpl_frame->is_valid = 1;
+  tpl_frame->stride = 8;
+  tpl_frame->width = 8;
+  tpl_frame->height = 8;
+  std::vector<TplDepStats> tpl_stats(64);
+  tpl_frame->tpl_stats_ptr = tpl_stats.data();
+
+  AV1EncRowMultiThreadInfo enc_row_mt = {};
+  const uint64_t prev_levels[4] = { 10, 500, 200, 300 };
+
+  // When TPL total_cost == 0, fallback to prev_levels must be preserved.
+  av1_init_tile_encode_order(cpi.get(), &enc_row_mt, prev_levels, 4);
+  EXPECT_EQ(enc_row_mt.tile_order[0], 1);
+  EXPECT_EQ(enc_row_mt.tile_order[1], 3);
+  EXPECT_EQ(enc_row_mt.tile_order[2], 2);
+  EXPECT_EQ(enc_row_mt.tile_order[3], 0);
+
+  // When TPL has positive inter_cost on tile 2, TPL order takes precedence.
+  tpl_stats[4 * tpl_frame->stride + 0].inter_cost = 1000;
+  av1_init_tile_encode_order(cpi.get(), &enc_row_mt, prev_levels, 4);
+  EXPECT_EQ(enc_row_mt.tile_order[0], 2);
+  EXPECT_EQ(enc_row_mt.tile_order[1], 0);
+  EXPECT_EQ(enc_row_mt.tile_order[2], 1);
+  EXPECT_EQ(enc_row_mt.tile_order[3], 3);
+}
+#endif  // CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
 }  // namespace

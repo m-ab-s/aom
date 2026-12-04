@@ -1574,6 +1574,8 @@ void av1_alloc_tile_data(AV1_COMP *cpi) {
       const int tile_index = tile_row * tile_cols + tile_col;
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       av1_zero(this_tile->row_mt_sync);
+      av1_zero(this_tile->tile_info);
+      this_tile->abs_sum_level = 0;
       this_tile->row_ctx = NULL;
     }
   }

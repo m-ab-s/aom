@@ -11,6 +11,8 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
 
 #include "config/aom_scale_rtcd.h"
 
@@ -755,6 +757,14 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   return 1;
 }
 
+#if CONFIG_MULTITHREAD
+static inline bool use_tile_work_stealing(
+    int total_tiles, int num_workers,
+    const AV1EncRowMultiThreadInfo *enc_row_mt) {
+  return (total_tiles > num_workers) && (enc_row_mt->mutex_ != NULL);
+}
+#endif  // CONFIG_MULTITHREAD
+
 static int enc_worker_hook(void *arg1, void *arg2) {
   EncWorkerData *const thread_data = (EncWorkerData *)arg1;
   const int num_workers = (int)(intptr_t)arg2;
@@ -764,7 +774,10 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   const AV1_COMMON *const cm = &cpi->common;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
-  int t;
+  const int total_tiles = tile_rows * tile_cols;
+#if CONFIG_MULTITHREAD
+  AV1EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
+#endif
 
   xd->error_info = error_info;
 
@@ -773,6 +786,14 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   // before it returns.
   if (setjmp(error_info->jmp)) {
     error_info->setjmp = 0;
+#if CONFIG_MULTITHREAD
+    if (use_tile_work_stealing(total_tiles, num_workers, enc_row_mt)) {
+      pthread_mutex_lock(enc_row_mt->mutex_);
+      enc_row_mt->row_mt_exit = true;
+      enc_row_mt->next_tile_idx = total_tiles;
+      pthread_mutex_unlock(enc_row_mt->mutex_);
+    }
+#endif
     av1_free_pc_tree_root(thread_data->td, av1_num_planes(&cpi->common),
                           SEARCH_PARTITION);
     return 0;
@@ -789,12 +810,46 @@ static int enc_worker_hook(void *arg1, void *arg2) {
     av1_free_pc_tree_root(thread_data->td, num_planes, SEARCH_PARTITION);
   }
 
-  for (t = thread_data->start; t < tile_rows * tile_cols; t += num_workers) {
-    int tile_row = t / tile_cols;
-    int tile_col = t % tile_cols;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t *const enc_mutex = enc_row_mt->mutex_;
+  const bool use_work_stealing =
+      use_tile_work_stealing(total_tiles, num_workers, enc_row_mt);
+  const bool use_tile_order = use_work_stealing && (total_tiles <= MAX_TILES);
+#endif
+  int stride_idx = thread_data->start;
 
-    TileDataEnc *const this_tile =
-        &cpi->tile_data[tile_row * cm->tiles.cols + tile_col];
+  // Ensure tile_ctx is valid for post-encode stages (e.g., loop restoration)
+  // even if worker 0 claims zero tiles under dynamic work-stealing.
+  thread_data->td->mb.e_mbd.tile_ctx = cm->fc;
+  thread_data->td->mb.tile_pb_ctx = cm->fc;
+
+  while (1) {
+    int tile_idx;
+#if CONFIG_MULTITHREAD
+    if (use_work_stealing) {
+      pthread_mutex_lock(enc_mutex);
+      const int t =
+          enc_row_mt->row_mt_exit ? total_tiles : enc_row_mt->next_tile_idx++;
+      tile_idx =
+          (t < total_tiles && use_tile_order) ? enc_row_mt->tile_order[t] : t;
+      pthread_mutex_unlock(enc_mutex);
+    } else {
+      tile_idx = stride_idx;
+      stride_idx += num_workers;
+    }
+#else
+    tile_idx = stride_idx;
+    stride_idx += num_workers;
+#endif
+    if (tile_idx >= total_tiles) break;
+
+    const int tile_row = tile_idx / tile_cols;
+    const int tile_col = tile_idx % tile_cols;
+    TileDataEnc *const this_tile = &cpi->tile_data[tile_idx];
+    // Reset per tile so tile_data[].abs_sum_level is per-tile (matching 1T
+    // and row-mt, and feeding calc_pack_bs_mt_workers() / pack-bs sort)
+    // instead of a worker-schedule-dependent running total.
+    thread_data->td->abs_sum_level = 0;
     thread_data->td->mb.e_mbd.tile_ctx = &this_tile->tctx;
     thread_data->td->mb.tile_pb_ctx = &this_tile->tctx;
     av1_encode_tile(cpi, thread_data->td, tile_row, tile_col);
@@ -854,14 +909,14 @@ void av1_init_mt_sync(AV1_COMP *cpi, int is_first_pass) {
     aom_internal_error_copy(&cpi->ppi->error, cm->error);
   }
   cm->error->setjmp = 1;
-  // Initialize enc row MT object.
+  // Initialize enc row/tile MT synchronization object.
+  AV1EncRowMultiThreadInfo *enc_row_mt = &mt_info->enc_row_mt;
+  if (enc_row_mt->mutex_ == NULL) {
+    CHECK_MEM_ERROR(cm, enc_row_mt->mutex_,
+                    aom_malloc(sizeof(*(enc_row_mt->mutex_))));
+    if (enc_row_mt->mutex_) pthread_mutex_init(enc_row_mt->mutex_, NULL);
+  }
   if (is_first_pass || cpi->oxcf.row_mt == 1) {
-    AV1EncRowMultiThreadInfo *enc_row_mt = &mt_info->enc_row_mt;
-    if (enc_row_mt->mutex_ == NULL) {
-      CHECK_MEM_ERROR(cm, enc_row_mt->mutex_,
-                      aom_malloc(sizeof(*(enc_row_mt->mutex_))));
-      if (enc_row_mt->mutex_) pthread_mutex_init(enc_row_mt->mutex_, NULL);
-    }
     if (enc_row_mt->cond_ == NULL) {
       CHECK_MEM_ERROR(cm, enc_row_mt->cond_,
                       aom_malloc(sizeof(*(enc_row_mt->cond_))));
@@ -1766,18 +1821,188 @@ static int compute_num_enc_workers(const AV1_COMP *cpi, int max_workers) {
     return compute_num_enc_tile_mt_workers(&cpi->common, max_workers);
 }
 
-void av1_encode_tiles_mt(AV1_COMP *cpi) {
+#if CONFIG_MULTITHREAD
+typedef struct {
+  uint64_t cost;
+  int area;
+  uint16_t center_dist_sq;
+  uint16_t idx;
+} TileOrderItem;
+
+static_assert(sizeof(TileOrderItem) == 16,
+              "Keep TileOrderItem compact for stack budget.");
+static_assert((MAX_TILE_ROWS - 1) * (MAX_TILE_ROWS - 1) +
+                      (MAX_TILE_COLS - 1) * (MAX_TILE_COLS - 1) <=
+                  UINT16_MAX,
+              "TileOrderItem::center_dist_sq must fit in uint16_t.");
+
+static int compare_lpt_tile_order(const void *a, const void *b) {
+  const TileOrderItem *const lhs = (const TileOrderItem *)a;
+  const TileOrderItem *const rhs = (const TileOrderItem *)b;
+  if (lhs->cost != rhs->cost) return lhs->cost > rhs->cost ? -1 : 1;
+  if (lhs->area != rhs->area) return lhs->area > rhs->area ? -1 : 1;
+  if (lhs->center_dist_sq != rhs->center_dist_sq)
+    return lhs->center_dist_sq < rhs->center_dist_sq ? -1 : 1;
+  if (lhs->idx != rhs->idx) return lhs->idx < rhs->idx ? -1 : 1;
+  return 0;
+}
+
+#if !CONFIG_REALTIME_ONLY
+static bool compute_tpl_tile_cost(const AV1_COMP *cpi, int total_tiles,
+                                  TileOrderItem *items) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const TplParams *const tpl_data = &cpi->ppi->tpl_data;
+  if (frame_is_intra_only(cm) ||
+      !av1_tpl_stats_ready(tpl_data, cpi->gf_frame_index)) {
+    return false;
+  }
+  const TplDepFrame *const tpl_frame =
+      &tpl_data->tpl_frame[cpi->gf_frame_index];
+  const TplDepStats *const tpl_stats = tpl_frame->tpl_stats_ptr;
+  if (tpl_stats == NULL || tpl_frame->height <= 0 || tpl_frame->width <= 0 ||
+      tpl_frame->stride < tpl_frame->width) {
+    return false;
+  }
+
+  const uint8_t block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
+  const int step = 1 << block_mis_log2;
+  const int denom = cm->superres_scale_denominator;
+  const int mi_rows =
+      AOMMIN(cm->mi_params.mi_rows, tpl_frame->height << block_mis_log2);
+  const int mi_cols_sr = AOMMIN(av1_pixels_to_mi(cm->superres_upscaled_width),
+                                tpl_frame->width << block_mis_log2);
+  const int tpl_stride = tpl_frame->stride;
+
+  uint64_t total_cost = 0;
+  for (int i = 0; i < total_tiles; ++i) {
+    const TileInfo *const ti = &cpi->tile_data[i].tile_info;
+    const int row_end = AOMMIN(ti->mi_row_end, mi_rows);
+    const int col_start = coded_to_superres_mi(ti->mi_col_start, denom);
+    const int col_end =
+        AOMMIN(coded_to_superres_mi(ti->mi_col_end, denom), mi_cols_sr);
+    uint64_t sum = 0;
+    for (int r = ti->mi_row_start; r < row_end; r += step) {
+      const int row_offset = (r >> block_mis_log2) * tpl_stride;
+      for (int c = col_start; c < col_end; c += step) {
+        const int32_t inter_cost =
+            tpl_stats[row_offset + (c >> block_mis_log2)].inter_cost;
+        if (inter_cost > 0) sum += (uint64_t)inter_cost;
+      }
+    }
+    items[i].cost = sum;
+    total_cost += sum;
+  }
+  return total_cost > 0;
+}
+#endif  // !CONFIG_REALTIME_ONLY
+
+void av1_init_tile_encode_order(const AV1_COMP *cpi,
+                                AV1EncRowMultiThreadInfo *enc_row_mt,
+                                const uint64_t *prev_levels,
+                                int num_prev_levels) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const int tile_rows = cm->tiles.rows;
+  const int tile_cols = cm->tiles.cols;
+  const int total_tiles = tile_rows * tile_cols;
+  assert(tile_rows > 0 && tile_rows <= MAX_TILE_ROWS);
+  assert(tile_cols > 0 && tile_cols <= MAX_TILE_COLS);
+  assert(total_tiles <= MAX_TILES);
+
+  // Order tiles by estimated cost descending (LPT: TPL inter_cost when ready
+  // on inter frames, otherwise previous frame's abs_sum_level), then MI area
+  // descending, then center-out distance ascending, then row-major index.
+  TileOrderItem items[MAX_TILES];
+  for (int idx = 0, r = 0, c = 0; idx < total_tiles; ++idx) {
+    const int dy = 2 * r - (tile_rows - 1);
+    const int dx = 2 * c - (tile_cols - 1);
+    const TileInfo *const tile_info = &cpi->tile_data[idx].tile_info;
+    items[idx].cost = 0;
+    items[idx].area = (tile_info->mi_row_end - tile_info->mi_row_start) *
+                      (tile_info->mi_col_end - tile_info->mi_col_start);
+    items[idx].center_dist_sq = (uint16_t)(dy * dy + dx * dx);
+    items[idx].idx = (uint16_t)idx;
+    if (++c == tile_cols) {
+      c = 0;
+      ++r;
+    }
+  }
+#if !CONFIG_REALTIME_ONLY
+  if (!compute_tpl_tile_cost(cpi, total_tiles, items) && prev_levels != NULL) {
+#else
+  if (prev_levels != NULL) {
+#endif  // !CONFIG_REALTIME_ONLY
+    const int count = AOMMIN(total_tiles, num_prev_levels);
+    for (int i = 0; i < count; ++i) {
+      items[i].cost = prev_levels[i];
+    }
+  }
+
+  qsort(items, (size_t)total_tiles, sizeof(items[0]), compare_lpt_tile_order);
+  for (int i = 0; i < total_tiles; ++i) {
+    enc_row_mt->tile_order[i] = items[i].idx;
+  }
+}
+
+// Isolate tile-order stack buffers from av1_encode_tiles_mt() so Worker 0 does
+// not keep prev_levels[]/items[] pinned on its stack across recursive encode.
+static AOM_NOINLINE void setup_tile_encode_mt(AV1_COMP *cpi, int num_workers) {
   AV1_COMMON *const cm = &cpi->common;
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
-  int num_workers = mt_info->num_mod_workers[MOD_ENC];
+  const int total_tiles = tile_cols * tile_rows;
+  const bool use_work_stealing =
+      use_tile_work_stealing(total_tiles, num_workers, &mt_info->enc_row_mt);
+  const bool can_order = use_work_stealing && (total_tiles <= MAX_TILES);
+  const bool same_tile_grid =
+      can_order && (cpi->allocated_tiles == total_tiles) &&
+      (cpi->tile_data[total_tiles - 1].tile_info.tile_row == tile_rows - 1) &&
+      (cpi->tile_data[total_tiles - 1].tile_info.tile_col == tile_cols - 1) &&
+      (cpi->tile_data[total_tiles - 1].tile_info.mi_row_end ==
+       cm->mi_params.mi_rows) &&
+      (cpi->tile_data[total_tiles - 1].tile_info.mi_col_end ==
+       cm->mi_params.mi_cols);
+  const bool use_prev_level = same_tile_grid && !frame_is_intra_only(cm);
 
-  assert(IMPLIES(cpi->tile_data == NULL, cpi->allocated_tiles == 0));
-  if (cpi->allocated_tiles != tile_cols * tile_rows) av1_alloc_tile_data(cpi);
+  if (cpi->allocated_tiles != total_tiles) av1_alloc_tile_data(cpi);
+
+  uint64_t prev_levels[MAX_TILES];
+  int num_prev_levels = 0;
+  if (use_prev_level) {
+    assert(total_tiles <= MAX_TILES);
+    for (int i = 0; i < total_tiles; ++i) {
+      prev_levels[i] = cpi->tile_data[i].abs_sum_level;
+    }
+    num_prev_levels = total_tiles;
+  }
 
   av1_init_tile_data(cpi);
-  num_workers = AOMMIN(num_workers, mt_info->num_workers);
+  if (use_work_stealing) {
+    mt_info->enc_row_mt.row_mt_exit = false;
+    mt_info->enc_row_mt.next_tile_idx = 0;
+    if (can_order) {
+      av1_init_tile_encode_order(cpi, &mt_info->enc_row_mt,
+                                 num_prev_levels > 0 ? prev_levels : NULL,
+                                 num_prev_levels);
+    }
+  }
+}
+#endif  // CONFIG_MULTITHREAD
+
+void av1_encode_tiles_mt(AV1_COMP *cpi) {
+  AV1_COMMON *const cm = &cpi->common;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const int num_workers =
+      AOMMIN(mt_info->num_mod_workers[MOD_ENC], mt_info->num_workers);
+
+  assert(IMPLIES(cpi->tile_data == NULL, cpi->allocated_tiles == 0));
+#if CONFIG_MULTITHREAD
+  setup_tile_encode_mt(cpi, num_workers);
+#else
+  const int total_tiles = cm->tiles.cols * cm->tiles.rows;
+  if (cpi->allocated_tiles != total_tiles) av1_alloc_tile_data(cpi);
+  av1_init_tile_data(cpi);
+#endif  // CONFIG_MULTITHREAD
 
   prepare_enc_workers(cpi, enc_worker_hook, num_workers);
   launch_workers(&cpi->mt_info, num_workers);

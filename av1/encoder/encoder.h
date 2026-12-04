@@ -1618,6 +1618,21 @@ typedef struct {
    */
   void (*sync_write_ptr)(AV1EncRowMultiThreadSync *const, int, int, int);
   /**@}*/
+
+#if CONFIG_MULTITHREAD
+  /*!
+   * Next tile index to be claimed by a worker under tile multithreading
+   * (row_mt == 0). Placed at the end of AV1EncRowMultiThreadInfo so the
+   * 1024-byte tile_order array does not split the hot row_mt sync fields.
+   */
+  int next_tile_idx;
+
+  /*!
+   * Deterministic tile dispatch order (indices into cpi->tile_data[]) used
+   * under tile multithreading when num_workers < total_tiles <= MAX_TILES.
+   */
+  uint16_t tile_order[MAX_TILES];
+#endif
 } AV1EncRowMultiThreadInfo;
 
 /*!

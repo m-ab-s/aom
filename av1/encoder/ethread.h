@@ -106,6 +106,12 @@ void av1_init_lr_mt_buffers(AV1_COMP *cpi);
 
 #if CONFIG_MULTITHREAD
 void av1_init_mt_sync(AV1_COMP *cpi, int is_first_pass);
+
+// Exposed for testing.
+void av1_init_tile_encode_order(const AV1_COMP *cpi,
+                                AV1EncRowMultiThreadInfo *enc_row_mt,
+                                const uint64_t *prev_levels,
+                                int num_prev_levels);
 #endif  // CONFIG_MULTITHREAD
 
 int av1_get_num_mod_workers_for_alloc(const PrimaryMultiThreadInfo *p_mt_info,
