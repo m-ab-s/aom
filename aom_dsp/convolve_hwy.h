@@ -65,6 +65,10 @@ HWY_ATTR HWY_INLINE bool AreTapsEven(const int16_t *filter) {
   }
 }
 
+// Across all AV1 8-bit interpolation filters in av1/common/filter.h,
+// half-tap sums satisfy pos <= 92 and neg >= -28 (worst case 8-tap sharp
+// half-pel), keeping all intermediate pairwise sums + rounding (32) in
+// [-7140, 23492] (inside signed int16_t in any summation order).
 HWY_ATTR HWY_INLINE int8_t PackHalfTap(int16_t tap) {
   assert(tap >= -256 && tap <= 254);
   return static_cast<int8_t>(tap >> 1);
@@ -106,7 +110,7 @@ struct HorizFilter<2, D8> {
     constexpr D16 i16_tag;
     const auto s01 = hn::SatWidenMulPairwiseAdd(
         i16_tag, hn::TableLookupBytes(v, shuf01), coeff01);
-    return hn::ShiftRight<FILTER_BITS - 1>(hn::SaturatedAdd(s01, round_vec));
+    return hn::ShiftRight<FILTER_BITS - 1>(hn::Add(s01, round_vec));
   }
 };
 
@@ -138,8 +142,8 @@ struct HorizFilter<4, D8> {
         i16_tag, hn::TableLookupBytes(v, shuf01), coeff01);
     const auto s23 = hn::SatWidenMulPairwiseAdd(
         i16_tag, hn::TableLookupBytes(v, shuf23), coeff23);
-    const auto sum = hn::SaturatedAdd(s01, s23);
-    return hn::ShiftRight<FILTER_BITS - 1>(hn::SaturatedAdd(sum, round_vec));
+    const auto sum = hn::Add(s01, s23);
+    return hn::ShiftRight<FILTER_BITS - 1>(hn::Add(sum, round_vec));
   }
 };
 
@@ -183,9 +187,9 @@ struct HorizFilter<8, D8> {
         i16_tag, hn::TableLookupBytes(v, shuf23), coeff23);
     const auto s45 = hn::SatWidenMulPairwiseAdd(
         i16_tag, hn::TableLookupBytes(v, shuf45), coeff45);
-    const auto sum = hn::SaturatedAdd(hn::SaturatedAdd(s01, s67),
-                                      hn::SaturatedAdd(s23, s45));
-    return hn::ShiftRight<FILTER_BITS - 1>(hn::SaturatedAdd(sum, round_vec));
+    // See PackHalfTap() comment for int16_t intermediate sum bounds.
+    const auto sum = hn::Add(hn::Add(s01, s67), hn::Add(s23, s45));
+    return hn::ShiftRight<FILTER_BITS - 1>(hn::Add(sum, round_vec));
   }
 };
 
@@ -286,48 +290,70 @@ HWY_ATTR HWY_INLINE void ConvolveHorizEven(const uint8_t *src,
     if (h >= 4) {
       constexpr hn::CappedTag<uint8_t, 64> u8_64;
       const HorizFilter<kTaps, hn::CappedTag<uint8_t, 64>> filt64(filter_x);
-      while (h >= 4) {
-        const auto v0 = hn::Combine(
-            u8_64,
-            hn::Combine(u8_32, hn::LoadU(u8_16, src + 3 * src_stride),
-                        hn::LoadU(u8_16, src + 2 * src_stride)),
-            hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride),
-                        hn::LoadU(u8_16, src)));
-        const auto v8 = hn::Combine(
-            u8_64,
-            hn::Combine(u8_32, hn::LoadU(u8_16, src + 3 * src_stride + 8),
-                        hn::LoadU(u8_16, src + 2 * src_stride + 8)),
-            hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride + 8),
-                        hn::LoadU(u8_16, src + 8)));
-        const auto packed =
-            hn::ReorderDemote2To(u8_64, filt64.Apply(v0), filt64.Apply(v8));
-        const auto lo32 = hn::LowerHalf(u8_32, packed);
-        const auto hi32 = hn::UpperHalf(u8_32, packed);
-        hn::StoreU(hn::LowerHalf(u8_16, lo32), u8_16, dst);
-        hn::StoreU(hn::UpperHalf(u8_16, lo32), u8_16, dst + dst_stride);
-        hn::StoreU(hn::LowerHalf(u8_16, hi32), u8_16, dst + 2 * dst_stride);
-        hn::StoreU(hn::UpperHalf(u8_16, hi32), u8_16, dst + 3 * dst_stride);
-        src += 4 * src_stride;
-        dst += 4 * dst_stride;
-        h -= 4;
+      auto run4 = [&](auto contig_tag) HWY_ATTR {
+        while (h >= 4) {
+          const auto v0 = hn::Combine(
+              u8_64,
+              hn::Combine(u8_32, hn::LoadU(u8_16, src + 3 * src_stride),
+                          hn::LoadU(u8_16, src + 2 * src_stride)),
+              hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride),
+                          hn::LoadU(u8_16, src)));
+          const auto v8 = hn::Combine(
+              u8_64,
+              hn::Combine(u8_32, hn::LoadU(u8_16, src + 3 * src_stride + 8),
+                          hn::LoadU(u8_16, src + 2 * src_stride + 8)),
+              hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride + 8),
+                          hn::LoadU(u8_16, src + 8)));
+          const auto packed =
+              hn::ReorderDemote2To(u8_64, filt64.Apply(v0), filt64.Apply(v8));
+          if constexpr (decltype(contig_tag)::value) {
+            hn::StoreU(packed, u8_64, dst);
+          } else {
+            const auto lo32 = hn::LowerHalf(u8_32, packed);
+            const auto hi32 = hn::UpperHalf(u8_32, packed);
+            hn::StoreU(hn::LowerHalf(u8_16, lo32), u8_16, dst);
+            hn::StoreU(hn::UpperHalf(u8_16, lo32), u8_16, dst + dst_stride);
+            hn::StoreU(hn::LowerHalf(u8_16, hi32), u8_16, dst + 2 * dst_stride);
+            hn::StoreU(hn::UpperHalf(u8_16, hi32), u8_16, dst + 3 * dst_stride);
+          }
+          src += 4 * src_stride;
+          dst += 4 * dst_stride;
+          h -= 4;
+        }
+      };
+      if (dst_stride == 16) {
+        run4(std::true_type{});
+      } else {
+        run4(std::false_type{});
       }
     }
 #endif
     if (h >= 2) {
       const HorizFilter<kTaps, hn::CappedTag<uint8_t, 32>> filt32(filter_x);
-      while (h >= 2) {
-        const auto v0 = hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride),
-                                    hn::LoadU(u8_16, src));
-        const auto v8 =
-            hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride + 8),
-                        hn::LoadU(u8_16, src + 8));
-        const auto packed =
-            hn::ReorderDemote2To(u8_32, filt32.Apply(v0), filt32.Apply(v8));
-        hn::StoreU(hn::LowerHalf(u8_16, packed), u8_16, dst);
-        hn::StoreU(hn::UpperHalf(u8_16, packed), u8_16, dst + dst_stride);
-        src += 2 * src_stride;
-        dst += 2 * dst_stride;
-        h -= 2;
+      auto run2 = [&](auto contig_tag) HWY_ATTR {
+        while (h >= 2) {
+          const auto v0 = hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride),
+                                      hn::LoadU(u8_16, src));
+          const auto v8 =
+              hn::Combine(u8_32, hn::LoadU(u8_16, src + src_stride + 8),
+                          hn::LoadU(u8_16, src + 8));
+          const auto packed =
+              hn::ReorderDemote2To(u8_32, filt32.Apply(v0), filt32.Apply(v8));
+          if constexpr (decltype(contig_tag)::value) {
+            hn::StoreU(packed, u8_32, dst);
+          } else {
+            hn::StoreU(hn::LowerHalf(u8_16, packed), u8_16, dst);
+            hn::StoreU(hn::UpperHalf(u8_16, packed), u8_16, dst + dst_stride);
+          }
+          src += 2 * src_stride;
+          dst += 2 * dst_stride;
+          h -= 2;
+        }
+      };
+      if (dst_stride == 16) {
+        run2(std::true_type{});
+      } else {
+        run2(std::false_type{});
       }
     }
     if (h & 1) {
@@ -390,6 +416,25 @@ HWY_ATTR HWY_INLINE void ConvolveHorizEven(const uint8_t *src,
   }
 #else
   const HorizFilter<kTaps, hn::CappedTag<uint8_t, 32>> filt32(filter_x);
+  if ((w & 63) == 0) {
+    for (int y = 0; y < h; ++y) {
+      const uint8_t *src_row = src + y * src_stride;
+      uint8_t *dst_row = dst + y * dst_stride;
+      for (int j = 0; j < w; j += 64) {
+        const auto v_even0 = hn::LoadU(u8_32, src_row + j);
+        const auto v_odd0 = hn::LoadU(u8_32, src_row + j + 8);
+        const auto v_even1 = hn::LoadU(u8_32, src_row + j + 32);
+        const auto v_odd1 = hn::LoadU(u8_32, src_row + j + 40);
+        const auto packed0 = hn::ReorderDemote2To(u8_32, filt32.Apply(v_even0),
+                                                  filt32.Apply(v_odd0));
+        const auto packed1 = hn::ReorderDemote2To(u8_32, filt32.Apply(v_even1),
+                                                  filt32.Apply(v_odd1));
+        hn::StoreU(packed0, u8_32, dst_row + j);
+        hn::StoreU(packed1, u8_32, dst_row + j + 32);
+      }
+    }
+    return;
+  }
   for (int y = 0; y < h; ++y) {
     const uint8_t *src_row = src + y * src_stride;
     uint8_t *dst_row = dst + y * dst_stride;
@@ -636,20 +681,20 @@ struct VertFilter {
     constexpr D16 i16_tag;
     if constexpr (kTaps == 2) {
       const auto s01 = hn::SatWidenMulPairwiseAdd(i16_tag, p[0], c[0]);
-      return hn::ShiftRight<FILTER_BITS - 1>(hn::SaturatedAdd(s01, round_vec));
+      return hn::ShiftRight<FILTER_BITS - 1>(hn::Add(s01, round_vec));
     } else if constexpr (kTaps == 4) {
       const auto s01 = hn::SatWidenMulPairwiseAdd(i16_tag, p[0], c[0]);
       const auto s23 = hn::SatWidenMulPairwiseAdd(i16_tag, p[1], c[1]);
       return hn::ShiftRight<FILTER_BITS - 1>(
-          hn::SaturatedAdd(hn::SaturatedAdd(s01, s23), round_vec));
+          hn::Add(hn::Add(s01, s23), round_vec));
     } else {
       const auto s01 = hn::SatWidenMulPairwiseAdd(i16_tag, p[0], c[0]);
       const auto s67 = hn::SatWidenMulPairwiseAdd(i16_tag, p[3], c[3]);
       const auto s23 = hn::SatWidenMulPairwiseAdd(i16_tag, p[1], c[1]);
       const auto s45 = hn::SatWidenMulPairwiseAdd(i16_tag, p[2], c[2]);
-      const auto sum = hn::SaturatedAdd(hn::SaturatedAdd(s01, s67),
-                                        hn::SaturatedAdd(s23, s45));
-      return hn::ShiftRight<FILTER_BITS - 1>(hn::SaturatedAdd(sum, round_vec));
+      // See PackHalfTap() comment for int16_t intermediate sum bounds.
+      const auto sum = hn::Add(hn::Add(s01, s67), hn::Add(s23, s45));
+      return hn::ShiftRight<FILTER_BITS - 1>(hn::Add(sum, round_vec));
     }
   }
 };
@@ -1038,6 +1083,68 @@ HWY_ATTR HWY_NOINLINE void ConvolveVertEvenStrip64(
     }
   }
 }
+#else
+// AVX2-only path: computes one 32-byte row per iteration holding kTaps - 1
+// rows in registers; recomputing interleaves avoids 16-YMM spills.
+template <int kTaps>
+HWY_ATTR HWY_NOINLINE void ConvolveVertEvenStrip32(
+    const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,
+    ptrdiff_t dst_stride, const int16_t *filter_y, int w, int h) {
+  static_assert(kTaps == 2 || kTaps == 4 || kTaps == 8, "");
+  assert(w > 0 && (w & 31) == 0);
+  assert(h > 0);
+  constexpr int kPairs = kTaps / 2;
+  constexpr hn::CappedTag<uint8_t, 32> u8_32;
+  constexpr hn::Repartition<int16_t, decltype(u8_32)> i16_32;
+  using V32 = hn::VFromD<decltype(u8_32)>;
+
+  const VertFilter<kTaps, decltype(u8_32)> filt32(filter_y);
+  for (int x = 0; x < w; x += 32) {
+    const uint8_t *s = src + x;
+    uint8_t *d = dst + x;
+    V32 r[kTaps - 1];
+    for (int i = 0; i < kTaps - 1; ++i) {
+      r[i] = hn::LoadU(u8_32, s + i * src_stride);
+    }
+    for (int y = 0; y < h; ++y) {
+      const V32 r_last = hn::LoadU(u8_32, s + (y + kTaps - 1) * src_stride);
+      auto accum_side = [&](auto interleave_fn) HWY_ATTR {
+        if constexpr (kTaps == 2) {
+          const auto p0 = interleave_fn(u8_32, r[0], r_last);
+          return hn::ShiftRight<FILTER_BITS - 1>(
+              hn::Add(hn::SatWidenMulPairwiseAdd(i16_32, p0, filt32.c[0]),
+                      filt32.round_vec));
+        } else {
+          auto sum = hn::Add(
+              hn::SatWidenMulPairwiseAdd(
+                  i16_32, interleave_fn(u8_32, r[0], r[1]), filt32.c[0]),
+              filt32.round_vec);
+          for (int i = 1; i < kPairs - 1; ++i) {
+            sum = hn::Add(
+                sum, hn::SatWidenMulPairwiseAdd(
+                         i16_32, interleave_fn(u8_32, r[2 * i], r[2 * i + 1]),
+                         filt32.c[i]));
+          }
+          sum = hn::Add(sum,
+                        hn::SatWidenMulPairwiseAdd(
+                            i16_32, interleave_fn(u8_32, r[kTaps - 2], r_last),
+                            filt32.c[kPairs - 1]));
+          return hn::ShiftRight<FILTER_BITS - 1>(sum);
+        }
+      };
+      const auto res_lo = accum_side([](auto d8, V32 a, V32 b) HWY_ATTR {
+        return hn::InterleaveLower(d8, a, b);
+      });
+      const auto res_hi = accum_side([](auto d8, V32 a, V32 b) HWY_ATTR {
+        return hn::InterleaveUpper(d8, a, b);
+      });
+      hn::StoreU(hn::ReorderDemote2To(u8_32, res_lo, res_hi), u8_32,
+                 d + y * dst_stride);
+      ShiftLeft1(r);
+      r[kTaps - 2] = r_last;
+    }
+  }
+}
 #endif  // HWY_TARGET <= HWY_AVX3
 
 template <int kTaps, int kStripW>
@@ -1198,6 +1305,12 @@ HWY_ATTR HWY_INLINE void ConvolveVert(const uint8_t *src, ptrdiff_t src_stride,
         dst += done * dst_stride;
         h &= 3;
         if (h == 0) return;
+      }
+#else
+      if ((w & 31) == 0) {
+        ConvolveVertEvenStrip32<kTaps>(src, src_stride, dst, dst_stride,
+                                       filter_y, w, h);
+        return;
       }
 #endif
       ConvolveVertEvenStrip2Rows<kTaps, 16>(src, src_stride, dst, dst_stride,

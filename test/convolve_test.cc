@@ -10,6 +10,7 @@
  */
 
 #include <string.h>
+
 #include <tuple>
 
 #include "gtest/gtest.h"
@@ -664,6 +665,63 @@ class ConvolveTestBase : public ::testing::TestWithParam<ConvolveParam> {
            UUT_->use_highbd_, elapsed_time);
   }
 
+  void CheckContiguousDstStride(int w, int test_h) {
+    ASSERT_EQ(UUT_->use_highbd_, 0);
+    ASSERT_GT(w, 0);
+    ASSERT_LE(w, 16);
+    ASSERT_GT(test_h, 0);
+    ASSERT_LE(test_h, static_cast<int>(kMaxDimension));
+    uint8_t *const in = input();
+    const size_t block_bytes =
+        static_cast<size_t>(w) * static_cast<size_t>(test_h);
+    constexpr uint8_t kGuardVal = 0xA5;
+    constexpr size_t kLeadGuard = 16;
+    constexpr size_t kTailGuard = 64;
+    const size_t buf_bytes = kLeadGuard + block_bytes + kTailGuard;
+    uint8_t guard_ref[kTailGuard];
+    memset(guard_ref, kGuardVal, sizeof(guard_ref));
+    alignas(16) uint8_t out_buf[kLeadGuard + 16 * kMaxDimension + kTailGuard];
+    uint8_t *const out_contig = out_buf + kLeadGuard;
+    uint8_t ref_contig[16 * kMaxDimension];
+    for (int subpel_search = USE_2_TAPS; subpel_search <= USE_8_TAPS;
+         ++subpel_search) {
+      for (int filter_bank = 0; filter_bank < kNumFilterBanks; ++filter_bank) {
+        const InterpKernel *filters =
+            (const InterpKernel *)av1_get_interp_filter_kernel(
+                (InterpFilter)filter_bank, subpel_search);
+        for (int filter_idx = 1; filter_idx < kNumFilters; ++filter_idx) {
+          for (bool is_horiz : { true, false }) {
+            SCOPED_TRACE(::testing::Message()
+                         << "horiz=" << is_horiz << " h=" << test_h
+                         << " w=" << w << " subpel=" << subpel_search
+                         << " bank=" << filter_bank << " idx=" << filter_idx);
+            const int16_t *filter_x =
+                is_horiz ? filters[filter_idx] : filters[0];
+            const int16_t *filter_y =
+                is_horiz ? filters[0] : filters[filter_idx];
+            wrapper_filter_block2d_8_c(in, kInputStride, filter_x, filter_y,
+                                       ref_contig, w, w, test_h);
+            memset(out_buf, kGuardVal, buf_bytes);
+            if (is_horiz) {
+              API_REGISTER_STATE_CHECK(UUT_->h8_(
+                  in, kInputStride, out_contig, w, filters[filter_idx], 16,
+                  kInvalidFilter, 16, w, test_h));
+            } else {
+              API_REGISTER_STATE_CHECK(
+                  UUT_->v8_(in, kInputStride, out_contig, w, kInvalidFilter, 16,
+                            filters[filter_idx], 16, w, test_h));
+            }
+            ASSERT_EQ(memcmp(out_buf, guard_ref, kLeadGuard), 0);
+            ASSERT_EQ(memcmp(out_contig, ref_contig, block_bytes), 0);
+            ASSERT_EQ(memcmp(out_buf + kLeadGuard + block_bytes, guard_ref,
+                             kTailGuard),
+                      0);
+          }
+        }
+      }
+    }
+  }
+
   const ConvolveFunctions *UUT_;
   static uint8_t *input_;
   static uint8_t *ref8_;
@@ -711,6 +769,31 @@ void FiltersWontSaturateWhenAddedPairwise() {
         EXPECT_LE(p0 + p3 + p1, 128);
         EXPECT_LE(p0 + p3 + p1 + p2, 128);
         EXPECT_EQ(p0 + p1 + p2 + p3, 128);
+
+        // Highway pairwise convolution uses half-taps (filters[i][k] >> 1) for
+        // even taps; verify positive and negative half-tap sums stay within
+        // [-128, 128] so intermediate sums + rounding (32) never saturate
+        // int16_t in any summation order.
+        bool all_even = true;
+        int half_pos_sum = 0;
+        int half_neg_sum = 0;
+        for (int k = 0; k < 8; ++k) {
+          if (filters[i][k] & 1) {
+            all_even = false;
+            break;
+          }
+          const int half_tap = filters[i][k] >> 1;
+          EXPECT_GE(half_tap, -128);
+          EXPECT_LE(half_tap, 127);
+          if (half_tap > 0) half_pos_sum += half_tap;
+          if (half_tap < 0) half_neg_sum += half_tap;
+        }
+        if (all_even) {
+          EXPECT_LE(half_pos_sum, 128);
+          EXPECT_GE(half_neg_sum, -128);
+          EXPECT_LE(255 * half_pos_sum + 32, 32767);
+          EXPECT_GE(255 * half_neg_sum, -32768);
+        }
       }
     }
   }
@@ -725,6 +808,45 @@ TEST_P(LowbdConvolveTest, MatchesReferenceSubpixelFilter) {
 }
 
 TEST_P(LowbdConvolveTest, FilterExtremes) { FilterExtremes(); }
+
+#if HAVE_AVX512 && CONFIG_HIGHWAY
+extern "C" void aom_convolve8_horiz_avx512(
+    const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,
+    ptrdiff_t dst_stride, const int16_t *filter_x, int x_step_q4,
+    const int16_t *filter_y, int y_step_q4, int w, int h);
+
+extern "C" void aom_convolve8_vert_avx512(
+    const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,
+    ptrdiff_t dst_stride, const int16_t *filter_x, int x_step_q4,
+    const int16_t *filter_y, int y_step_q4, int w, int h);
+#endif  // HAVE_AVX512 && CONFIG_HIGHWAY
+
+TEST_P(LowbdConvolveTest, ContiguousDstStrideSmallBlocks) {
+  if (Width() != 4 && Width() != 8 && Width() != 16) {
+    return;
+  }
+  CheckContiguousDstStride(Width(), Height());
+#if CONFIG_HIGHWAY && ((HAVE_AVX2 && HAVE_X86_ASM) || HAVE_AVX512)
+  // Legacy x86 assembly (SSSE3 / non-Highway AVX2) does not support odd
+  // vertical heights; exercise odd heights and h == 1 only on Highway AVX2 /
+  // AVX-512 functions.
+  bool is_hwy_x86 = false;
+#if HAVE_AVX2 && HAVE_X86_ASM
+  if (UUT_->h8_ == aom_convolve8_horiz_avx2) is_hwy_x86 = true;
+#endif
+#if HAVE_AVX512
+  if (UUT_->h8_ == aom_convolve8_horiz_avx512) is_hwy_x86 = true;
+#endif
+  if (is_hwy_x86) {
+    if ((Height() & 1) == 0) {
+      CheckContiguousDstStride(Width(), Height() - 1);
+    }
+    if (Height() == Width()) {
+      CheckContiguousDstStride(Width(), 1);
+    }
+  }
+#endif
+}
 
 TEST_P(LowbdConvolveTest, DISABLED_Speed) { SpeedTest(); }
 
@@ -890,16 +1012,6 @@ INSTANTIATE_TEST_SUITE_P(AVX2, LowbdConvolveTest,
 #endif  // HAVE_AVX2 && HAVE_X86_ASM
 
 #if HAVE_AVX512 && CONFIG_HIGHWAY
-extern "C" void aom_convolve8_horiz_avx512(
-    const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,
-    ptrdiff_t dst_stride, const int16_t *filter_x, int x_step_q4,
-    const int16_t *filter_y, int y_step_q4, int w, int h);
-
-extern "C" void aom_convolve8_vert_avx512(
-    const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,
-    ptrdiff_t dst_stride, const int16_t *filter_x, int x_step_q4,
-    const int16_t *filter_y, int y_step_q4, int w, int h);
-
 const ConvolveFunctions convolve8_avx512(aom_convolve8_horiz_avx512,
                                          aom_convolve8_vert_avx512, 0);
 const ConvolveParam kArray_Convolve8_avx512[] = {
@@ -908,7 +1020,7 @@ const ConvolveParam kArray_Convolve8_avx512[] = {
 
 INSTANTIATE_TEST_SUITE_P(AVX512, LowbdConvolveTest,
                          ::testing::ValuesIn(kArray_Convolve8_avx512));
-#endif  // HAVE_AVX512
+#endif  // HAVE_AVX512 && CONFIG_HIGHWAY
 
 #if HAVE_NEON
 #if CONFIG_AV1_HIGHBITDEPTH
