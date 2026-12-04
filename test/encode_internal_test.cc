@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <climits>
 #include <csetjmp>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,8 @@
 #include "av1/common/enums.h"
 #include "av1/common/reconintra.h"
 #include "av1/encoder/allintra_vis.h"
+#include "av1/encoder/context_tree.h"
+#include "av1/encoder/encoder.h"
 #include "av1/encoder/intra_mode_search.h"
 #include "test/acm_random.h"
 
@@ -1430,6 +1433,92 @@ TEST(EncodeInternal, CountColors) {
     ASSERT_EQ(num_colors, expected_colors) << "diff_pos=" << diff_pos;
     ASSERT_EQ(memcmp(val_count, expected_count, sizeof(val_count)), 0)
         << "diff_pos=" << diff_pos;
+  }
+}
+
+TEST(EncodeInternal, PmcPoolReuseAndZeroFast) {
+  std::unique_ptr<AV1_COMP> cpi_test(new AV1_COMP());
+  SequenceHeader seq_params = {};
+  seq_params.sb_size = BLOCK_64X64;
+  seq_params.subsampling_x = 1;
+  seq_params.subsampling_y = 1;
+  cpi_test->common.seq_params = &seq_params;
+  struct aom_internal_error_info error = {};
+  if (setjmp(error.jmp)) FAIL();
+  error.setjmp = 1;
+
+  PC_TREE_SHARED_BUFFERS shared_bufs = {};
+  struct SharedBufsDeleter {
+    void operator()(PC_TREE_SHARED_BUFFERS *p) const {
+      av1_free_shared_coeff_buffer(p);
+    }
+  };
+  struct PmcDeleter {
+    void operator()(PICK_MODE_CONTEXT *p) const { av1_free_pmc(p, 3); }
+  };
+  av1_setup_shared_coeff_buffer(&seq_params, &shared_bufs, &error);
+  std::unique_ptr<PC_TREE_SHARED_BUFFERS, SharedBufsDeleter> shared_guard(
+      &shared_bufs);
+  ASSERT_NE(shared_bufs.pmc_pool, nullptr);
+
+  std::unique_ptr<PICK_MODE_CONTEXT, PmcDeleter> ctx_guard(
+      av1_alloc_pmc(cpi_test.get(), BLOCK_8X8, &shared_bufs));
+  PICK_MODE_CONTEXT *ctx = ctx_guard.get();
+  ASSERT_NE(ctx, nullptr);
+  EXPECT_EQ(ctx->num_4x4_blk, 4);
+  EXPECT_EQ(ctx->color_index_map[0], nullptr);
+  tran_low_t *const expected_coeff = ctx->coeff[0];
+  uint16_t *const expected_eobs = ctx->eobs[0];
+
+  // Poison zero_pmc_fast() head and tail regions plus tx_type_map.
+  memset(&ctx->mic, 0x5a, sizeof(ctx->mic));
+  memset(&ctx->mbmi_ext_best, 0x5a, sizeof(ctx->mbmi_ext_best));
+  ctx->skippable = 1;
+  ctx->rd_mode_is_ready = 1;
+  ctx->rd_stats.rate = 1234;
+  memset(ctx->tx_type_map, 0x7f, 4);
+
+  PC_TREE *node = av1_alloc_pc_tree_node(BLOCK_8X8);
+  ASSERT_NE(node, nullptr);
+  node->none = ctx_guard.release();
+  av1_free_pc_tree_recursive(node, 3, 0, 0, SEARCH_PARTITION, &shared_bufs);
+
+  // Palette-enabled allocation must not pop the non-palette bucket.
+  cpi_test->common.features.allow_screen_content_tools = 1;
+  std::unique_ptr<PICK_MODE_CONTEXT, PmcDeleter> pal_ctx(
+      av1_alloc_pmc(cpi_test.get(), BLOCK_8X8, &shared_bufs));
+  ASSERT_NE(pal_ctx.get(), nullptr);
+  EXPECT_NE(pal_ctx.get(), ctx);
+  EXPECT_NE(pal_ctx->color_index_map[0], nullptr);
+
+  // Non-palette allocation must pop the exact pooled node, fully zeroed.
+  cpi_test->common.features.allow_screen_content_tools = 0;
+  std::unique_ptr<PICK_MODE_CONTEXT, PmcDeleter> reused(
+      av1_alloc_pmc(cpi_test.get(), BLOCK_8X8, &shared_bufs));
+  ASSERT_EQ(reused.get(), ctx);
+  EXPECT_EQ(reused->coeff[0], expected_coeff);
+  EXPECT_EQ(reused->eobs[0], expected_eobs);
+  EXPECT_EQ(reused->color_index_map[0], nullptr);
+  EXPECT_EQ(reused->num_4x4_blk, 4);
+  EXPECT_EQ(reused->mic.mode, 0);
+  EXPECT_EQ(reused->skippable, 0);
+  EXPECT_EQ(reused->rd_mode_is_ready, 0);
+  EXPECT_EQ(reused->rd_stats.rate, INT_MAX);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(reused->tx_type_map[i], 0);
+  }
+
+  // Exceed bucket depth (16) and verify cleanup via av1_free_pc_tree_recursive.
+  std::unique_ptr<PICK_MODE_CONTEXT, PmcDeleter> extra[18];
+  for (int i = 0; i < 18; ++i) {
+    extra[i].reset(av1_alloc_pmc(cpi_test.get(), BLOCK_4X4, &shared_bufs));
+    ASSERT_NE(extra[i].get(), nullptr);
+  }
+  for (int i = 0; i < 18; ++i) {
+    PC_TREE *leaf = av1_alloc_pc_tree_node(BLOCK_4X4);
+    ASSERT_NE(leaf, nullptr);
+    leaf->none = extra[i].release();
+    av1_free_pc_tree_recursive(leaf, 3, 0, 0, SEARCH_PARTITION, &shared_bufs);
   }
 }
 

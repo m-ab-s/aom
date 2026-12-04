@@ -25,18 +25,25 @@ extern "C" {
 struct AV1_PRIMARY;
 struct AV1_COMP;
 struct AV1Common;
+struct PmcPool;
 struct ThreadData;
 
 typedef struct {
   tran_low_t *coeff_buf[MAX_MB_PLANE];
   tran_low_t *qcoeff_buf[MAX_MB_PLANE];
   tran_low_t *dqcoeff_buf[MAX_MB_PLANE];
+  struct PmcPool *pmc_pool;
 } PC_TREE_SHARED_BUFFERS;
 
 // Structure to hold snapshot of coding context during the mode picking process
 typedef struct PICK_MODE_CONTEXT {
   MB_MODE_INFO mic;
   MB_MODE_INFO_EXT_FRAME mbmi_ext_best;
+  // zero_pmc_fast() clears [0, color_index_map) and [skippable, sizeof(*ctx)),
+  // preserving the allocation pointers and |num_4x4_blk| in
+  // [color_index_map, skippable). While pooled, the first sizeof(void *) bytes
+  // of |mic| store the intrusive free-list next pointer. New per-block state
+  // fields must be placed outside [color_index_map, skippable).
   uint8_t *color_index_map[2];
 
   tran_low_t *coeff[MAX_MB_PLANE];
@@ -108,7 +115,8 @@ void av1_free_shared_coeff_buffer(PC_TREE_SHARED_BUFFERS *shared_bufs);
 PC_TREE *av1_alloc_pc_tree_node(BLOCK_SIZE bsize);
 void av1_free_pc_tree_recursive(PC_TREE *tree, int num_planes, int keep_best,
                                 int keep_none,
-                                PARTITION_SEARCH_TYPE partition_search_type);
+                                PARTITION_SEARCH_TYPE partition_search_type,
+                                PC_TREE_SHARED_BUFFERS *shared_bufs);
 // Frees td->pc_root recursively if non-NULL and clears td->pc_root to NULL.
 void av1_free_pc_tree_root(struct ThreadData *td, int num_planes,
                            PARTITION_SEARCH_TYPE partition_search_type);

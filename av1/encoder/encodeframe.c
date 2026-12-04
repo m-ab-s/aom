@@ -922,7 +922,8 @@ static inline void encode_rd_sb(AV1_COMP *cpi, ThreadData *td,
     av1_rd_use_partition(cpi, td, tile_data, mi, tp, mi_row, mi_col, sb_size,
                          &dummy_rate, &dummy_dist, 1, td->pc_root);
     av1_free_pc_tree_recursive(td->pc_root, num_planes, 0, 0,
-                               sf->part_sf.partition_search_type);
+                               sf->part_sf.partition_search_type,
+                               &td->shared_coeff_buf);
     td->pc_root = NULL;
   } else {
     // The most exhaustive recursive partition search

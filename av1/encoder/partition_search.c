@@ -5220,7 +5220,8 @@ static bool ml_partition_search_whole_tree(AV1_COMP *const cpi, ThreadData *td,
     av1_ext_part_send_partition_stats(ext_part_controller, &stats);
     if (!partition_decision.is_final_decision) {
       av1_free_pc_tree_recursive(td->pc_root, av1_num_planes(cm), 0, 0,
-                                 cpi->sf.part_sf.partition_search_type);
+                                 cpi->sf.part_sf.partition_search_type,
+                                 &td->shared_coeff_buf);
       td->pc_root = NULL;
     }
   } while (!partition_decision.is_final_decision);
@@ -5230,7 +5231,8 @@ static bool ml_partition_search_whole_tree(AV1_COMP *const cpi, ThreadData *td,
   encode_sb(cpi, td, tile_data, tp, mi_row, mi_col, OUTPUT_ENABLED, bsize,
             td->pc_root, NULL);
   av1_free_pc_tree_recursive(td->pc_root, av1_num_planes(cm), 0, 0,
-                             cpi->sf.part_sf.partition_search_type);
+                             cpi->sf.part_sf.partition_search_type,
+                             &td->shared_coeff_buf);
   td->pc_root = NULL;
 
   return true;
@@ -5507,8 +5509,8 @@ static bool recursive_partition(AV1_COMP *const cpi, ThreadData *td,
         for (int i = 0; i < 4; ++i) {
           if (pc_tree->split[i] != NULL) {
             av1_free_pc_tree_recursive(pc_tree->split[i], av1_num_planes(cm), 0,
-                                       0,
-                                       cpi->sf.part_sf.partition_search_type);
+                                       0, cpi->sf.part_sf.partition_search_type,
+                                       &td->shared_coeff_buf);
             pc_tree->split[i] = NULL;
           }
         }
@@ -5555,7 +5557,8 @@ static bool ml_partition_search_partial(AV1_COMP *const cpi, ThreadData *td,
   encode_sb(cpi, td, tile_data, tp, mi_row, mi_col, OUTPUT_ENABLED, bsize,
             td->pc_root, NULL);
   av1_free_pc_tree_recursive(td->pc_root, av1_num_planes(cm), 0, 0,
-                             cpi->sf.part_sf.partition_search_type);
+                             cpi->sf.part_sf.partition_search_type,
+                             &td->shared_coeff_buf);
   td->pc_root = NULL;
 
   return true;
@@ -5603,7 +5606,8 @@ bool av1_rd_partition_search(AV1_COMP *const cpi, ThreadData *td,
     num_configs = read_partition_tree(cpi, td->pc_root, xd->error_info, i);
     if (num_configs <= 0) {
       av1_free_pc_tree_recursive(td->pc_root, av1_num_planes(cm), 0, 0,
-                                 cpi->sf.part_sf.partition_search_type);
+                                 cpi->sf.part_sf.partition_search_type,
+                                 &td->shared_coeff_buf);
       td->pc_root = NULL;
       aom_internal_error(xd->error_info, AOM_CODEC_ERROR, "Invalid configs.");
     }
@@ -5623,7 +5627,8 @@ bool av1_rd_partition_search(AV1_COMP *const cpi, ThreadData *td,
       *best_rd_cost = x->rdcost[i];
     }
     av1_free_pc_tree_recursive(td->pc_root, av1_num_planes(cm), 0, 0,
-                               cpi->sf.part_sf.partition_search_type);
+                               cpi->sf.part_sf.partition_search_type,
+                               &td->shared_coeff_buf);
     td->pc_root = NULL;
     ++i;
   } while (i < num_configs);
@@ -5642,7 +5647,8 @@ bool av1_rd_partition_search(AV1_COMP *const cpi, ThreadData *td,
   encode_sb(cpi, td, tile_data, tp, mi_row, mi_col, OUTPUT_ENABLED, bsize,
             td->pc_root, NULL);
   av1_free_pc_tree_recursive(td->pc_root, av1_num_planes(cm), 0, 0,
-                             cpi->sf.part_sf.partition_search_type);
+                             cpi->sf.part_sf.partition_search_type,
+                             &td->shared_coeff_buf);
   td->pc_root = NULL;
   ++cpi->sb_counter;
 
@@ -6109,7 +6115,8 @@ BEGIN_PARTITION_SEARCH:
       assert(pc_tree == td->pc_root);
       // Dealloc the whole PC_TREE after a superblock is done.
       av1_free_pc_tree_recursive(pc_tree, num_planes, 0, 0,
-                                 cpi->sf.part_sf.partition_search_type);
+                                 cpi->sf.part_sf.partition_search_type,
+                                 &td->shared_coeff_buf);
       pc_tree = NULL;
       td->pc_root = NULL;
       pc_tree_dealloc = 1;
@@ -6129,7 +6136,8 @@ BEGIN_PARTITION_SEARCH:
   // nodes for the best partition and PARTITION_NONE.
   if (pc_tree_dealloc == 0)
     av1_free_pc_tree_recursive(pc_tree, num_planes, 1, 1,
-                               cpi->sf.part_sf.partition_search_type);
+                               cpi->sf.part_sf.partition_search_type,
+                               &td->shared_coeff_buf);
 
   if (bsize == cm->seq_params->sb_size) {
     assert(best_rdc.rate < INT_MAX);
