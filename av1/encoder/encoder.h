@@ -15,6 +15,7 @@
 #ifndef AOM_AV1_ENCODER_ENCODER_H_
 #define AOM_AV1_ENCODER_ENCODER_H_
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -4368,9 +4369,10 @@ static inline int encode_show_existing_frame(const AV1_COMMON *cm) {
 static inline int get_mi_ext_idx(const int mi_row, const int mi_col,
                                  const BLOCK_SIZE mi_alloc_bsize,
                                  const int mbmi_ext_stride) {
-  const int mi_ext_size_1d = mi_size_wide[mi_alloc_bsize];
-  const int mi_ext_row = mi_row / mi_ext_size_1d;
-  const int mi_ext_col = mi_col / mi_ext_size_1d;
+  assert(mi_row >= 0 && mi_col >= 0);
+  const int mi_ext_size_log2 = mi_size_wide_log2[mi_alloc_bsize];
+  const int mi_ext_row = mi_row >> mi_ext_size_log2;
+  const int mi_ext_col = mi_col >> mi_ext_size_log2;
   return mi_ext_row * mbmi_ext_stride + mi_ext_col;
 }
 

@@ -455,8 +455,6 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO **mi_4x4 = xd->mi;
   MB_MODE_INFO *mbmi = mi_4x4[0];
-  const int seg_skip =
-      segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_SKIP);
   const int is_inter = is_inter_block(mbmi);
 
   // Initialize tx_mode and tx_size_search_method
@@ -465,13 +463,17 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
       cm, &cpi->winner_mode_params, txfm_params,
       cpi->sf.winner_mode_sf.enable_winner_mode_for_tx_size_srch, 1);
 
-  const int mi_row = xd->mi_row;
-  const int mi_col = xd->mi_col;
   if (!is_inter) {
-    xd->cfl.store_y = store_cfl_required(cm, xd);
-    for (int plane = 0; plane < num_planes; ++plane) {
+    const bool is_chroma_ref = xd->is_chroma_ref;
+    xd->cfl.store_y =
+        (CFL_ALLOWED_TYPE)((num_planes > 1) &&
+                           (!is_chroma_ref || mbmi->uv_mode == UV_CFL_PRED));
+    const int max_planes = is_chroma_ref ? num_planes : 1;
+    const TRELLIS_OPT_TYPE enable_trellis =
+        cpi->optimize_seg_arr[mbmi->segment_id];
+    for (int plane = 0; plane < max_planes; ++plane) {
       av1_encode_intra_block_plane(cpi, x, bsize, plane, dry_run,
-                                   cpi->optimize_seg_arr[mbmi->segment_id]);
+                                   enable_trellis);
     }
 
     // If there is at least one lossless segment, force the skip for intra
@@ -482,7 +484,9 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
       mbmi->skip_txfm = 0;
 
     xd->cfl.store_y = 0;
-    if (av1_allow_palette(cm->features.allow_screen_content_tools, bsize)) {
+    if ((mbmi->palette_mode_info.palette_size[0] |
+         mbmi->palette_mode_info.palette_size[1]) != 0 &&
+        av1_allow_palette(cm->features.allow_screen_content_tools, bsize)) {
       // Gather the stats to determine whether to use screen content tools in
       // function av1_determine_sc_tools_with_encoding().
       if (mbmi->palette_mode_info.palette_size[0] > 0 &&
@@ -504,7 +508,72 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
 
     av1_update_intra_mb_txb_context(cpi, td, dry_run, bsize,
                                     tile_data->allow_update_cdf);
-  } else {
+    if (!dry_run) {
+      if (txfm_params->tx_mode_search_type == TX_MODE_SELECT &&
+          !xd->lossless[mbmi->segment_id] && mbmi->bsize > BLOCK_4X4) {
+        if (mbmi->tx_size != max_txsize_rect_lookup[bsize])
+          ++x->txfm_search_info.txb_split_count;
+        if (block_signals_txsize(bsize)) {
+#if CONFIG_ENTROPY_STATS
+          const int tx_size_ctx = get_tx_size_context(xd);
+          const int depth = tx_size_to_depth(mbmi->tx_size, bsize);
+          const int32_t tx_size_cat = bsize_to_tx_size_cat(bsize);
+          ++td->counts->intra_tx_size[tx_size_cat][tx_size_ctx][depth];
+          if (tile_data->allow_update_cdf) {
+#else
+          if (tile_data->allow_update_cdf) {
+            const int tx_size_ctx = get_tx_size_context(xd);
+            const int depth = tx_size_to_depth(mbmi->tx_size, bsize);
+#endif
+            if (bsize <= BLOCK_8X8) {
+              assert(bsize_to_tx_size_cat(bsize) == 0 &&
+                     bsize_to_max_depth(bsize) == 1);
+              update_cdf(xd->tile_ctx->tx_size_cdf[0][tx_size_ctx], depth, 2);
+            } else {
+              assert(bsize_to_max_depth(bsize) == 2);
+              const int32_t tx_size_cat_cdf = bsize_to_tx_size_cat(bsize);
+              update_cdf(
+                  xd->tile_ctx->tx_size_cdf[tx_size_cat_cdf][tx_size_ctx],
+                  depth, 3);
+            }
+          }
+        }
+        assert(
+            IMPLIES(is_rect_tx(mbmi->tx_size), is_rect_tx_allowed(xd, mbmi)));
+      } else {
+        // av1_update_state() points every mi unit of the block to mbmi.
+#ifndef NDEBUG
+        const CommonModeInfoParams *const mi_params = &cm->mi_params;
+        const int last_row =
+            AOMMIN(mi_params->mi_rows - xd->mi_row, mi_size_high[bsize]) - 1;
+        const int last_col =
+            AOMMIN(mi_params->mi_cols - xd->mi_col, mi_size_wide[bsize]) - 1;
+        assert(mi_4x4[last_row * mi_params->mi_stride + last_col] == mbmi);
+#endif  // NDEBUG
+        if (mbmi->tx_size != max_txsize_rect_lookup[bsize])
+          ++x->txfm_search_info.txb_split_count;
+      }
+    }
+
+    TX_SIZE tx_size;
+    if (bsize > BLOCK_4X4) {
+      tx_size = mbmi->tx_size;
+    } else {
+      tx_size = TX_4X4;
+      mbmi->tx_size = TX_4X4;
+    }
+    av1_fill_entropy_ctx_pow2((ENTROPY_CONTEXT *)xd->above_txfm_context,
+                              tx_size_wide[tx_size], xd->width);
+    av1_fill_entropy_ctx_pow2((ENTROPY_CONTEXT *)xd->left_txfm_context,
+                              tx_size_high[tx_size], xd->height);
+    return;
+  }
+
+  const int seg_skip =
+      segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_SKIP);
+  const int mi_row = xd->mi_row;
+  const int mi_col = xd->mi_col;
+  {
     int ref;
     const int is_compound = has_second_ref(mbmi);
 
@@ -563,40 +632,17 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
     if (av1_allow_intrabc(cm) && is_intrabc_block(mbmi)) td->intrabc_used = 1;
     if (txfm_params->tx_mode_search_type == TX_MODE_SELECT &&
         !xd->lossless[mbmi->segment_id] && mbmi->bsize > BLOCK_4X4 &&
-        !(is_inter && (mbmi->skip_txfm || seg_skip))) {
-      if (is_inter) {
-        tx_partition_count_update(cm, x, bsize, td->counts,
-                                  tile_data->allow_update_cdf);
-      } else {
-        if (mbmi->tx_size != max_txsize_rect_lookup[bsize])
-          ++x->txfm_search_info.txb_split_count;
-        if (block_signals_txsize(bsize)) {
-          const int tx_size_ctx = get_tx_size_context(xd);
-          const int32_t tx_size_cat = bsize_to_tx_size_cat(bsize);
-          const int depth = tx_size_to_depth(mbmi->tx_size, bsize);
-          const int max_depths = bsize_to_max_depth(bsize);
-
-          if (tile_data->allow_update_cdf)
-            update_cdf(xd->tile_ctx->tx_size_cdf[tx_size_cat][tx_size_ctx],
-                       depth, max_depths + 1);
-#if CONFIG_ENTROPY_STATS
-          ++td->counts->intra_tx_size[tx_size_cat][tx_size_ctx][depth];
-#endif
-        }
-      }
+        !(mbmi->skip_txfm || seg_skip)) {
+      tx_partition_count_update(cm, x, bsize, td->counts,
+                                tile_data->allow_update_cdf);
       assert(IMPLIES(is_rect_tx(mbmi->tx_size), is_rect_tx_allowed(xd, mbmi)));
     } else {
       TX_SIZE intra_tx_size;
-      // The new intra coding scheme requires no change of transform size
-      if (is_inter) {
-        if (xd->lossless[mbmi->segment_id]) {
-          intra_tx_size = TX_4X4;
-        } else {
-          intra_tx_size =
-              tx_size_from_tx_mode(bsize, txfm_params->tx_mode_search_type);
-        }
+      if (xd->lossless[mbmi->segment_id]) {
+        intra_tx_size = TX_4X4;
       } else {
-        intra_tx_size = mbmi->tx_size;
+        intra_tx_size =
+            tx_size_from_tx_mode(bsize, txfm_params->tx_mode_search_type);
       }
 
       // av1_update_state() points every mi unit of the block to mbmi.
@@ -616,28 +662,33 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
   }
 
   if (txfm_params->tx_mode_search_type == TX_MODE_SELECT &&
-      block_signals_txsize(mbmi->bsize) && is_inter &&
-      !(mbmi->skip_txfm || seg_skip) && !xd->lossless[mbmi->segment_id]) {
+      block_signals_txsize(mbmi->bsize) && !(mbmi->skip_txfm || seg_skip) &&
+      !xd->lossless[mbmi->segment_id]) {
     if (dry_run) tx_partition_set_contexts(cm, xd, bsize);
   } else {
-    TX_SIZE tx_size = mbmi->tx_size;
-    // The new intra coding scheme requires no change of transform size
-    if (is_inter) {
-      if (xd->lossless[mbmi->segment_id]) {
-        tx_size = TX_4X4;
-      } else {
-        tx_size = tx_size_from_tx_mode(bsize, txfm_params->tx_mode_search_type);
-      }
+    TX_SIZE tx_size;
+    if (xd->lossless[mbmi->segment_id]) {
+      tx_size = TX_4X4;
     } else {
-      tx_size = (bsize > BLOCK_4X4) ? tx_size : TX_4X4;
+      tx_size = tx_size_from_tx_mode(bsize, txfm_params->tx_mode_search_type);
     }
     mbmi->tx_size = tx_size;
-    set_txfm_ctxs(tx_size, xd->width, xd->height,
-                  (mbmi->skip_txfm || seg_skip) && is_inter_block(mbmi), xd);
+    {
+      uint8_t bw = tx_size_wide[tx_size];
+      uint8_t bh = tx_size_high[tx_size];
+      if (mbmi->skip_txfm || seg_skip) {
+        bw = xd->width * MI_SIZE;
+        bh = xd->height * MI_SIZE;
+      }
+      av1_fill_entropy_ctx_pow2((ENTROPY_CONTEXT *)xd->above_txfm_context, bw,
+                                xd->width);
+      av1_fill_entropy_ctx_pow2((ENTROPY_CONTEXT *)xd->left_txfm_context, bh,
+                                xd->height);
+    }
   }
 
 #if !CONFIG_REALTIME_ONLY
-  if (is_inter_block(mbmi) && !xd->is_chroma_ref && is_cfl_allowed(xd)) {
+  if (!xd->is_chroma_ref && is_cfl_allowed(xd)) {
     cfl_store_block(xd, mbmi->bsize, mbmi->tx_size);
   }
 #endif
@@ -652,9 +703,10 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
   }
 }
 
-static void setup_block_rdmult(const AV1_COMP *const cpi, MACROBLOCK *const x,
-                               int mi_row, int mi_col, BLOCK_SIZE bsize,
-                               AQ_MODE aq_mode, MB_MODE_INFO *mbmi) {
+// Keep full AQ/delta-q/SSIM rdmult path out of the inline PSNR fast check.
+static AOM_NOINLINE void setup_block_rdmult_slow(
+    const AV1_COMP *const cpi, MACROBLOCK *const x, int mi_row, int mi_col,
+    BLOCK_SIZE bsize, AQ_MODE aq_mode, MB_MODE_INFO *mbmi) {
   x->rdmult = cpi->rd.RDMULT;
 
   if (aq_mode != NO_AQ) {
@@ -715,69 +767,232 @@ static void setup_block_rdmult(const AV1_COMP *const cpi, MACROBLOCK *const x,
   x->rdmult = (x->rdmult > 0) ? x->rdmult : 1;
 }
 
-void av1_set_offsets_without_segment_id(const AV1_COMP *const cpi,
-                                        const TileInfo *const tile,
-                                        MACROBLOCK *const x, int mi_row,
-                                        int mi_col, BLOCK_SIZE bsize) {
+static inline void setup_block_rdmult(const AV1_COMP *const cpi,
+                                      MACROBLOCK *const x, int mi_row,
+                                      int mi_col, BLOCK_SIZE bsize,
+                                      AQ_MODE aq_mode, MB_MODE_INFO *mbmi) {
+  if (aq_mode == NO_AQ && !cpi->cb_delta_rdmult_enabled &&
+      cpi->oxcf.tune_cfg.tuning == AOM_TUNE_PSNR) {
+    int rdmult = cpi->rd.RDMULT;
+    if (cpi->oxcf.mode == ALLINTRA) {
+      rdmult = (int)(((int64_t)rdmult * x->intra_sb_rdmult_modifier) >> 7);
+    }
+    x->rdmult = (rdmult > 0) ? rdmult : 1;
+    return;
+  }
+  setup_block_rdmult_slow(cpi, x, mi_row, mi_col, bsize, aq_mode, mbmi);
+}
+
+// Keep full per-block offset setup out of recursive/block callers.
+AOM_NOINLINE void av1_set_offsets_without_segment_id(const AV1_COMP *const cpi,
+                                                     const TileInfo *const tile,
+                                                     MACROBLOCK *const x,
+                                                     int mi_row, int mi_col,
+                                                     BLOCK_SIZE bsize) {
   const AV1_COMMON *const cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
   MACROBLOCKD *const xd = &x->e_mbd;
   assert(bsize < BLOCK_SIZES_ALL);
+  assert(mi_row >= 0 && mi_col >= 0);
+  assert(xd->plane[0].subsampling_x == 0 && xd->plane[0].subsampling_y == 0);
   const int mi_width = mi_size_wide[bsize];
   const int mi_height = mi_size_high[bsize];
 
-  set_mode_info_offsets(&cpi->common.mi_params, &cpi->mbmi_ext_info, x, xd,
-                        mi_row, mi_col);
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int mi_stride = mi_params->mi_stride;
+  assert(mi_stride > 0);
+  const int mi_grid_idx = mi_row * mi_stride + mi_col;
+  const int mi_alloc_size_log2 = mi_size_wide_log2[mi_params->mi_alloc_bsize];
+  const int mi_alloc_row = mi_row >> mi_alloc_size_log2;
+  const int mi_alloc_col = mi_col >> mi_alloc_size_log2;
+  const int mi_alloc_idx =
+      mi_alloc_row * mi_params->mi_alloc_stride + mi_alloc_col;
+  MB_MODE_INFO *const mbmi = &mi_params->mi_alloc[mi_alloc_idx];
+  MB_MODE_INFO **const mi_ptr = mi_params->mi_grid_base + mi_grid_idx;
+  *mi_ptr = mbmi;
+  xd->mi = mi_ptr;
+  xd->tx_type_map = mi_params->tx_type_map + mi_grid_idx;
+  xd->tx_type_map_stride = mi_stride;
+  x->mbmi_ext_frame = cpi->mbmi_ext_info.frame_base +
+                      (mi_alloc_row * cpi->mbmi_ext_info.stride + mi_alloc_col);
 
-  set_entropy_context(xd, mi_row, mi_col, num_planes);
+  const int left_idx = mi_row & MAX_MIB_MASK;
+  xd->plane[0].above_entropy_context = &xd->above_entropy_context[0][mi_col];
+  xd->plane[0].left_entropy_context = &xd->left_entropy_context[0][left_idx];
   xd->above_txfm_context = cm->above_contexts.txfm[tile->tile_row] + mi_col;
-  xd->left_txfm_context =
-      xd->left_txfm_context_buffer + (mi_row & MAX_MIB_MASK);
+  xd->left_txfm_context = xd->left_txfm_context_buffer + left_idx;
 
-  // Set up destination pointers.
-  av1_setup_dst_planes(xd->plane, bsize, &cm->cur_frame->buf, mi_row, mi_col, 0,
-                       num_planes);
+  // Set up destination and source buffer pointers.
+  const YV12_BUFFER_CONFIG *const dst_buf = &cm->cur_frame->buf;
+  const YV12_BUFFER_CONFIG *const src_buf = cpi->source;
+  xd->cur_buf = src_buf;
+  const int y_px_row = MI_SIZE * mi_row;
+  const int y_px_col = MI_SIZE * mi_col;
+  {
+    struct buf_2d *const dst0 = &xd->plane[0].dst;
+    uint8_t *const dbuf0 = dst_buf->buffers[0];
+    const int dstride0 = dst_buf->strides[0];
+    dst0->buf = dbuf0 + (int64_t)y_px_row * dstride0 + y_px_col;
+    dst0->buf0 = dbuf0;
+    dst0->width = dst_buf->crop_widths[0];
+    dst0->height = dst_buf->crop_heights[0];
+    dst0->stride = dstride0;
+
+    struct buf_2d *const src0 = &x->plane[0].src;
+    uint8_t *const sbuf0 = src_buf->buffers[0];
+    const int sstride0 = src_buf->strides[0];
+    src0->buf = sbuf0 + (int64_t)y_px_row * sstride0 + y_px_col;
+    src0->buf0 = sbuf0;
+    src0->width = src_buf->crop_widths[0];
+    src0->height = src_buf->crop_heights[0];
+    src0->stride = sstride0;
+  }
+
+  const int yw = mi_width * MI_SIZE;
+  const int yh = mi_height * MI_SIZE;
+  xd->plane[0].width = yw;
+  xd->plane[0].height = yh;
+
+  const int ss_x = xd->plane[1].subsampling_x & 1;
+  const int ss_y = xd->plane[1].subsampling_y & 1;
+  if (num_planes > 1) {
+    assert(xd->plane[2].subsampling_x == ss_x &&
+           xd->plane[2].subsampling_y == ss_y);
+    const int chroma_above = mi_col >> ss_x;
+    const int chroma_left = left_idx >> ss_y;
+    xd->plane[1].above_entropy_context =
+        &xd->above_entropy_context[1][chroma_above];
+    xd->plane[1].left_entropy_context =
+        &xd->left_entropy_context[1][chroma_left];
+    xd->plane[2].above_entropy_context =
+        &xd->above_entropy_context[2][chroma_above];
+    xd->plane[2].left_entropy_context =
+        &xd->left_entropy_context[2][chroma_left];
+
+    const int cw = AOMMAX(yw >> ss_x, 4);
+    const int ch = AOMMAX(yh >> ss_y, 4);
+    xd->plane[1].width = cw;
+    xd->plane[1].height = ch;
+    xd->plane[2].width = cw;
+    xd->plane[2].height = ch;
+
+    const int uv_row = mi_row - (ss_y & mi_row & (mi_height == 1));
+    const int uv_col = mi_col - (ss_x & mi_col & (mi_width == 1));
+    const int uv_px_row = (MI_SIZE * uv_row) >> ss_y;
+    const int uv_px_col = (MI_SIZE * uv_col) >> ss_x;
+
+    const int dst_uv_stride = dst_buf->strides[1];
+    const int dst_uv_width = dst_buf->crop_widths[1];
+    const int dst_uv_height = dst_buf->crop_heights[1];
+    const int64_t dst_uv_offset =
+        (int64_t)uv_px_row * dst_uv_stride + uv_px_col;
+    uint8_t *const dbuf1 = dst_buf->buffers[1];
+    uint8_t *const dbuf2 = dst_buf->buffers[2];
+    xd->plane[1].dst.buf = dbuf1 + dst_uv_offset;
+    xd->plane[1].dst.buf0 = dbuf1;
+    xd->plane[1].dst.width = dst_uv_width;
+    xd->plane[1].dst.height = dst_uv_height;
+    xd->plane[1].dst.stride = dst_uv_stride;
+    xd->plane[2].dst.buf = dbuf2 + dst_uv_offset;
+    xd->plane[2].dst.buf0 = dbuf2;
+    xd->plane[2].dst.width = dst_uv_width;
+    xd->plane[2].dst.height = dst_uv_height;
+    xd->plane[2].dst.stride = dst_uv_stride;
+
+    const int src_uv_stride = src_buf->strides[1];
+    const int src_uv_width = src_buf->crop_widths[1];
+    const int src_uv_height = src_buf->crop_heights[1];
+    const int64_t src_uv_offset =
+        (int64_t)uv_px_row * src_uv_stride + uv_px_col;
+    uint8_t *const sbuf1 = src_buf->buffers[1];
+    uint8_t *const sbuf2 = src_buf->buffers[2];
+    x->plane[1].src.buf = sbuf1 + src_uv_offset;
+    x->plane[1].src.buf0 = sbuf1;
+    x->plane[1].src.width = src_uv_width;
+    x->plane[1].src.height = src_uv_height;
+    x->plane[1].src.stride = src_uv_stride;
+    x->plane[2].src.buf = sbuf2 + src_uv_offset;
+    x->plane[2].src.buf0 = sbuf2;
+    x->plane[2].src.width = src_uv_width;
+    x->plane[2].src.height = src_uv_height;
+    x->plane[2].src.stride = src_uv_stride;
+  }
 
   // Set up limit values for MV components.
   // Mv beyond the range do not produce new/different prediction block.
   if (!frame_is_intra_only(cm) || av1_allow_intrabc(cm)) {
-    av1_set_mv_limits(&cm->mi_params, &x->mv_limits, mi_row, mi_col, mi_height,
+    av1_set_mv_limits(mi_params, &x->mv_limits, mi_row, mi_col, mi_height,
                       mi_width, cpi->oxcf.border_in_pixels);
   }
 
-  set_plane_n4(xd, mi_width, mi_height, num_planes);
-
   // Set up distance of MB to edge of frame in 1/8th pel units.
   assert(!(mi_col & (mi_width - 1)) && !(mi_row & (mi_height - 1)));
-  set_mi_row_col(xd, tile, mi_row, mi_height, mi_col, mi_width,
-                 cm->mi_params.mi_rows, cm->mi_params.mi_cols);
+  const int mi_rows = mi_params->mi_rows;
+  const int mi_cols = mi_params->mi_cols;
+  xd->mb_to_top_edge = -GET_MV_SUBPEL(y_px_row);
+  xd->mb_to_bottom_edge =
+      GET_MV_SUBPEL((mi_rows - mi_height - mi_row) * MI_SIZE);
+  xd->mb_to_left_edge = -GET_MV_SUBPEL(y_px_col);
+  xd->mb_to_right_edge = GET_MV_SUBPEL((mi_cols - mi_width - mi_col) * MI_SIZE);
+  xd->mi_row = mi_row;
+  xd->mi_col = mi_col;
 
-  set_pixels_to_frame_edge(x, mi_width, mi_height, mi_col, mi_row,
-                           cm->mi_params.mi_cols, cm->mi_params.mi_rows,
-                           cm->width, cm->height, cpi->do_border_pad);
+  const bool up_avail = (mi_row > tile->mi_row_start);
+  const bool left_avail = (mi_col > tile->mi_col_start);
+  xd->up_available = up_avail;
+  xd->left_available = left_avail;
+  const bool chroma_up_avail =
+      (mi_row - (ss_y & (mi_height == 1))) > tile->mi_row_start;
+  const bool chroma_left_avail =
+      (mi_col - (ss_x & (mi_width == 1))) > tile->mi_col_start;
+  xd->chroma_up_available = chroma_up_avail;
+  xd->chroma_left_available = chroma_left_avail;
+  xd->above_mbmi = up_avail ? mi_ptr[-mi_stride] : NULL;
+  xd->left_mbmi = left_avail ? mi_ptr[-1] : NULL;
 
-  // Set up source buffers.
-  av1_setup_src_planes(x, cpi->source, mi_row, mi_col, num_planes, bsize);
+  // On sub-8x8 chroma-shared blocks, only the bottom-right 4x4 subblock is
+  // chroma_ref; base_mi snaps back to the top-left of the 2x2 MI group.
+  const bool chroma_ref =
+      ((((~mi_row & mi_height & ss_y) | (~mi_col & mi_width & ss_x)) & 1) ^
+       1) != 0;
+  xd->is_chroma_ref = chroma_ref;
+  if (chroma_ref) {
+    MB_MODE_INFO **base_mi =
+        &mi_ptr[(mi_row & ss_y ? -mi_stride : 0) - (mi_col & ss_x)];
+    xd->chroma_above_mbmi = chroma_up_avail ? base_mi[-mi_stride + ss_x] : NULL;
+    xd->chroma_left_mbmi =
+        chroma_left_avail ? base_mi[(ss_y ? mi_stride : 0) - 1] : NULL;
+  }
+
+  xd->height = mi_height;
+  xd->width = mi_width;
+  xd->is_last_vertical_rect =
+      (mi_width < mi_height) & (((mi_col + mi_width) & (mi_height - 1)) == 0);
+  xd->is_first_horizontal_rect =
+      (mi_width > mi_height) & ((mi_row & (mi_width - 1)) == 0);
+
+  set_pixels_to_frame_edge(x, mi_width, mi_height, mi_col, mi_row, mi_cols,
+                           mi_rows, cm->width, cm->height, cpi->do_border_pad);
 
   // required by av1_append_sub8x8_mvs_for_idx() and av1_find_best_ref_mvs()
   xd->tile = *tile;
 }
 
-void av1_set_offsets(const AV1_COMP *const cpi, const TileInfo *const tile,
-                     MACROBLOCK *const x, int mi_row, int mi_col,
-                     BLOCK_SIZE bsize) {
+// Avoid inlining full block offset setup into every recursive partition caller.
+AOM_NOINLINE void av1_set_offsets(const AV1_COMP *const cpi,
+                                  const TileInfo *const tile,
+                                  MACROBLOCK *const x, int mi_row, int mi_col,
+                                  BLOCK_SIZE bsize) {
   const AV1_COMMON *const cm = &cpi->common;
   const struct segmentation *const seg = &cm->seg;
   MACROBLOCKD *const xd = &x->e_mbd;
-  MB_MODE_INFO *mbmi;
 
   av1_set_offsets_without_segment_id(cpi, tile, x, mi_row, mi_col, bsize);
 
-  // Setup segment ID.
-  mbmi = xd->mi[0];
+  MB_MODE_INFO *const mbmi = xd->mi[0];
   mbmi->segment_id = 0;
   if (seg->enabled) {
-    if (seg->enabled && !cpi->vaq_refresh) {
+    if (!cpi->vaq_refresh) {
       const uint8_t *const map =
           seg->update_map ? cpi->enc_seg.map : cm->last_frame_seg_map;
       mbmi->segment_id =
@@ -1493,7 +1708,12 @@ static void encode_b(const AV1_COMP *const cpi, TileDataEnc *tile_data,
 
   av1_set_offsets_without_segment_id(cpi, tile, x, mi_row, mi_col, bsize);
   const int origin_mult = x->rdmult;
-  setup_block_rdmult(cpi, x, mi_row, mi_col, bsize, NO_AQ, NULL);
+  // x->rdmult is only consumed by trellis on this path; pick_sb_modes()
+  // re-derives rdmult and calls av1_set_error_per_bit() before any reader.
+  if (cpi->oxcf.mode != ALLINTRA ||
+      is_trellis_used(cpi->sf.rd_sf.optimize_coefficients, dry_run)) {
+    setup_block_rdmult(cpi, x, mi_row, mi_col, bsize, NO_AQ, NULL);
+  }
   MB_MODE_INFO *mbmi = xd->mi[0];
   mbmi->partition = partition;
   av1_update_state(cpi, td, ctx, mi_row, mi_col, bsize, dry_run);
@@ -1615,8 +1835,13 @@ static void encode_b(const AV1_COMP *const cpi, TileDataEnc *tile_data,
   // level (x->mbmi_ext) to frame level (cpi->mbmi_ext_info.frame_base). This
   // frame level buffer (cpi->mbmi_ext_info.frame_base) will be used during
   // bitstream preparation.
-  av1_copy_mbmi_ext_to_mbmi_ext_frame(x->mbmi_ext_frame, &x->mbmi_ext,
-                                      av1_ref_frame_type(xd->mi[0]->ref_frame));
+  // Mirrors av1_update_state(): bitstream preparation only reads
+  // mbmi_ext_frame (besides cb_offset, set above) for inter or intrabc.
+  if (!dry_run && (!frame_is_intra_only(cm) || av1_allow_intrabc(cm))) {
+    av1_copy_mbmi_ext_to_mbmi_ext_frame(
+        x->mbmi_ext_frame, &x->mbmi_ext,
+        av1_ref_frame_type(xd->mi[0]->ref_frame));
+  }
   x->rdmult = origin_mult;
 }
 
@@ -1682,8 +1907,15 @@ static void encode_sb(const AV1_COMP *const cpi, ThreadData *td,
 
       if (tile_data->allow_update_cdf) {
         FRAME_CONTEXT *fc = xd->tile_ctx;
-        update_cdf(fc->partition_cdf[ctx], partition,
-                   partition_cdf_length(bsize));
+        assert(mi_size_wide[bsize] == mi_size_high[bsize]);
+        if (bsize <= BLOCK_8X8) {
+          update_cdf(fc->partition_cdf[ctx], partition, PARTITION_TYPES);
+        } else if (bsize != BLOCK_128X128) {
+          update_cdf(fc->partition_cdf[ctx], partition, EXT_PARTITION_TYPES);
+        } else {
+          update_cdf(fc->partition_cdf[ctx], partition,
+                     EXT_PARTITION_TYPES - 2);
+        }
       }
     }
   }
@@ -3516,16 +3748,14 @@ static void init_partition_search_state_params(
   // Initialize allowed partition types for the partition block.
   part_search_state->partition_none_allowed =
       av1_blk_has_rows_and_cols(blk_params);
+  // For square bsize, HORZ (2:1) is invalid iff ss_x < ss_y and VERT (1:2) is
+  // invalid iff ss_x > ss_y (e.g., 4:2:2 has ss_x == 1, ss_y == 0).
   part_search_state->partition_rect_allowed[HORZ] =
       part_search_state->do_rectangular_split && blk_params->has_cols &&
-      get_plane_block_size(get_partition_subsize(bsize, PARTITION_HORZ),
-                           part_search_state->ss_x,
-                           part_search_state->ss_y) != BLOCK_INVALID;
+      (part_search_state->ss_x >= part_search_state->ss_y);
   part_search_state->partition_rect_allowed[VERT] =
       part_search_state->do_rectangular_split && blk_params->has_rows &&
-      get_plane_block_size(get_partition_subsize(bsize, PARTITION_VERT),
-                           part_search_state->ss_x,
-                           part_search_state->ss_y) != BLOCK_INVALID;
+      (part_search_state->ss_x <= part_search_state->ss_y);
 
   // Reset the flag indicating whether a partition leading to a rdcost lower
   // than the bound best_rdc has been found.
@@ -3629,21 +3859,24 @@ static void rd_pick_rect_partition(AV1_COMP *const cpi, TileDataEnc *tile_data,
       part_search_state->this_rdc.rdcost;
 }
 
-typedef int (*active_edge_info)(const AV1_COMP *cpi, int mi_col, int mi_step);
-
 // Checks if HORZ / VERT partition search is allowed.
 static inline int is_rect_part_allowed(
     const AV1_COMP *cpi, const PartitionSearchState *part_search_state,
-    const active_edge_info *active_edge, RECT_PART_TYPE rect_part,
-    const int mi_pos) {
+    RECT_PART_TYPE rect_part, const int mi_pos) {
   const PartitionBlkParams *blk_params = &part_search_state->part_blk_params;
-  const int is_part_allowed =
-      (!part_search_state->terminate_partition_search &&
-       part_search_state->partition_rect_allowed[rect_part] &&
-       !part_search_state->prune_rect_part[rect_part] &&
-       (part_search_state->do_rectangular_split ||
-        active_edge[rect_part](cpi, mi_pos, blk_params->mi_step)));
-  return is_part_allowed;
+  if (part_search_state->terminate_partition_search ||
+      !part_search_state->partition_rect_allowed[rect_part] ||
+      part_search_state->prune_rect_part[rect_part])
+    return 0;
+  if (part_search_state->do_rectangular_split) return 1;
+  if (!is_stat_consumption_stage_twopass(cpi)) {
+    const int mi_limit = (rect_part == HORZ) ? cpi->common.mi_params.mi_rows
+                                             : cpi->common.mi_params.mi_cols;
+    return (mi_pos == 0) || (mi_pos + blk_params->mi_step > mi_limit);
+  }
+  return (rect_part == HORZ)
+             ? av1_active_h_edge(cpi, mi_pos, blk_params->mi_step)
+             : av1_active_v_edge(cpi, mi_pos, blk_params->mi_step);
 }
 
 static void rectangular_partition_search(
@@ -3653,6 +3886,11 @@ static void rectangular_partition_search(
     PartitionSearchState *part_search_state, RD_STATS *best_rdc,
     RD_RECT_PART_WIN_INFO *rect_part_win_info, const RECT_PART_TYPE start_type,
     const RECT_PART_TYPE end_type) {
+  if (part_search_state->terminate_partition_search ||
+      !(part_search_state->partition_rect_allowed[HORZ] |
+        part_search_state->partition_rect_allowed[VERT])) {
+    return;
+  }
   const AV1_COMMON *const cm = &cpi->common;
   PartitionBlkParams blk_params = part_search_state->part_blk_params;
   RD_STATS *sum_rdc = &part_search_state->sum_rdc;
@@ -3670,11 +3908,6 @@ static void rectangular_partition_search(
       { blk_params.mi_row, blk_params.mi_col_edge } }
   };
 
-  // Initialize active edge_type function pointer
-  // for HOZR and VERT partition types.
-  active_edge_info active_edge_type[NUM_RECT_PARTS] = { av1_active_h_edge,
-                                                        av1_active_v_edge };
-
   // Indicates edge blocks for HORZ and VERT partition types.
   const int is_not_edge_block[NUM_RECT_PARTS] = { blk_params.has_rows,
                                                   blk_params.has_cols };
@@ -3691,8 +3924,7 @@ static void rectangular_partition_search(
                    !part_search_state->partition_rect_allowed[i]));
 
     // Check if the HORZ / VERT partition search is to be performed.
-    if (!is_rect_part_allowed(cpi, part_search_state, active_edge_type, i,
-                              mi_pos_rect[i][0][i]))
+    if (!is_rect_part_allowed(cpi, part_search_state, i, mi_pos_rect[i][0][i]))
       continue;
 
     // Sub-partition idx.
@@ -4451,6 +4683,7 @@ static void prune_partitions_after_split(
     PartitionSearchState *part_search_state, RD_STATS *best_rdc,
     int64_t part_none_rd, int64_t part_split_rd) {
   const AV1_COMMON *const cm = &cpi->common;
+  if (frame_is_intra_only(cm)) return;
   PartitionBlkParams blk_params = part_search_state->part_blk_params;
   const int mi_row = blk_params.mi_row;
   const int mi_col = blk_params.mi_col;
@@ -4460,7 +4693,6 @@ static void prune_partitions_after_split(
   // Early termination: using the rd costs of PARTITION_NONE and subblocks
   // from PARTITION_SPLIT to determine an early breakout.
   if (cpi->sf.part_sf.ml_early_term_after_part_split_level &&
-      !frame_is_intra_only(cm) &&
       !part_search_state->terminate_partition_search &&
       part_search_state->do_rectangular_split &&
       (part_search_state->partition_rect_allowed[HORZ] ||
@@ -4473,7 +4705,7 @@ static void prune_partitions_after_split(
   // Use the rd costs of PARTITION_NONE and subblocks from PARTITION_SPLIT
   // to prune out rectangular partitions in some directions.
   if (!cpi->sf.part_sf.ml_early_term_after_part_split_level &&
-      cpi->sf.part_sf.ml_prune_partition && !frame_is_intra_only(cm) &&
+      cpi->sf.part_sf.ml_prune_partition &&
       (part_search_state->partition_rect_allowed[HORZ] ||
        part_search_state->partition_rect_allowed[VERT]) &&
       !(part_search_state->prune_rect_part[HORZ] ||
@@ -4491,19 +4723,14 @@ static void prune_partitions_after_split(
 // the current block; false otherwise.
 static inline bool is_neighbor_blk_larger_than_cur_blk(const MACROBLOCKD *xd,
                                                        BLOCK_SIZE bsize) {
-  const int cur_blk_area = (block_size_high[bsize] * block_size_wide[bsize]);
-  if (xd->left_available) {
-    const BLOCK_SIZE left_bsize = xd->left_mbmi->bsize;
-    if (block_size_high[left_bsize] * block_size_wide[left_bsize] >
-        cur_blk_area)
-      return true;
+  const int cur_blk_pels_log2 = num_pels_log2_lookup[bsize];
+  if (xd->left_available &&
+      num_pels_log2_lookup[xd->left_mbmi->bsize] > cur_blk_pels_log2) {
+    return true;
   }
-
-  if (xd->up_available) {
-    const BLOCK_SIZE above_bsize = xd->above_mbmi->bsize;
-    if (block_size_high[above_bsize] * block_size_wide[above_bsize] >
-        cur_blk_area)
-      return true;
+  if (xd->up_available &&
+      num_pels_log2_lookup[xd->above_mbmi->bsize] > cur_blk_pels_log2) {
+    return true;
   }
   return false;
 }
@@ -6023,7 +6250,10 @@ bool av1_rd_pick_partition(AV1_COMP *const cpi, ThreadData *td,
 
   // Pruning: eliminating partition types leading to coding block sizes outside
   // the min and max bsize limitations set from the encoder.
-  av1_prune_partitions_by_max_min_bsize(&x->sb_enc, &part_search_state);
+  if (bsize <= x->sb_enc.min_partition_size ||
+      bsize > x->sb_enc.max_partition_size) {
+    av1_prune_partitions_by_max_min_bsize(&x->sb_enc, &part_search_state);
+  }
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, av1_prune_partitions_time);
 #endif
@@ -6053,6 +6283,7 @@ BEGIN_PARTITION_SEARCH:
     const bool bsize_at_least_16x16 = (bsize >= BLOCK_16X16);
     const bool prune_rect_part_using_4x4_var_deviation =
         (cpi->sf.part_sf.prune_rect_part_using_4x4_var_deviation &&
+         part_search_state.do_rectangular_split &&
          !x->must_find_valid_partition);
 
     if (bsize_at_least_16x16 || prune_rect_part_using_4x4_var_deviation) {
@@ -6145,74 +6376,87 @@ BEGIN_PARTITION_SEARCH:
   end_timing(cpi, rectangular_partition_search_time);
 #endif
 
-  if (pb_source_variance == UINT_MAX) {
-    av1_setup_src_planes(x, cpi->source, mi_row, mi_col, num_planes, bsize);
-    pb_source_variance = av1_get_perpixel_variance_facade(
-        cpi, xd, &x->plane[0].src, bsize, AOM_PLANE_Y);
+  if (cpi->ext_part_controller.ready ||
+      (!part_search_state.terminate_partition_search &&
+       ((part_search_state.do_rectangular_split &&
+         (part_search_state.partition_rect_allowed[HORZ] |
+          part_search_state.partition_rect_allowed[VERT]) != 0 &&
+         bsize > cpi->sf.part_sf.ext_partition_eval_thresh &&
+         av1_blk_has_rows_and_cols(&blk_params)) ||
+        UNLIKELY(best_rdc.rdcost == INT64_MAX)))) {
+    if (pb_source_variance == UINT_MAX) {
+      av1_setup_src_planes(x, cpi->source, mi_row, mi_col, num_planes, bsize);
+      pb_source_variance = av1_get_perpixel_variance_facade(
+          cpi, xd, &x->plane[0].src, bsize, AOM_PLANE_Y);
+    }
+
+    assert(IMPLIES(!cpi->oxcf.part_cfg.enable_rect_partitions,
+                   !part_search_state.do_rectangular_split));
+
+    const int prune_ext_part_state = prune_ext_part_none_skippable(
+        pc_tree->none, x->must_find_valid_partition,
+        cpi->sf.part_sf.skip_non_sq_part_based_on_none, bsize);
+
+    const int ab_partition_allowed = allow_ab_partition_search(
+        &part_search_state, &cpi->sf.part_sf, pc_tree->partitioning,
+        x->must_find_valid_partition, prune_ext_part_state, best_rdc.rdcost);
+
+#if CONFIG_COLLECT_COMPONENT_TIMING
+    start_timing(cpi, ab_partitions_search_time);
+#endif
+    // AB partitions search stage.
+    if (ab_partition_allowed || cpi->ext_part_controller.ready) {
+      ab_partitions_search(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
+                           &part_search_state, &best_rdc, rect_part_win_info,
+                           pb_source_variance, ab_partition_allowed, HORZ_A,
+                           VERT_B);
+    }
+#if CONFIG_COLLECT_COMPONENT_TIMING
+    end_timing(cpi, ab_partitions_search_time);
+#endif
+
+    // 4-way partitions search stage.
+    int part4_search_allowed[NUM_PART4_TYPES] = { 1, 1 };
+    // Prune 4-way partition search.
+    prune_4_way_partition_search(cpi, x, pc_tree, &part_search_state, sms_tree,
+                                 &best_rdc, pb_source_variance,
+                                 prune_ext_part_state, mi_row, mi_col,
+                                 part4_search_allowed);
+
+#if CONFIG_COLLECT_COMPONENT_TIMING
+    start_timing(cpi, rd_pick_4partition_time);
+#endif
+    // PARTITION_HORZ_4
+    assert(IMPLIES(!cpi->oxcf.part_cfg.enable_rect_partitions,
+                   !part4_search_allowed[HORZ4]));
+    if (!part_search_state.terminate_partition_search &&
+        part4_search_allowed[HORZ4]) {
+      const int inc_step[NUM_PART4_TYPES] = {
+        mi_size_high[blk_params.bsize] / 4, 0
+      };
+      // Evaluation of Horz4 partition type.
+      rd_pick_4partition(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
+                         pc_tree->horizontal4, &part_search_state, &best_rdc,
+                         inc_step, PARTITION_HORZ_4);
+    }
+
+    // PARTITION_VERT_4
+    assert(IMPLIES(!cpi->oxcf.part_cfg.enable_rect_partitions,
+                   !part4_search_allowed[VERT4]));
+    if (!part_search_state.terminate_partition_search &&
+        part4_search_allowed[VERT4] && blk_params.has_cols) {
+      const int inc_step[NUM_PART4_TYPES] = {
+        0, mi_size_wide[blk_params.bsize] / 4
+      };
+      // Evaluation of Vert4 partition type.
+      rd_pick_4partition(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
+                         pc_tree->vertical4, &part_search_state, &best_rdc,
+                         inc_step, PARTITION_VERT_4);
+    }
+#if CONFIG_COLLECT_COMPONENT_TIMING
+    end_timing(cpi, rd_pick_4partition_time);
+#endif
   }
-
-  assert(IMPLIES(!cpi->oxcf.part_cfg.enable_rect_partitions,
-                 !part_search_state.do_rectangular_split));
-
-  const int prune_ext_part_state = prune_ext_part_none_skippable(
-      pc_tree->none, x->must_find_valid_partition,
-      cpi->sf.part_sf.skip_non_sq_part_based_on_none, bsize);
-
-  const int ab_partition_allowed = allow_ab_partition_search(
-      &part_search_state, &cpi->sf.part_sf, pc_tree->partitioning,
-      x->must_find_valid_partition, prune_ext_part_state, best_rdc.rdcost);
-
-#if CONFIG_COLLECT_COMPONENT_TIMING
-  start_timing(cpi, ab_partitions_search_time);
-#endif
-  // AB partitions search stage.
-  ab_partitions_search(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
-                       &part_search_state, &best_rdc, rect_part_win_info,
-                       pb_source_variance, ab_partition_allowed, HORZ_A,
-                       VERT_B);
-#if CONFIG_COLLECT_COMPONENT_TIMING
-  end_timing(cpi, ab_partitions_search_time);
-#endif
-
-  // 4-way partitions search stage.
-  int part4_search_allowed[NUM_PART4_TYPES] = { 1, 1 };
-  // Prune 4-way partition search.
-  prune_4_way_partition_search(cpi, x, pc_tree, &part_search_state, sms_tree,
-                               &best_rdc, pb_source_variance,
-                               prune_ext_part_state, mi_row, mi_col,
-                               part4_search_allowed);
-
-#if CONFIG_COLLECT_COMPONENT_TIMING
-  start_timing(cpi, rd_pick_4partition_time);
-#endif
-  // PARTITION_HORZ_4
-  assert(IMPLIES(!cpi->oxcf.part_cfg.enable_rect_partitions,
-                 !part4_search_allowed[HORZ4]));
-  if (!part_search_state.terminate_partition_search &&
-      part4_search_allowed[HORZ4]) {
-    const int inc_step[NUM_PART4_TYPES] = { mi_size_high[blk_params.bsize] / 4,
-                                            0 };
-    // Evaluation of Horz4 partition type.
-    rd_pick_4partition(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
-                       pc_tree->horizontal4, &part_search_state, &best_rdc,
-                       inc_step, PARTITION_HORZ_4);
-  }
-
-  // PARTITION_VERT_4
-  assert(IMPLIES(!cpi->oxcf.part_cfg.enable_rect_partitions,
-                 !part4_search_allowed[VERT4]));
-  if (!part_search_state.terminate_partition_search &&
-      part4_search_allowed[VERT4] && blk_params.has_cols) {
-    const int inc_step[NUM_PART4_TYPES] = { 0, mi_size_wide[blk_params.bsize] /
-                                                   4 };
-    // Evaluation of Vert4 partition type.
-    rd_pick_4partition(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
-                       pc_tree->vertical4, &part_search_state, &best_rdc,
-                       inc_step, PARTITION_VERT_4);
-  }
-#if CONFIG_COLLECT_COMPONENT_TIMING
-  end_timing(cpi, rd_pick_4partition_time);
-#endif
 
   if (bsize == cm->seq_params->sb_size &&
       !part_search_state.found_best_partition) {
