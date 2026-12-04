@@ -58,9 +58,6 @@ static void motion_search(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src,
   mbd->plane[0].pre[0].buf = ref->y_buffer + y_offset;
   mbd->plane[0].pre[0].stride = y_stride;
 
-  // Unused intermediate results for motion search.
-  int cost_list[5];
-
   // Do motion search.
   // Only do full search on the entire block.
   av1_make_default_fullpel_ms_params(&full_ms_params, cpi, mb, block_size,
@@ -68,8 +65,7 @@ static void motion_search(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src,
                                      search_method,
                                      /*fine_search_interval=*/0);
   av1_full_pixel_search(*ref_mv, &full_ms_params, step_param,
-                        cond_cost_list(cpi, cost_list, SUBPEL_SEARCH_DEFAULT),
-                        ref_mv, &best_mv_stats, NULL);
+                        /*cost_list=*/NULL, ref_mv, &best_mv_stats, NULL);
 
   // Restore input state.
   mb->plane[0].src = ori_src_buf;
