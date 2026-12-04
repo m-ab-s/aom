@@ -9,23 +9,18 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <immintrin.h>
+#include <stdbool.h>
 
 #include "config/aom_dsp_rtcd.h"
 #include "aom/aom_integer.h"
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/x86/bitdepth_conversion_avx2.h"
 #include "aom_dsp/x86/synonyms_avx2.h"
 #include "aom_ports/mem.h"
 
-static inline void sign_extend_16bit_to_32bit_avx2(__m256i in, __m256i zero,
-                                                   __m256i *out_lo,
-                                                   __m256i *out_hi) {
-  const __m256i sign_bits = _mm256_cmpgt_epi16(zero, in);
-  *out_lo = _mm256_unpacklo_epi16(in, sign_bits);
-  *out_hi = _mm256_unpackhi_epi16(in, sign_bits);
-}
-
-static void hadamard_col8x2_avx2(__m256i *in, int iter) {
+static AOM_FORCE_INLINE void hadamard_col8x2_avx2(__m256i *in, int iter) {
   __m256i a0 = in[0];
   __m256i a1 = in[1];
   __m256i a2 = in[2];
@@ -141,150 +136,126 @@ void aom_hadamard_lp_8x8_dual_avx2(const int16_t *src_diff,
                       _mm256_permute2x128_si256(src[6], src[7], 0x31));
 }
 
-static inline void hadamard_16x16_avx2(const int16_t *src_diff,
-                                       ptrdiff_t src_stride, tran_low_t *coeff,
-                                       int is_final) {
-  DECLARE_ALIGNED(32, int16_t, temp_coeff[16 * 16]);
-  int16_t *t_coeff = temp_coeff;
-  int16_t *coeff16 = (int16_t *)coeff;
-  int idx;
-  for (idx = 0; idx < 2; ++idx) {
-    const int16_t *src_ptr = src_diff + idx * 8 * src_stride;
-    aom_hadamard_lp_8x8_dual_avx2(src_ptr, src_stride,
-                                  t_coeff + (idx * 64 * 2));
+// Unified 16x16 Hadamard implementation. Keeping the top-half butterfly
+// intermediates in registers avoids the 512-byte stack temp buffer previously
+// shared across halves.
+static AOM_FORCE_INLINE void hadamard_16x16_avx2(const int16_t *src_diff,
+                                                 ptrdiff_t src_stride,
+                                                 void *coeff, bool is_lp) {
+  __m256i src[8];
+  __m256i b0[4], b1[4];
+  const int16_t *src_top = src_diff;
+  src[0] = _mm256_loadu_si256((const __m256i *)src_top);
+  src[1] = _mm256_loadu_si256((const __m256i *)(src_top += src_stride));
+  src[2] = _mm256_loadu_si256((const __m256i *)(src_top += src_stride));
+  src[3] = _mm256_loadu_si256((const __m256i *)(src_top += src_stride));
+  src[4] = _mm256_loadu_si256((const __m256i *)(src_top += src_stride));
+  src[5] = _mm256_loadu_si256((const __m256i *)(src_top += src_stride));
+  src[6] = _mm256_loadu_si256((const __m256i *)(src_top += src_stride));
+  src[7] = _mm256_loadu_si256((const __m256i *)(src_top + src_stride));
+  hadamard_col8x2_avx2(src, 0);
+  hadamard_col8x2_avx2(src, 1);
+  for (int i = 0; i < 4; ++i) {
+    const __m256i coeff0 =
+        _mm256_permute2x128_si256(src[2 * i], src[2 * i + 1], 0x20);
+    const __m256i coeff1 =
+        _mm256_permute2x128_si256(src[2 * i], src[2 * i + 1], 0x31);
+    b0[i] = _mm256_srai_epi16(_mm256_add_epi16(coeff0, coeff1), 1);
+    b1[i] = _mm256_srai_epi16(_mm256_sub_epi16(coeff0, coeff1), 1);
   }
 
-  for (idx = 0; idx < 64; idx += 16) {
-    const __m256i coeff0 = _mm256_loadu_si256((const __m256i *)t_coeff);
-    const __m256i coeff1 = _mm256_loadu_si256((const __m256i *)(t_coeff + 64));
-    const __m256i coeff2 = _mm256_loadu_si256((const __m256i *)(t_coeff + 128));
-    const __m256i coeff3 = _mm256_loadu_si256((const __m256i *)(t_coeff + 192));
-
-    __m256i b0 = _mm256_add_epi16(coeff0, coeff1);
-    __m256i b1 = _mm256_sub_epi16(coeff0, coeff1);
-    __m256i b2 = _mm256_add_epi16(coeff2, coeff3);
-    __m256i b3 = _mm256_sub_epi16(coeff2, coeff3);
-
-    b0 = _mm256_srai_epi16(b0, 1);
-    b1 = _mm256_srai_epi16(b1, 1);
-    b2 = _mm256_srai_epi16(b2, 1);
-    b3 = _mm256_srai_epi16(b3, 1);
-    if (is_final) {
-      store_tran_low(_mm256_add_epi16(b0, b2), coeff);
-      store_tran_low(_mm256_add_epi16(b1, b3), coeff + 64);
-      store_tran_low(_mm256_sub_epi16(b0, b2), coeff + 128);
-      store_tran_low(_mm256_sub_epi16(b1, b3), coeff + 192);
-      coeff += 16;
+  const int16_t *src_bot = src_diff + 8 * src_stride;
+  src[0] = _mm256_loadu_si256((const __m256i *)src_bot);
+  src[1] = _mm256_loadu_si256((const __m256i *)(src_bot += src_stride));
+  src[2] = _mm256_loadu_si256((const __m256i *)(src_bot += src_stride));
+  src[3] = _mm256_loadu_si256((const __m256i *)(src_bot += src_stride));
+  src[4] = _mm256_loadu_si256((const __m256i *)(src_bot += src_stride));
+  src[5] = _mm256_loadu_si256((const __m256i *)(src_bot += src_stride));
+  src[6] = _mm256_loadu_si256((const __m256i *)(src_bot += src_stride));
+  src[7] = _mm256_loadu_si256((const __m256i *)(src_bot + src_stride));
+  hadamard_col8x2_avx2(src, 0);
+  hadamard_col8x2_avx2(src, 1);
+  for (int i = 0; i < 4; ++i) {
+    const __m256i coeff2 =
+        _mm256_permute2x128_si256(src[2 * i], src[2 * i + 1], 0x20);
+    const __m256i coeff3 =
+        _mm256_permute2x128_si256(src[2 * i], src[2 * i + 1], 0x31);
+    const __m256i b2 = _mm256_srai_epi16(_mm256_add_epi16(coeff2, coeff3), 1);
+    const __m256i b3 = _mm256_srai_epi16(_mm256_sub_epi16(coeff2, coeff3), 1);
+    if (is_lp) {
+      int16_t *const coeff16 = (int16_t *)coeff;
+      _mm256_storeu_si256((__m256i *)(coeff16 + 16 * i),
+                          _mm256_add_epi16(b0[i], b2));
+      _mm256_storeu_si256((__m256i *)(coeff16 + 64 + 16 * i),
+                          _mm256_add_epi16(b1[i], b3));
+      _mm256_storeu_si256((__m256i *)(coeff16 + 128 + 16 * i),
+                          _mm256_sub_epi16(b0[i], b2));
+      _mm256_storeu_si256((__m256i *)(coeff16 + 192 + 16 * i),
+                          _mm256_sub_epi16(b1[i], b3));
     } else {
-      _mm256_storeu_si256((__m256i *)coeff16, _mm256_add_epi16(b0, b2));
-      _mm256_storeu_si256((__m256i *)(coeff16 + 64), _mm256_add_epi16(b1, b3));
-      _mm256_storeu_si256((__m256i *)(coeff16 + 128), _mm256_sub_epi16(b0, b2));
-      _mm256_storeu_si256((__m256i *)(coeff16 + 192), _mm256_sub_epi16(b1, b3));
-      coeff16 += 16;
+      tran_low_t *const coeff_out = (tran_low_t *)coeff;
+      store_tran_low(_mm256_add_epi16(b0[i], b2), coeff_out + 16 * i);
+      store_tran_low(_mm256_add_epi16(b1[i], b3), coeff_out + 64 + 16 * i);
+      store_tran_low(_mm256_sub_epi16(b0[i], b2), coeff_out + 128 + 16 * i);
+      store_tran_low(_mm256_sub_epi16(b1[i], b3), coeff_out + 192 + 16 * i);
     }
-    t_coeff += 16;
   }
 }
 
 void aom_hadamard_16x16_avx2(const int16_t *src_diff, ptrdiff_t src_stride,
                              tran_low_t *coeff) {
-  hadamard_16x16_avx2(src_diff, src_stride, coeff, 1);
+  hadamard_16x16_avx2(src_diff, src_stride, coeff, false);
+}
+
+// Non-exported internal helper so aom_hadamard_32x32_avx2 calls it directly
+// without @PLT indirection under -fPIC while staying out-of-line.
+static AOM_NOINLINE void hadamard_lp_16x16_internal_avx2(
+    const int16_t *src_diff, ptrdiff_t src_stride, int16_t *coeff) {
+  hadamard_16x16_avx2(src_diff, src_stride, coeff, true);
 }
 
 void aom_hadamard_lp_16x16_avx2(const int16_t *src_diff, ptrdiff_t src_stride,
                                 int16_t *coeff) {
-  int16_t *t_coeff = coeff;
-  for (int idx = 0; idx < 2; ++idx) {
-    const int16_t *src_ptr = src_diff + idx * 8 * src_stride;
-    aom_hadamard_lp_8x8_dual_avx2(src_ptr, src_stride,
-                                  t_coeff + (idx * 64 * 2));
-  }
-
-  for (int idx = 0; idx < 64; idx += 16) {
-    const __m256i coeff0 = _mm256_loadu_si256((const __m256i *)t_coeff);
-    const __m256i coeff1 = _mm256_loadu_si256((const __m256i *)(t_coeff + 64));
-    const __m256i coeff2 = _mm256_loadu_si256((const __m256i *)(t_coeff + 128));
-    const __m256i coeff3 = _mm256_loadu_si256((const __m256i *)(t_coeff + 192));
-
-    __m256i b0 = _mm256_add_epi16(coeff0, coeff1);
-    __m256i b1 = _mm256_sub_epi16(coeff0, coeff1);
-    __m256i b2 = _mm256_add_epi16(coeff2, coeff3);
-    __m256i b3 = _mm256_sub_epi16(coeff2, coeff3);
-
-    b0 = _mm256_srai_epi16(b0, 1);
-    b1 = _mm256_srai_epi16(b1, 1);
-    b2 = _mm256_srai_epi16(b2, 1);
-    b3 = _mm256_srai_epi16(b3, 1);
-    _mm256_storeu_si256((__m256i *)coeff, _mm256_add_epi16(b0, b2));
-    _mm256_storeu_si256((__m256i *)(coeff + 64), _mm256_add_epi16(b1, b3));
-    _mm256_storeu_si256((__m256i *)(coeff + 128), _mm256_sub_epi16(b0, b2));
-    _mm256_storeu_si256((__m256i *)(coeff + 192), _mm256_sub_epi16(b1, b3));
-    coeff += 16;
-    t_coeff += 16;
-  }
+  hadamard_16x16_avx2(src_diff, src_stride, coeff, true);
 }
 
 void aom_hadamard_32x32_avx2(const int16_t *src_diff, ptrdiff_t src_stride,
                              tran_low_t *coeff) {
-  // For high bitdepths, it is unnecessary to store_tran_low
-  // (mult/unpack/store), then load_tran_low (load/pack) the same memory in the
-  // next stage.  Output to an intermediate buffer first, then store_tran_low()
-  // in the final stage.
+  // Intermediate 16x16 LP outputs fit in int16_t ([-32640, 32640] = 255 * 128),
+  // avoiding tran_low_t store/load conversions across the 16x16 pass.
   DECLARE_ALIGNED(32, int16_t, temp_coeff[32 * 32]);
   int16_t *t_coeff = temp_coeff;
-  int idx;
-  __m256i coeff0_lo, coeff1_lo, coeff2_lo, coeff3_lo, b0_lo, b1_lo, b2_lo,
-      b3_lo;
-  __m256i coeff0_hi, coeff1_hi, coeff2_hi, coeff3_hi, b0_hi, b1_hi, b2_hi,
-      b3_hi;
-  __m256i b0, b1, b2, b3;
-  const __m256i zero = _mm256_setzero_si256();
-  for (idx = 0; idx < 4; ++idx) {
-    // src_diff: 9 bit, dynamic range [-255, 255]
+  for (int idx = 0; idx < 4; ++idx) {
     const int16_t *src_ptr =
         src_diff + (idx >> 1) * 16 * src_stride + (idx & 0x01) * 16;
-    hadamard_16x16_avx2(src_ptr, src_stride,
-                        (tran_low_t *)(t_coeff + idx * 256), 0);
+    hadamard_lp_16x16_internal_avx2(src_ptr, src_stride, t_coeff + idx * 256);
   }
 
-  for (idx = 0; idx < 256; idx += 16) {
+  for (int idx = 0; idx < 256; idx += 16) {
     const __m256i coeff0 = _mm256_loadu_si256((const __m256i *)t_coeff);
     const __m256i coeff1 = _mm256_loadu_si256((const __m256i *)(t_coeff + 256));
     const __m256i coeff2 = _mm256_loadu_si256((const __m256i *)(t_coeff + 512));
     const __m256i coeff3 = _mm256_loadu_si256((const __m256i *)(t_coeff + 768));
 
-    // Sign extend 16 bit to 32 bit.
-    sign_extend_16bit_to_32bit_avx2(coeff0, zero, &coeff0_lo, &coeff0_hi);
-    sign_extend_16bit_to_32bit_avx2(coeff1, zero, &coeff1_lo, &coeff1_hi);
-    sign_extend_16bit_to_32bit_avx2(coeff2, zero, &coeff2_lo, &coeff2_hi);
-    sign_extend_16bit_to_32bit_avx2(coeff3, zero, &coeff3_lo, &coeff3_hi);
+    // LBD 16x16 LP outputs stay in [-32640, 32640] (255 * 128), so (a +- b)
+    // can reach +-65280 and overflow int16_t. Use SWAR halving identities:
+    //   (a + b) >> 1 = (a & b) + ((a ^ b) >> 1)
+    //   (a - b) >> 1 = ((a ^ b) >> 1) - (~a & b)
+    // before the second >> 1 so b0..b3 stay in [-16320, 16320] and final
+    // outputs stay in [-32640, 32640] without widening to 32-bit.
+    const __m256i half_xor01 =
+        _mm256_srai_epi16(_mm256_xor_si256(coeff0, coeff1), 1);
+    const __m256i b0 = _mm256_srai_epi16(
+        _mm256_add_epi16(_mm256_and_si256(coeff0, coeff1), half_xor01), 1);
+    const __m256i b1 = _mm256_srai_epi16(
+        _mm256_sub_epi16(half_xor01, _mm256_andnot_si256(coeff0, coeff1)), 1);
 
-    b0_lo = _mm256_add_epi32(coeff0_lo, coeff1_lo);
-    b0_hi = _mm256_add_epi32(coeff0_hi, coeff1_hi);
-
-    b1_lo = _mm256_sub_epi32(coeff0_lo, coeff1_lo);
-    b1_hi = _mm256_sub_epi32(coeff0_hi, coeff1_hi);
-
-    b2_lo = _mm256_add_epi32(coeff2_lo, coeff3_lo);
-    b2_hi = _mm256_add_epi32(coeff2_hi, coeff3_hi);
-
-    b3_lo = _mm256_sub_epi32(coeff2_lo, coeff3_lo);
-    b3_hi = _mm256_sub_epi32(coeff2_hi, coeff3_hi);
-
-    b0_lo = _mm256_srai_epi32(b0_lo, 2);
-    b1_lo = _mm256_srai_epi32(b1_lo, 2);
-    b2_lo = _mm256_srai_epi32(b2_lo, 2);
-    b3_lo = _mm256_srai_epi32(b3_lo, 2);
-
-    b0_hi = _mm256_srai_epi32(b0_hi, 2);
-    b1_hi = _mm256_srai_epi32(b1_hi, 2);
-    b2_hi = _mm256_srai_epi32(b2_hi, 2);
-    b3_hi = _mm256_srai_epi32(b3_hi, 2);
-
-    b0 = _mm256_packs_epi32(b0_lo, b0_hi);
-    b1 = _mm256_packs_epi32(b1_lo, b1_hi);
-    b2 = _mm256_packs_epi32(b2_lo, b2_hi);
-    b3 = _mm256_packs_epi32(b3_lo, b3_hi);
+    const __m256i half_xor23 =
+        _mm256_srai_epi16(_mm256_xor_si256(coeff2, coeff3), 1);
+    const __m256i b2 = _mm256_srai_epi16(
+        _mm256_add_epi16(_mm256_and_si256(coeff2, coeff3), half_xor23), 1);
+    const __m256i b3 = _mm256_srai_epi16(
+        _mm256_sub_epi16(half_xor23, _mm256_andnot_si256(coeff2, coeff3)), 1);
 
     store_tran_low(_mm256_add_epi16(b0, b2), coeff);
     store_tran_low(_mm256_add_epi16(b1, b3), coeff + 256);
@@ -499,48 +470,52 @@ void aom_highbd_hadamard_32x32_avx2(const int16_t *src_diff,
 }
 #endif  // CONFIG_AV1_HIGHBITDEPTH
 
+static inline int hsum_epi32_avx2(__m256i accum) {
+  const __m128i lo = _mm256_castsi256_si128(accum);
+  const __m128i hi = _mm256_extracti128_si256(accum, 1);
+  const __m128i s0 = _mm_add_epi32(lo, hi);
+  const __m128i s1 = _mm_add_epi32(s0, _mm_srli_si128(s0, 8));
+  const __m128i s2 = _mm_add_epi32(s1, _mm_srli_epi64(s1, 32));
+  return _mm_cvtsi128_si32(s2);
+}
+
 int aom_satd_avx2(const tran_low_t *coeff, int length) {
-  __m256i accum = _mm256_setzero_si256();
-  int i;
-
-  for (i = 0; i < length; i += 8, coeff += 8) {
-    const __m256i src_line = _mm256_loadu_si256((const __m256i *)coeff);
-    const __m256i abs = _mm256_abs_epi32(src_line);
-    accum = _mm256_add_epi32(accum, abs);
+  assert(length >= 16 && (length & 15) == 0);
+  __m256i accum0 = _mm256_abs_epi32(_mm256_loadu_si256((const __m256i *)coeff));
+  __m256i accum1 =
+      _mm256_abs_epi32(_mm256_loadu_si256((const __m256i *)(coeff + 8)));
+  for (int i = 16; i != length; i += 16) {
+    accum0 = _mm256_add_epi32(
+        accum0,
+        _mm256_abs_epi32(_mm256_loadu_si256((const __m256i *)(coeff + i))));
+    accum1 = _mm256_add_epi32(
+        accum1,
+        _mm256_abs_epi32(_mm256_loadu_si256((const __m256i *)(coeff + i + 8))));
   }
-
-  {  // 32 bit horizontal add
-    const __m256i a = _mm256_srli_si256(accum, 8);
-    const __m256i b = _mm256_add_epi32(accum, a);
-    const __m256i c = _mm256_srli_epi64(b, 32);
-    const __m256i d = _mm256_add_epi32(b, c);
-    const __m128i accum_128 = _mm_add_epi32(_mm256_castsi256_si128(d),
-                                            _mm256_extractf128_si256(d, 1));
-    return _mm_cvtsi128_si32(accum_128);
-  }
+  return hsum_epi32_avx2(_mm256_add_epi32(accum0, accum1));
 }
 
 int aom_satd_lp_avx2(const int16_t *coeff, int length) {
+  assert(length == 16 || (length >= 32 && (length & 31) == 0));
   const __m256i one = _mm256_set1_epi16(1);
-  __m256i accum = _mm256_setzero_si256();
+  __m256i accum0 = _mm256_madd_epi16(
+      _mm256_abs_epi16(_mm256_loadu_si256((const __m256i *)coeff)), one);
+  if (length == 16) return hsum_epi32_avx2(accum0);
 
-  for (int i = 0; i < length; i += 16) {
-    const __m256i src_line = _mm256_loadu_si256((const __m256i *)coeff);
-    const __m256i abs = _mm256_abs_epi16(src_line);
-    const __m256i sum = _mm256_madd_epi16(abs, one);
-    accum = _mm256_add_epi32(accum, sum);
-    coeff += 16;
+  __m256i accum1 = _mm256_madd_epi16(
+      _mm256_abs_epi16(_mm256_loadu_si256((const __m256i *)(coeff + 16))), one);
+  for (int i = 32; i != length; i += 32) {
+    accum0 = _mm256_add_epi32(
+        accum0,
+        _mm256_madd_epi16(
+            _mm256_abs_epi16(_mm256_loadu_si256((const __m256i *)(coeff + i))),
+            one));
+    accum1 = _mm256_add_epi32(
+        accum1, _mm256_madd_epi16(_mm256_abs_epi16(_mm256_loadu_si256(
+                                      (const __m256i *)(coeff + i + 16))),
+                                  one));
   }
-
-  {  // 32 bit horizontal add
-    const __m256i a = _mm256_srli_si256(accum, 8);
-    const __m256i b = _mm256_add_epi32(accum, a);
-    const __m256i c = _mm256_srli_epi64(b, 32);
-    const __m256i d = _mm256_add_epi32(b, c);
-    const __m128i accum_128 = _mm_add_epi32(_mm256_castsi256_si128(d),
-                                            _mm256_extractf128_si256(d, 1));
-    return _mm_cvtsi128_si32(accum_128);
-  }
+  return hsum_epi32_avx2(_mm256_add_epi32(accum0, accum1));
 }
 
 void aom_avg_8x8_quad_avx2(const uint8_t *s, int p, int x16_idx, int y16_idx,
