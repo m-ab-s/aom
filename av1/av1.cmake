@@ -312,7 +312,6 @@ list(APPEND AOM_AV1_COMMON_INTRIN_SSE4_1
             "${AOM_ROOT}/av1/common/x86/cdef_block_sse4.c"
             "${AOM_ROOT}/av1/common/x86/filterintra_sse4.c"
             "${AOM_ROOT}/av1/common/x86/highbd_inv_txfm_sse4.c"
-            "${AOM_ROOT}/av1/common/x86/intra_edge_sse4.c"
             "${AOM_ROOT}/av1/common/x86/reconinter_sse4.c"
             "${AOM_ROOT}/av1/common/x86/selfguided_sse4.c"
             "${AOM_ROOT}/av1/common/x86/warp_plane_sse4.c")
@@ -569,7 +568,8 @@ if(CONFIG_AV1_HIGHBITDEPTH)
   list(APPEND AOM_AV1_COMMON_INTRIN_SSE4_1
               "${AOM_ROOT}/av1/common/x86/highbd_convolve_2d_sse4.c"
               "${AOM_ROOT}/av1/common/x86/highbd_jnt_convolve_sse4.c"
-              "${AOM_ROOT}/av1/common/x86/highbd_warp_plane_sse4.c")
+              "${AOM_ROOT}/av1/common/x86/highbd_warp_plane_sse4.c"
+              "${AOM_ROOT}/av1/common/x86/intra_edge_sse4.c")
 
   list(APPEND AOM_AV1_COMMON_INTRIN_AVX2
               "${AOM_ROOT}/av1/common/x86/highbd_convolve_2d_avx2.c"

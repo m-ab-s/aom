@@ -729,26 +729,8 @@ static AOM_FORCE_INLINE int intra_edge_filter_strength(int bs0, int bs1,
 }
 
 void av1_filter_intra_edge_c(uint8_t *p, int sz, int strength) {
-  if (!strength) return;
-
-  const int kernel[INTRA_EDGE_FILT][INTRA_EDGE_TAPS] = { { 0, 4, 8, 4, 0 },
-                                                         { 0, 5, 6, 5, 0 },
-                                                         { 2, 4, 4, 4, 2 } };
-  const int filt = strength - 1;
-  uint8_t edge[129];
-
-  memcpy(edge, p, sz * sizeof(*p));
-  for (int i = 1; i < sz; i++) {
-    int s = 0;
-    for (int j = 0; j < INTRA_EDGE_TAPS; j++) {
-      int k = i - 2 + j;
-      k = (k < 0) ? 0 : k;
-      k = (k > sz - 1) ? sz - 1 : k;
-      s += edge[k] * kernel[filt][j];
-    }
-    s = (s + 8) >> 4;
-    p[i] = s;
-  }
+  if (!strength || sz <= 1) return;
+  av1_filter_intra_edge_from_c(p + 1, p + 1, p[0], sz - 1, strength);
 }
 
 static void filter_intra_edge_corner(uint8_t *p_above, uint8_t *p_left) {
@@ -762,25 +744,63 @@ static void filter_intra_edge_corner(uint8_t *p_above, uint8_t *p_left) {
 }
 
 void av1_upsample_intra_edge_c(uint8_t *p, int sz) {
+  av1_upsample_intra_edge_from_c(p, p, p[-1], sz);
+}
+
+void av1_filter_intra_edge_from_c(uint8_t *dst, const uint8_t *src,
+                                  uint8_t corner, int len, int strength) {
+  assert(len >= 0 && len <= 128);
+  assert(strength >= 0 && strength <= INTRA_EDGE_FILT);
+  if (!strength || len == 0) {
+    if (dst != src && len > 0) memcpy(dst, src, (size_t)len);
+    dst[-1] = corner;
+    return;
+  }
+
+  const int kernel[INTRA_EDGE_FILT][INTRA_EDGE_TAPS] = { { 0, 4, 8, 4, 0 },
+                                                         { 0, 5, 6, 5, 0 },
+                                                         { 2, 4, 4, 4, 2 } };
+  const int filt = strength - 1;
+  uint8_t edge[129];
+  const int sz = len + 1;
+
+  edge[0] = corner;
+  memcpy(edge + 1, src, (size_t)len);
+  dst[-1] = corner;
+  for (int i = 1; i < sz; i++) {
+    int s = 0;
+    for (int j = 0; j < INTRA_EDGE_TAPS; j++) {
+      int k = i - 2 + j;
+      k = (k < 0) ? 0 : k;
+      k = (k > sz - 1) ? sz - 1 : k;
+      s += edge[k] * kernel[filt][j];
+    }
+    s = (s + 8) >> 4;
+    dst[i - 1] = s;
+  }
+}
+
+void av1_upsample_intra_edge_from_c(uint8_t *dst, const uint8_t *src,
+                                    uint8_t corner, int sz) {
   // interpolate half-sample positions
-  assert(sz <= MAX_UPSAMPLE_SZ);
+  assert(sz > 0 && sz <= MAX_UPSAMPLE_SZ);
 
   uint8_t in[MAX_UPSAMPLE_SZ + 3];
-  // copy p[-1..(sz-1)] and extend first and last samples
-  in[0] = p[-1];
-  in[1] = p[-1];
+  // copy corner and src[0..(sz-1)] and extend first and last samples
+  in[0] = corner;
+  in[1] = corner;
   for (int i = 0; i < sz; i++) {
-    in[i + 2] = p[i];
+    in[i + 2] = src[i];
   }
-  in[sz + 2] = p[sz - 1];
+  in[sz + 2] = src[sz - 1];
 
   // interpolate half-sample edge positions
-  p[-2] = in[0];
+  dst[-2] = in[0];
   for (int i = 0; i < sz; i++) {
     int s = -in[i] + (9 * in[i + 1]) + (9 * in[i + 2]) - in[i + 3];
     s = clip_pixel((s + 8) >> 4);
-    p[2 * i - 1] = s;
-    p[2 * i] = in[i + 2];
+    dst[2 * i - 1] = s;
+    dst[2 * i] = in[i + 2];
   }
 }
 
@@ -824,6 +844,70 @@ static AOM_FORCE_INLINE void copy_above_row_lbd_128(uint8_t *above_row,
     copy_above_row_lbd_partial(above_row, above_ref, n_copy, 127);
   }
 }
+
+#if HAVE_SSE2
+// On SSE2 builds, *_from RTCD fuses the copy with edge filtering/upsampling,
+// so callers can pass `above_ref` directly when filtering or upsampling runs.
+// Fixed-width helpers avoid exposing larger memcpy branches to callers with
+// smaller stack buffers (GCC Debug -Wstringop-overflow).
+static AOM_FORCE_INLINE const uint8_t *select_above_src_lbd_8(
+    uint8_t *above_row, const uint8_t *above_ref) {
+  (void)above_row;
+  return above_ref;
+}
+
+static AOM_FORCE_INLINE const uint8_t *select_above_src_lbd_16(
+    uint8_t *above_row, const uint8_t *above_ref) {
+  (void)above_row;
+  return above_ref;
+}
+
+static AOM_FORCE_INLINE void filter_intra_edge_from_lbd(uint8_t *dst,
+                                                        const uint8_t *src,
+                                                        uint8_t corner, int len,
+                                                        int strength) {
+  av1_filter_intra_edge_from(dst, src, corner, len, strength);
+}
+
+static AOM_FORCE_INLINE void upsample_intra_edge_from_lbd(uint8_t *dst,
+                                                          const uint8_t *src,
+                                                          uint8_t corner,
+                                                          int sz) {
+  av1_upsample_intra_edge_from(dst, src, corner, sz);
+}
+#else
+static AOM_FORCE_INLINE const uint8_t *select_above_src_lbd_8(
+    uint8_t *above_row, const uint8_t *above_ref) {
+  memcpy(above_row, above_ref, 8);
+  return above_row;
+}
+
+static AOM_FORCE_INLINE const uint8_t *select_above_src_lbd_16(
+    uint8_t *above_row, const uint8_t *above_ref) {
+  memcpy(above_row, above_ref, 16);
+  return above_row;
+}
+
+static AOM_FORCE_INLINE void filter_intra_edge_from_lbd(uint8_t *dst,
+                                                        const uint8_t *src,
+                                                        uint8_t corner, int len,
+                                                        int strength) {
+  assert(dst == src);
+  (void)src;
+  dst[-1] = corner;
+  av1_filter_intra_edge(dst - 1, len + 1, strength);
+}
+
+static AOM_FORCE_INLINE void upsample_intra_edge_from_lbd(uint8_t *dst,
+                                                          const uint8_t *src,
+                                                          uint8_t corner,
+                                                          int sz) {
+  assert(dst == src);
+  (void)src;
+  dst[-1] = corner;
+  av1_upsample_intra_edge(dst, sz);
+}
+#endif  // HAVE_SSE2
 
 static AOM_FORCE_INLINE void fill_intra_edge_lbd_tail(uint8_t *p, uint8_t val,
                                                       int n, int max_n) {
@@ -1220,18 +1304,17 @@ static AOM_NOINLINE void build_dr_z1_8x8_lbd(const MACROBLOCKD *xd,
   const int n_topright_px =
       (xr_clamped > 0 && has_top_right_available(xd, meta)) ? xr_clamped : 0;
 
-  // 16-byte prefix [-16..-1], 32 upsampled edge samples [0..31], 32-byte tail
-  // [32..63] (fits av1_upsample_intra_edge_sse4_1's p[-2..61] writes at sz=16).
-  DECLARE_ALIGNED(16, uint8_t, above_data[16 + 32 + 32]);
+  // 16-byte prefix [-16..-1], 32 upsampled edge samples [0..31], 16-byte tail
+  // [32..47] (fits av1_upsample_intra_edge[_from]'s dst[-2..30] writes at
+  // sz=16 and av1_dr_prediction_z1's above[0..44] SIMD over-reads).
+  DECLARE_ALIGNED(16, uint8_t, above_data[16 + 32 + 16]);
   uint8_t *const above_row = above_data + 16;
   memset(above_data, 0, 16);
-  memset(above_row + 16, 0, 48);
+  memset(above_row + 16, 0, 32);
   int upsample_above = 0;
 
   assert(n_topright_px >= 0 && n_topright_px <= 8);
-  if (n_topright_px == 8) {
-    memcpy(above_row, above_ref, 16);
-  } else {
+  if (n_topright_px < 8) {
     memcpy(above_row, above_ref, 8);
     if (n_topright_px > 0) {
       memcpy(above_row + 8, above_ref + 8, (size_t)n_topright_px);
@@ -1239,21 +1322,30 @@ static AOM_NOINLINE void build_dr_z1_8x8_lbd(const MACROBLOCKD *xd,
     memset(above_row + 8 + n_topright_px, above_ref[7 + n_topright_px],
            (size_t)(8 - n_topright_px));
   }
-  if (!disable_edge_filter) {
-    above_row[-1] = n_left_nonzero ? above_ref[-1] : above_ref[0];
+  if (disable_edge_filter) {
+    if (n_topright_px == 8) memcpy(above_row, above_ref, 16);
+  } else {
     const int d = 90 - p_angle;
     const int type =
         (d < 40 || d >= 48) ? get_intra_edge_filter_type(xd, plane) : 0;
-    if (type == 0) {
-      if (d < 40) {
-        upsample_above = 1;
-        av1_upsample_intra_edge(above_row, 16);
-      } else {
-        av1_filter_intra_edge(above_row - 1, 17, 1);
-      }
-    } else {
-      const int s = (d >= 20) + (d >= 48);
-      if (s) av1_filter_intra_edge(above_row - 1, 17, s);
+    const int strength = (type == 0) ? (d >= 40) : ((d >= 20) + (d >= 48));
+    upsample_above = (type == 0 && d < 40);
+    if (upsample_above) {
+      const uint8_t corner = n_left_nonzero ? above_ref[-1] : above_ref[0];
+      const uint8_t *const src =
+          (n_topright_px == 8) ? select_above_src_lbd_16(above_row, above_ref)
+                               : above_row;
+      upsample_intra_edge_from_lbd(above_row, src, corner, 16);
+    } else if (strength) {
+      const uint8_t corner = n_left_nonzero ? above_ref[-1] : above_ref[0];
+      const uint8_t *const src =
+          (n_topright_px == 8) ? select_above_src_lbd_16(above_row, above_ref)
+                               : above_row;
+      filter_intra_edge_from_lbd(above_row, src, corner, 16, strength);
+    } else if (n_topright_px == 8) {
+      // av1_dr_prediction_z1 only reads indices >= 0, so above_row[-1] is
+      // unused when neither upsampling nor filtering runs.
+      memcpy(above_row, above_ref, 16);
     }
   }
   av1_dr_prediction_z1(dst, dst_stride, 8, 8, above_row, NULL, upsample_above,
@@ -1274,7 +1366,7 @@ static AOM_NOINLINE void build_dr_z2_8x8_lbd(const MACROBLOCKD *xd,
   const uint8_t *const left_ref = ref - 1;
   // 16-byte prefix [-16..-1], 8 edge samples, 24-byte tail [8..31] (exact fit
   // for av1_dr_prediction_z2's left[-2..31] / above[-2..31] SIMD over-reads
-  // and av1_upsample_intra_edge_sse4_1's p[-2..29] writes at sz=8).
+  // and av1_upsample_intra_edge[_from]'s dst[-2..14] writes at sz=8).
   DECLARE_ALIGNED(16, uint8_t, left_data[16 + 8 + 24]);
   DECLARE_ALIGNED(16, uint8_t, above_data[16 + 8 + 24]);
   uint8_t *const above_row = above_data + 16;
@@ -1288,34 +1380,37 @@ static AOM_NOINLINE void build_dr_z2_8x8_lbd(const MACROBLOCKD *xd,
   int upsample_above = 0;
   int upsample_left = 0;
   gather_left_col_pow2_lbd(left_col, left_ref, ref_stride, 8);
-  memcpy(above_row, above_ref, 8);
-  above_row[-1] = tl;
-  left_col[-1] = tl;
   if (!disable_edge_filter) {
     const int da = p_angle - 90;
     const int dl = 180 - p_angle;
     const int type = ((da < 40 || da >= 48) || (dl < 40 || dl >= 48))
                          ? get_intra_edge_filter_type(xd, plane)
                          : 0;
-    if (type == 0) {
-      if (da >= 40) {
-        av1_filter_intra_edge(above_row - 1, 9, 1);
-      } else {
-        upsample_above = 1;
-        av1_upsample_intra_edge(above_row, 8);
-      }
-      if (dl >= 40) {
-        av1_filter_intra_edge(left_col - 1, 9, 1);
-      } else {
-        upsample_left = 1;
-        av1_upsample_intra_edge(left_col, 8);
-      }
+    const int sa = (type == 0) ? (da >= 40) : ((da >= 20) + (da >= 48));
+    const int sl = (type == 0) ? (dl >= 40) : ((dl >= 20) + (dl >= 48));
+    upsample_above = (type == 0 && da < 40);
+    upsample_left = (type == 0 && dl < 40);
+    if (upsample_above) {
+      upsample_intra_edge_from_lbd(
+          above_row, select_above_src_lbd_8(above_row, above_ref), tl, 8);
+    } else if (sa) {
+      filter_intra_edge_from_lbd(
+          above_row, select_above_src_lbd_8(above_row, above_ref), tl, 8, sa);
     } else {
-      const int sa = (da >= 20) + (da >= 48);
-      if (sa) av1_filter_intra_edge(above_row - 1, 9, sa);
-      const int sl = (dl >= 20) + (dl >= 48);
-      if (sl) av1_filter_intra_edge(left_col - 1, 9, sl);
+      memcpy(above_row, above_ref, 8);
+      above_row[-1] = tl;
     }
+    if (upsample_left) {
+      upsample_intra_edge_from_lbd(left_col, left_col, tl, 8);
+    } else if (sl) {
+      filter_intra_edge_from_lbd(left_col, left_col, tl, 8, sl);
+    } else {
+      left_col[-1] = tl;
+    }
+  } else {
+    memcpy(above_row, above_ref, 8);
+    above_row[-1] = tl;
+    left_col[-1] = tl;
   }
   av1_dr_prediction_z2(
       dst, dst_stride, 8, 8, above_row, left_col, upsample_above, upsample_left,
@@ -1339,12 +1434,13 @@ static AOM_NOINLINE void build_dr_z3_8x8_lbd(const MACROBLOCKD *xd,
   const int n_bottomleft_px =
       (yd_clamped > 0 && has_bottom_left_available(xd, meta)) ? yd_clamped : 0;
 
-  // 16-byte prefix [-16..-1], 32 upsampled edge samples [0..31], 32-byte tail
-  // [32..63] (fits av1_upsample_intra_edge_sse4_1's p[-2..61] writes at sz=16).
-  DECLARE_ALIGNED(16, uint8_t, left_data[16 + 32 + 32]);
+  // 16-byte prefix [-16..-1], 32 upsampled edge samples [0..31], 16-byte tail
+  // [32..47] (fits av1_upsample_intra_edge[_from]'s dst[-2..30] writes at
+  // sz=16 and av1_dr_prediction_z3's left[0..44] SIMD over-reads).
+  DECLARE_ALIGNED(16, uint8_t, left_data[16 + 32 + 16]);
   uint8_t *const left_col = left_data + 16;
   memset(left_data, 0, 16);
-  memset(left_col + 16, 0, 48);
+  memset(left_col + 16, 0, 32);
   int upsample_left = 0;
 
   assert(n_bottomleft_px >= 0 && n_bottomleft_px <= 8);
@@ -1361,20 +1457,19 @@ static AOM_NOINLINE void build_dr_z3_8x8_lbd(const MACROBLOCKD *xd,
            (size_t)(8 - n_bottomleft_px));
   }
   if (!disable_edge_filter) {
-    left_col[-1] = n_top_nonzero ? above_ref[-1] : left_ref[0];
     const int d = p_angle - 180;
     const int type =
         (d < 40 || d >= 48) ? get_intra_edge_filter_type(xd, plane) : 0;
-    if (type == 0) {
-      if (d < 40) {
-        upsample_left = 1;
-        av1_upsample_intra_edge(left_col, 16);
-      } else {
-        av1_filter_intra_edge(left_col - 1, 17, 1);
-      }
-    } else {
-      const int s = (d >= 20) + (d >= 48);
-      if (s) av1_filter_intra_edge(left_col - 1, 17, s);
+    const int strength = (type == 0) ? (d >= 40) : ((d >= 20) + (d >= 48));
+    upsample_left = (type == 0 && d < 40);
+    // av1_dr_prediction_z3 only reads indices >= 0, so left_col[-1] is unused
+    // when neither upsampling nor filtering runs.
+    if (upsample_left) {
+      const uint8_t corner = n_top_nonzero ? above_ref[-1] : left_ref[0];
+      upsample_intra_edge_from_lbd(left_col, left_col, corner, 16);
+    } else if (strength) {
+      const uint8_t corner = n_top_nonzero ? above_ref[-1] : left_ref[0];
+      filter_intra_edge_from_lbd(left_col, left_col, corner, 16, strength);
     }
   }
   av1_dr_prediction_z3(dst, dst_stride, 8, 8, NULL, left_col, upsample_left, 1,
@@ -1545,29 +1640,33 @@ static AOM_NOINLINE void build_directional_and_filter_intra_predictors(
       const int strength = intra_edge_filter_strength(
           txwpx, txhpx, p_angle - 90, intra_edge_filter_type);
       if (strength) {
-        const int n_px = n_top_px + 1 + (need_right ? txhpx : 0);
-        av1_filter_intra_edge(above_row - 1, n_px, strength);
+        const int len = n_top_px + (need_right ? txhpx : 0);
+        filter_intra_edge_from_lbd(above_row, above_row, above_row[-1], len,
+                                   strength);
       }
     }
     if (need_left && n_left_px > 0) {
       const int strength = intra_edge_filter_strength(
           txhpx, txwpx, p_angle - 180, intra_edge_filter_type);
       if (strength) {
-        const int n_px = n_left_px + 1 + (need_bottom ? txwpx : 0);
-        av1_filter_intra_edge(left_col - 1, n_px, strength);
+        const int len = n_left_px + (need_bottom ? txwpx : 0);
+        filter_intra_edge_from_lbd(left_col, left_col, left_col[-1], len,
+                                   strength);
       }
     }
     upsample_above =
         need_above && av1_use_intra_edge_upsample(txwpx, txhpx, p_angle - 90,
                                                   intra_edge_filter_type);
     if (upsample_above) {
-      av1_upsample_intra_edge(above_row, txwpx + (need_right ? txhpx : 0));
+      upsample_intra_edge_from_lbd(above_row, above_row, above_row[-1],
+                                   txwpx + (need_right ? txhpx : 0));
     }
     upsample_left =
         need_left && av1_use_intra_edge_upsample(txhpx, txwpx, p_angle - 180,
                                                  intra_edge_filter_type);
     if (upsample_left) {
-      av1_upsample_intra_edge(left_col, txhpx + (need_bottom ? txwpx : 0));
+      upsample_intra_edge_from_lbd(left_col, left_col, left_col[-1],
+                                   txhpx + (need_bottom ? txwpx : 0));
     }
   }
   if (p_angle < 90) {
