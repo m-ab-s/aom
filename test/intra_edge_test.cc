@@ -192,7 +192,30 @@ TEST_P(FilterEdgeTest8B, AllSizes) {
           edge_ref_data_[i] = pix;
           edge_tst_data_[i] = pix;
         }
+#if HAVE_SSE4_1
+        const uint8_t pre_filter_last = edge_tst_data_[kOffset + sz - 1];
+#endif  // HAVE_SSE4_1
         Common();
+#if HAVE_SSE4_1
+        if (params_.tst_func == av1_filter_intra_edge_sse4_1) {
+          for (int i = 0; i < kOffset; ++i) {
+            ASSERT_EQ(edge_ref_data_[i], edge_tst_data_[i]);
+          }
+          if (strength == 0 || size_ <= 1) {
+            for (int i = size_; i < kBufSize - kOffset; ++i) {
+              ASSERT_EQ(edge_ref_[i], edge_tst_[i]);
+            }
+          } else {
+            ASSERT_LE(size_ + 16, kBufSize - kOffset);
+            for (int i = size_; i < size_ + 16; ++i) {
+              ASSERT_EQ(pre_filter_last, edge_tst_[i]);
+            }
+            for (int i = size_ + 16; i < kBufSize - kOffset; ++i) {
+              ASSERT_EQ(edge_ref_[i], edge_tst_[i]);
+            }
+          }
+        }
+#endif  // HAVE_SSE4_1
 #if HAVE_NEON
         if (params_.tst_func == av1_filter_intra_edge_neon) {
           for (int i = 0; i < kOffset; ++i) {
