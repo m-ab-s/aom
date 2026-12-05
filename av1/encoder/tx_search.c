@@ -21,6 +21,7 @@
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_ports/mem.h"
 #include "av1/common/cfl.h"
+#include "av1/common/common_data.h"
 #include "av1/common/reconintra.h"
 #include "av1/encoder/block.h"
 #include "av1/encoder/hybrid_fwd_txfm.h"
@@ -4030,6 +4031,93 @@ int av1_txfm_uvrd(const AV1_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
   }
 
   return is_cost_valid;
+}
+
+int av1_txfm_uvrd_with_header(const AV1_COMP *const cpi, MACROBLOCK *x,
+                              RD_STATS *rd_stats, BLOCK_SIZE bsize,
+                              int64_t ref_best_rd, int header_rate) {
+  av1_init_rd_stats(rd_stats);
+  if (ref_best_rd < 0) return 0;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  if (!xd->is_chroma_ref) return 1;
+
+  assert(!is_inter_block(xd->mi[0]));
+  assert(header_rate >= 0);
+  const struct macroblockd_plane *const pd = &xd->plane[AOM_PLANE_U];
+  const BLOCK_SIZE plane_bsize =
+      get_plane_block_size(bsize, pd->subsampling_x, pd->subsampling_y);
+  const TX_SIZE uv_tx_size = av1_get_tx_size(AOM_PLANE_U, xd);
+  int num_tx_blks = 1;
+  int64_t u_ref_best_rd = INT64_MAX;
+  if (ref_best_rd < INT64_MAX) {
+    num_tx_blks =
+        CEIL_POWER_OF_TWO(max_block_wide(xd, plane_bsize, AOM_PLANE_U),
+                          tx_size_wide_unit_log2[uv_tx_size]) *
+        CEIL_POWER_OF_TWO(max_block_high(xd, plane_bsize, AOM_PLANE_U),
+                          tx_size_high_unit_log2[uv_tx_size]);
+    // Multi-TU rounding slack: the sum of N rounded per-TU RD costs plus the
+    // floored header RD ((header_rate * rm) >> AV1_PROB_COST_SHIFT) can exceed
+    // merged RDCOST(rm, sum_rate + header_rate, dist) by up to (N >> 1) + 1
+    // for U alone or N + 1 across U+V.
+    const int64_t header_rd_floor =
+        (((int64_t)header_rate * x->rdmult) >> AV1_PROB_COST_SHIFT);
+    const int64_t u_slack = (num_tx_blks <= 1) ? 0 : (num_tx_blks >> 1) + 1;
+    const int64_t u_reduction = AOMMAX(0, header_rd_floor - u_slack);
+    u_ref_best_rd = ref_best_rd - u_reduction;
+    if (u_ref_best_rd < 0) {
+      av1_invalid_rd_stats(rd_stats);
+      return 0;
+    }
+  }
+
+  RD_STATS u_rd_stats;
+  av1_txfm_rd_in_plane(x, cpi, &u_rd_stats, u_ref_best_rd, 0, AOM_PLANE_U,
+                       plane_bsize, uv_tx_size, FTXS_NONE);
+  if (u_rd_stats.rate == INT_MAX) {
+    av1_invalid_rd_stats(rd_stats);
+    return 0;
+  }
+  av1_merge_rd_stats(rd_stats, &u_rd_stats);
+
+  int64_t v_ref_best_rd = INT64_MAX;
+  if (ref_best_rd < INT64_MAX) {
+    const int64_t u_total_rate = (int64_t)u_rd_stats.rate + header_rate;
+    const int64_t u_header_rd =
+        RDCOST(x->rdmult, u_total_rate, u_rd_stats.dist);
+    if (u_header_rd > ref_best_rd) {
+      av1_invalid_rd_stats(rd_stats);
+      return 0;
+    }
+    const int64_t u_header_rd_floor =
+        ((u_total_rate * x->rdmult) >> AV1_PROB_COST_SHIFT) +
+        RDCOST(0, 0, u_rd_stats.dist);
+    const int64_t v_slack = (num_tx_blks <= 1) ? 0 : num_tx_blks + 1;
+    const int64_t v_reduction = AOMMAX(0, u_header_rd_floor - v_slack);
+    v_ref_best_rd = ref_best_rd - v_reduction;
+    if (v_ref_best_rd < 0) {
+      av1_invalid_rd_stats(rd_stats);
+      return 0;
+    }
+  }
+
+  RD_STATS v_rd_stats;
+  av1_txfm_rd_in_plane(x, cpi, &v_rd_stats, v_ref_best_rd, 0, AOM_PLANE_V,
+                       plane_bsize, uv_tx_size, FTXS_NONE);
+  if (v_rd_stats.rate == INT_MAX) {
+    av1_invalid_rd_stats(rd_stats);
+    return 0;
+  }
+  av1_merge_rd_stats(rd_stats, &v_rd_stats);
+
+  if (ref_best_rd < INT64_MAX) {
+    const int64_t total_header_rd = RDCOST(
+        x->rdmult, (int64_t)rd_stats->rate + header_rate, rd_stats->dist);
+    if (total_header_rd > ref_best_rd) {
+      av1_invalid_rd_stats(rd_stats);
+      return 0;
+    }
+  }
+  return 1;
 }
 
 #if !CONFIG_REALTIME_ONLY

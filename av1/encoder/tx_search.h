@@ -140,6 +140,29 @@ void av1_pick_uniform_tx_size_type_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
 int av1_txfm_uvrd(const AV1_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
                   BLOCK_SIZE bsize, int64_t ref_best_rd);
 
+/*!\brief Intra chroma transform/RD search with header-rate-aware early exit.
+ *
+ * Intra-only variant of av1_txfm_uvrd() that assumes the chroma prediction
+ * buffer is already populated and requires non-negative \p header_rate.
+ *
+ * \ingroup transform_search
+ * \param[in]    cpi         Top-level encoder structure.
+ * \param[in,out] x          Pointer to structure holding the data for the
+ *                           current encoding macroblock.
+ * \param[out]   rd_stats    Accumulated U+V transform RD statistics.
+ * \param[in]    bsize       Luma partition block size.
+ * \param[in]    ref_best_rd Best RD cost threshold for early exit (including
+ *                           \p header_rate).
+ * \param[in]    header_rate Known non-negative chroma mode/header bit cost
+ *                           before transforms.
+ * \return       Returns 1 if \p ref_best_rd >= 0 and (!x->e_mbd.is_chroma_ref
+ *               or total chroma RD including \p header_rate is finite and
+ *               at most \p ref_best_rd); 0 otherwise.
+ */
+int av1_txfm_uvrd_with_header(const AV1_COMP *const cpi, MACROBLOCK *x,
+                              RD_STATS *rd_stats, BLOCK_SIZE bsize,
+                              int64_t ref_best_rd, int header_rate);
+
 /*!\brief Transform type search with fixed transform size.
  *
  * \ingroup transform_search

@@ -29,6 +29,10 @@
 #include "av1/encoder/speed_features.h"
 #include "av1/encoder/tx_search.h"
 
+// Filter intra is only allowed for blocks with width <= 32 and height <= 32,
+// i.e. at most (32 / 4) * (32 / 4) = 64 4x4 transform blocks.
+#define FILTER_INTRA_MAX_TX_TYPE_MAP_SIZE 64
+
 // Even though there are 7 delta angles, this macro is set to 9 to facilitate
 // the rd threshold check to prune -3 and 3 delta angles.
 #define SIZE_OF_ANGLE_DELTA_RD_COST_ARRAY (2 * MAX_ANGLE_DELTA + 3)
@@ -173,8 +177,11 @@ static void compute_avg_log_variance(const AV1_COMP *const cpi, MACROBLOCK *x,
 
 // Returns a factor to be applied to the RD value based on how well the
 // reconstructed block variance matches the source variance.
-static double intra_rd_variance_factor(const AV1_COMP *cpi, MACROBLOCK *x,
-                                       BLOCK_SIZE bs) {
+// Marked AOM_NOINLINE because ALLINTRA variance adjustment is unused in
+// non-ALLINTRA modes.
+static AOM_NOINLINE double intra_rd_variance_factor(const AV1_COMP *cpi,
+                                                    MACROBLOCK *x,
+                                                    BLOCK_SIZE bs) {
   double threshold = INTRA_RD_VAR_THRESH(cpi->oxcf.speed);
   // For non-positive threshold values, the comparison of source and
   // reconstructed variances with threshold evaluates to false
@@ -211,6 +218,35 @@ static double intra_rd_variance_factor(const AV1_COMP *cpi, MACROBLOCK *x,
 
   return variance_rd_factor;
 }
+
+// Marked AOM_NOINLINE so multi-winner callers share one expansion of
+// store_winner_mode_stats() without bloating the hot intra mode loops.
+static AOM_NOINLINE void store_intra_winner_mode_stats(
+    const AV1_COMP *cpi, MACROBLOCK *x, const MB_MODE_INFO *mbmi,
+    BLOCK_SIZE bsize, int64_t this_rd, int multi_winner_mode_type) {
+  store_winner_mode_stats(cpi, x, mbmi, NULL, NULL, NULL, 0, NULL, bsize,
+                          this_rd, multi_winner_mode_type,
+                          /*txfm_search_done=*/1);
+}
+
+static inline int get_min_tx_size_cost(const MACROBLOCK *x, BLOCK_SIZE bsize) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const MB_MODE_INFO *const mbmi = xd->mi[0];
+  if (xd->lossless[mbmi->segment_id] ||
+      x->txfm_search_params.tx_mode_search_type != TX_MODE_SELECT ||
+      x->txfm_search_params.tx_size_search_method == USE_LARGESTALL ||
+      !block_signals_txsize(bsize)) {
+    return 0;
+  }
+  TX_SIZE tx_size = max_txsize_rect_lookup[bsize];
+  int min_cost = tx_size_cost(x, bsize, tx_size);
+  for (int depth = 1; depth <= MAX_TX_DEPTH && tx_size != TX_4X4; ++depth) {
+    tx_size = sub_tx_size_map[tx_size];
+    const int cand_cost = tx_size_cost(x, bsize, tx_size);
+    if (cand_cost < min_cost) min_cost = cand_cost;
+  }
+  return min_cost;
+}
 /*!\endcond */
 
 /*!\brief Search for the best filter_intra mode when coding intra frame.
@@ -218,7 +254,7 @@ static double intra_rd_variance_factor(const AV1_COMP *cpi, MACROBLOCK *x,
  * \ingroup intra_mode_search
  * \callergraph
  * This function loops through all filter_intra modes to find the best one.
- * Outlined with AOM_NOINLINE to keep the filter-intra loop out of hot callers.
+ * Marked AOM_NOINLINE to keep the filter-intra loop out of hot callers.
  *
  * \return Returns 1 if a new filter_intra mode is selected; 0 otherwise.
  */
@@ -246,15 +282,47 @@ static AOM_NOINLINE int rd_pick_filter_intra_sby(
       !x->mb_mode_cache->filter_intra_mode_info.use_filter_intra)
     return 0;
 
+  // Require MULTI_WINNER_MODE_OFF so winner-mode stats still see all evaluated
+  // modes; ALLINTRA is safe because intra_rd_variance_factor() >= 1.0.
+  const bool multi_winner_off =
+      cpi->sf.winner_mode_sf.multi_winner_mode_type == MULTI_WINNER_MODE_OFF;
+  const bool check_fi_header_bound = multi_winner_off && *best_rd < INT64_MAX;
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  int fi_base_cost = 0;
+  int min_tx_size_cost = 0;
+  uint8_t candidate_mode_mask = 0;
+  assert(best_mode_so_far < INTRA_MODES);
+  const uint8_t derived_fi_mask =
+      (cpi->sf.intra_sf.prune_filter_intra_level == 1)
+          ? av1_derived_filter_intra_mode_used_flag[best_mode_so_far]
+          : 0xff;
+  if (check_fi_header_bound) {
+    mbmi->filter_intra_mode_info.filter_intra_mode = FILTER_DC_PRED;
+    fi_base_cost = intra_mode_info_cost_y(cpi, x, mbmi, bsize, mode_cost, 0) -
+                   mode_costs->filter_intra_mode_cost[FILTER_DC_PRED];
+    min_tx_size_cost = get_min_tx_size_cost(x, bsize);
+  }
+  for (mode = 0; mode < FILTER_INTRA_MODES; ++mode) {
+    if (!(derived_fi_mask & (1 << mode))) continue;
+    if (x->use_mb_mode_cache &&
+        mode != x->mb_mode_cache->filter_intra_mode_info.filter_intra_mode)
+      continue;
+    if (check_fi_header_bound &&
+        RDCOST(x->rdmult,
+               fi_base_cost + min_tx_size_cost +
+                   mode_costs->filter_intra_mode_cost[mode],
+               0) >= *best_rd)
+      continue;
+    candidate_mode_mask |= (uint8_t)(1 << mode);
+  }
+  if (!candidate_mode_mask) return 0;
+
   for (mode = 0; mode < FILTER_INTRA_MODES; ++mode) {
     int64_t this_rd;
     RD_STATS tokenonly_rd_stats;
     mbmi->filter_intra_mode_info.filter_intra_mode = mode;
 
-    if ((cpi->sf.intra_sf.prune_filter_intra_level == 1) &&
-        !(av1_derived_filter_intra_mode_used_flag[best_mode_so_far] &
-          (1 << mode)))
-      continue;
+    if (!(derived_fi_mask & (1 << mode))) continue;
 
     // Skip the evaluation of modes that do not match with the winner mode in
     // x->mb_mode_cache.
@@ -262,15 +330,29 @@ static AOM_NOINLINE int rd_pick_filter_intra_sby(
         mode != x->mb_mode_cache->filter_intra_mode_info.filter_intra_mode)
       continue;
 
+    if (!(candidate_mode_mask >> mode)) break;
+
+    // Run model_intra_yrd_and_prune() while later candidates remain in
+    // candidate_mode_mask so *best_model_rd updates stay bit-exact.
     if (model_intra_yrd_and_prune(cpi, x, bsize, best_model_rd)) {
       continue;
+    }
+    int fi_mode_info_cost = 0;
+    if (check_fi_header_bound) {
+      fi_mode_info_cost =
+          fi_base_cost + mode_costs->filter_intra_mode_cost[mode];
+      if (RDCOST(x->rdmult, fi_mode_info_cost + min_tx_size_cost, 0) >=
+          *best_rd)
+        continue;
     }
     av1_pick_uniform_tx_size_type_yrd(cpi, x, &tokenonly_rd_stats, bsize,
                                       *best_rd);
     if (tokenonly_rd_stats.rate == INT_MAX) continue;
     const int this_rate =
         tokenonly_rd_stats.rate +
-        intra_mode_info_cost_y(cpi, x, mbmi, bsize, mode_cost, 0);
+        (check_fi_header_bound
+             ? fi_mode_info_cost
+             : intra_mode_info_cost_y(cpi, x, mbmi, bsize, mode_cost, 0));
     this_rd = RDCOST(x->rdmult, this_rate, tokenonly_rd_stats.dist);
 
     // Visual quality adjustment based on recon vs source variance.
@@ -280,10 +362,11 @@ static AOM_NOINLINE int rd_pick_filter_intra_sby(
     }
 
     // Collect mode stats for multiwinner mode processing
-    const int txfm_search_done = 1;
-    store_winner_mode_stats(
-        cpi, x, mbmi, NULL, NULL, NULL, 0, NULL, bsize, this_rd,
-        cpi->sf.winner_mode_sf.multi_winner_mode_type, txfm_search_done);
+    if (!multi_winner_off) {
+      store_intra_winner_mode_stats(
+          cpi, x, mbmi, bsize, this_rd,
+          cpi->sf.winner_mode_sf.multi_winner_mode_type);
+    }
     if (this_rd < *best_rd) {
       *best_rd = this_rd;
       best_tx_size = mbmi->tx_size;
@@ -483,29 +566,36 @@ static inline int prune_intra_y_mode(int64_t this_model_rd,
   }
   if (this_model_rd > top_intra_model_rd[model_rd_index_for_pruning]) return 1;
 
-  if (this_model_rd != INT64_MAX && *best_model_rd != INT64_MAX &&
+  if (this_model_rd != INT64_MAX && *best_model_rd < (INT64_MAX >> 1) &&
       this_model_rd > *best_model_rd + (*best_model_rd >> 1))
     return 1;
   if (this_model_rd < *best_model_rd) *best_model_rd = this_model_rd;
   return 0;
 }
 
-// Run RD calculation with given chroma intra prediction angle., and return
-// the RD cost. Update the best mode info. if the RD cost is the best so far.
+// Run RD calculation with given chroma intra prediction angle and known chroma
+// mode+angle bit cost (`uv_cost`), returning the RD cost and updating
+// `*best_rd` if improved. When `exact_header_gating` is true, use
+// av1_txfm_uvrd_with_header() for header-aware early exit.
 static int64_t pick_intra_angle_routine_sbuv(
-    const AV1_COMP *const cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
-    int rate_overhead, int64_t best_rd_in, int *rate, RD_STATS *rd_stats,
-    int *best_angle_delta, int64_t *best_rd) {
+    const AV1_COMP *const cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int uv_cost,
+    int64_t best_rd_in, int *rate, RD_STATS *rd_stats, int *best_angle_delta,
+    int64_t *best_rd, bool exact_header_gating) {
   MB_MODE_INFO *mbmi = x->e_mbd.mi[0];
   assert(!is_inter_block(mbmi));
   int this_rate;
   int64_t this_rd;
   RD_STATS tokenonly_rd_stats;
 
-  if (!av1_txfm_uvrd(cpi, x, &tokenonly_rd_stats, bsize, best_rd_in))
-    return INT64_MAX;
-  this_rate = tokenonly_rd_stats.rate +
-              intra_mode_info_cost_uv(cpi, x, mbmi, bsize, rate_overhead);
+  if (exact_header_gating) {
+    if (!av1_txfm_uvrd_with_header(cpi, x, &tokenonly_rd_stats, bsize,
+                                   best_rd_in, uv_cost))
+      return INT64_MAX;
+  } else {
+    if (!av1_txfm_uvrd(cpi, x, &tokenonly_rd_stats, bsize, best_rd_in))
+      return INT64_MAX;
+  }
+  this_rate = tokenonly_rd_stats.rate + uv_cost;
   this_rd = RDCOST(x->rdmult, this_rate, tokenonly_rd_stats.dist);
   if (this_rd < *best_rd) {
     *best_rd = this_rd;
@@ -536,6 +626,10 @@ static int rd_pick_intra_angle_sbuv(const AV1_COMP *const cpi, MACROBLOCK *x,
   assert(!is_inter_block(mbmi));
   int i, angle_delta, best_angle_delta = 0;
   int64_t this_rd, best_rd_in, rd_cost[2 * (MAX_ANGLE_DELTA + 2)];
+  const PREDICTION_MODE intra_mode = get_uv_mode(mbmi->uv_mode);
+  assert(intra_mode >= V_PRED && intra_mode <= D67_PRED);
+  const int *const angle_costs =
+      x->mode_costs.angle_delta_cost[intra_mode - V_PRED];
 
   rd_stats->rate = INT_MAX;
   rd_stats->skip_txfm = 0;
@@ -547,10 +641,19 @@ static int rd_pick_intra_angle_sbuv(const AV1_COMP *const cpi, MACROBLOCK *x,
       best_rd_in = (best_rd == INT64_MAX)
                        ? INT64_MAX
                        : (best_rd + (best_rd >> ((angle_delta == 0) ? 3 : 5)));
-      mbmi->angle_delta[PLANE_TYPE_UV] = (1 - 2 * i) * angle_delta;
-      this_rd = pick_intra_angle_routine_sbuv(cpi, x, bsize, rate_overhead,
-                                              best_rd_in, rate, rd_stats,
-                                              &best_angle_delta, &best_rd);
+      const int cur_delta = (1 - 2 * i) * angle_delta;
+      mbmi->angle_delta[PLANE_TYPE_UV] = cur_delta;
+      const int uv_cost =
+          rate_overhead + angle_costs[cur_delta + MAX_ANGLE_DELTA];
+      if (angle_delta != 0 && best_rd_in < INT64_MAX &&
+          RDCOST(x->rdmult, uv_cost, 0) > best_rd_in) {
+        continue;
+      }
+      // Keep angle_delta == 0 on av1_txfm_uvrd() because an INT64_MAX return
+      // immediately aborts the angle search.
+      this_rd = pick_intra_angle_routine_sbuv(
+          cpi, x, bsize, uv_cost, best_rd_in, rate, rd_stats, &best_angle_delta,
+          &best_rd, /*exact_header_gating=*/angle_delta != 0);
       rd_cost[2 * angle_delta + i] = this_rd;
       if (angle_delta == 0) {
         if (this_rd == INT64_MAX) return 0;
@@ -570,10 +673,14 @@ static int rd_pick_intra_angle_sbuv(const AV1_COMP *const cpi, MACROBLOCK *x,
           rd_cost[2 * (angle_delta - 1) + i] > rd_thresh)
         skip_search = 1;
       if (!skip_search) {
-        mbmi->angle_delta[PLANE_TYPE_UV] = (1 - 2 * i) * angle_delta;
-        pick_intra_angle_routine_sbuv(cpi, x, bsize, rate_overhead, best_rd,
-                                      rate, rd_stats, &best_angle_delta,
-                                      &best_rd);
+        const int cur_delta = (1 - 2 * i) * angle_delta;
+        mbmi->angle_delta[PLANE_TYPE_UV] = cur_delta;
+        const int uv_cost =
+            rate_overhead + angle_costs[cur_delta + MAX_ANGLE_DELTA];
+        if (RDCOST(x->rdmult, uv_cost, 0) >= best_rd) continue;
+        pick_intra_angle_routine_sbuv(cpi, x, bsize, uv_cost, best_rd, rate,
+                                      rd_stats, &best_angle_delta, &best_rd,
+                                      /*exact_header_gating=*/true);
       }
     }
   }
@@ -721,11 +828,13 @@ static inline void set_invalid_cfl_parameters(uint8_t *best_cfl_alpha_idx,
   *best_cfl_alpha_signs = 0;
 }
 
-static void cfl_eval_plane_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
-                              int plane, TX_SIZE tx_size,
-                              BLOCK_SIZE plane_bsize, int cfl_idx,
-                              RD_STATS *rd_stats) {
-  MB_MODE_INFO *const mbmi = x->e_mbd.mi[0];
+/*!\cond */
+static void cfl_compute_rd_full(const AV1_COMP *const cpi, MACROBLOCK *x,
+                                int plane, TX_SIZE tx_size,
+                                BLOCK_SIZE plane_bsize, int cfl_idx,
+                                int64_t ref_best_rd, RD_STATS *rd_stats) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
   const int cfl_plane = get_cfl_pred_type(plane);
   CFL_SIGN_TYPE cfl_sign;
   int cfl_alpha;
@@ -736,57 +845,216 @@ static void cfl_eval_plane_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
       PLANE_SIGN_TO_JOINT_SIGN(cfl_plane, cfl_sign, CFL_SIGN_NEG);
   mbmi->cfl_alpha_idx = (cfl_alpha << CFL_ALPHABET_SIZE_LOG2) + cfl_alpha;
   av1_init_rd_stats(rd_stats);
-  av1_txfm_rd_in_plane(x, cpi, rd_stats, INT64_MAX, 0, plane, plane_bsize,
+  av1_txfm_rd_in_plane(x, cpi, rd_stats, ref_best_rd, 0, plane, plane_bsize,
                        tx_size, FTXS_NONE);
+  av1_rd_cost_update(x->rdmult, rd_stats);
   mbmi->cfl_alpha_signs = orig_cfl_alpha_signs;
   mbmi->cfl_alpha_idx = orig_cfl_alpha_idx;
 }
 
-static void cfl_pick_plane_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
-                              int plane, TX_SIZE tx_size, int cfl_search_range,
-                              RD_STATS cfl_rd_arr[CFL_MAGS_SIZE],
-                              int est_best_cfl_idx, int *idx_lo, int *idx_hi) {
+static inline int cfl_min_u_header_rate(
+    const ModeCosts *mode_costs, int uv_mode_cost,
+    const int min_v_for_joint_sign[CFL_JOINT_SIGNS], int cfl_idx) {
+  CFL_SIGN_TYPE cfl_sign_u;
+  int cfl_alpha_u;
+  cfl_idx_to_sign_and_alpha(cfl_idx, &cfl_sign_u, &cfl_alpha_u);
+  int min_cfl = INT_MAX;
+  for (int v_sign = 0; v_sign < CFL_SIGNS; ++v_sign) {
+    if (cfl_sign_u == CFL_SIGN_ZERO && v_sign == CFL_SIGN_ZERO) continue;
+    const int joint_sign = cfl_sign_u * CFL_SIGNS + v_sign - 1;
+    const int cand_cost =
+        mode_costs->cfl_cost[joint_sign][CFL_PRED_U][cfl_alpha_u] +
+        min_v_for_joint_sign[joint_sign];
+    if (cand_cost < min_cfl) min_cfl = cand_cost;
+  }
+  return uv_mode_cost + min_cfl;
+}
+
+static void cfl_eval_u_cand(const AV1_COMP *const cpi, MACROBLOCK *x,
+                            TX_SIZE tx_size, BLOCK_SIZE plane_bsize,
+                            int cfl_idx, int64_t ref_best_rd, int uv_mode_cost,
+                            const int min_v_for_joint_sign[CFL_JOINT_SIGNS],
+                            const RD_STATS *dc_u_stats,
+                            RD_STATS *out_rd_stats) {
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  int64_t cur_ref_best_rd = INT64_MAX;
+  if (ref_best_rd < INT64_MAX) {
+    const int min_header_rate = cfl_min_u_header_rate(
+        mode_costs, uv_mode_cost, min_v_for_joint_sign, cfl_idx);
+    if (RDCOST(x->rdmult, min_header_rate, 0) > ref_best_rd) return;
+    const int64_t header_floor =
+        ((int64_t)min_header_rate * x->rdmult) >> AV1_PROB_COST_SHIFT;
+    cur_ref_best_rd = ref_best_rd - header_floor;
+    if (cur_ref_best_rd < 0) return;
+  }
+  if (cfl_idx == CFL_INDEX_ZERO && dc_u_stats != NULL) {
+    if (dc_u_stats->rdcost <= cur_ref_best_rd) *out_rd_stats = *dc_u_stats;
+    return;
+  }
+  cfl_compute_rd_full(cpi, x, AOM_PLANE_U, tx_size, plane_bsize, cfl_idx,
+                      cur_ref_best_rd, out_rd_stats);
+}
+
+static void cfl_eval_v_cand(const AV1_COMP *const cpi, MACROBLOCK *x,
+                            TX_SIZE tx_size, BLOCK_SIZE plane_bsize,
+                            int cfl_idx, int64_t ref_best_rd, int uv_mode_cost,
+                            const RD_STATS cfl_rd_arr_u[CFL_MAGS_SIZE],
+                            int u_lo, int u_hi, const RD_STATS *dc_v_stats,
+                            RD_STATS *out_rd_stats) {
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  CFL_SIGN_TYPE cfl_sign_v;
+  int cfl_alpha_v;
+  cfl_idx_to_sign_and_alpha(cfl_idx, &cfl_sign_v, &cfl_alpha_v);
+  int64_t min_u_header_rd = INT64_MAX;
+  int64_t min_u_header_floor = INT64_MAX;
+  for (int ui = u_lo; ui <= u_hi; ++ui) {
+    if (cfl_rd_arr_u[ui].rate == INT_MAX) continue;
+    CFL_SIGN_TYPE cfl_sign_u;
+    int cfl_alpha_u;
+    cfl_idx_to_sign_and_alpha(ui, &cfl_sign_u, &cfl_alpha_u);
+    if (cfl_sign_u == CFL_SIGN_ZERO && cfl_sign_v == CFL_SIGN_ZERO) continue;
+    const int joint_sign = cfl_sign_u * CFL_SIGNS + cfl_sign_v - 1;
+    assert(joint_sign >= 0 && joint_sign < CFL_JOINT_SIGNS);
+    assert(cfl_alpha_u >= 0 && cfl_alpha_u < CFL_ALPHABET_SIZE);
+    assert(cfl_alpha_v >= 0 && cfl_alpha_v < CFL_ALPHABET_SIZE);
+    const int header_rate =
+        uv_mode_cost +
+        mode_costs->cfl_cost[joint_sign][CFL_PRED_U][cfl_alpha_u] +
+        mode_costs->cfl_cost[joint_sign][CFL_PRED_V][cfl_alpha_v];
+    const int64_t total_u_rate = (int64_t)cfl_rd_arr_u[ui].rate + header_rate;
+    const int64_t u_header_rd =
+        RDCOST(x->rdmult, total_u_rate, cfl_rd_arr_u[ui].dist);
+    if (u_header_rd < min_u_header_rd) min_u_header_rd = u_header_rd;
+    const int64_t u_header_floor =
+        ((total_u_rate * x->rdmult) >> AV1_PROB_COST_SHIFT) +
+        RDCOST(0, 0, cfl_rd_arr_u[ui].dist);
+    if (u_header_floor < min_u_header_floor) {
+      min_u_header_floor = u_header_floor;
+    }
+  }
+  if (min_u_header_rd == INT64_MAX) return;
+  int64_t cur_ref_best_rd = INT64_MAX;
+  if (ref_best_rd < INT64_MAX) {
+    if (min_u_header_rd > ref_best_rd) return;
+    cur_ref_best_rd = ref_best_rd - min_u_header_floor;
+    if (cur_ref_best_rd < 0) return;
+  }
+  if (cfl_idx == CFL_INDEX_ZERO && dc_v_stats != NULL) {
+    if (dc_v_stats->rdcost <= cur_ref_best_rd) *out_rd_stats = *dc_v_stats;
+    return;
+  }
+  cfl_compute_rd_full(cpi, x, AOM_PLANE_V, tx_size, plane_bsize, cfl_idx,
+                      cur_ref_best_rd, out_rd_stats);
+}
+
+static void cfl_pick_u_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
+                          TX_SIZE tx_size, int cfl_search_range,
+                          int64_t ref_best_rd, int uv_mode_cost,
+                          const int min_v_for_joint_sign[CFL_JOINT_SIGNS],
+                          const RD_STATS *dc_u_stats,
+                          RD_STATS cfl_rd_arr_u[CFL_MAGS_SIZE],
+                          int est_best_cfl_idx_u, int u_lo, int u_hi) {
   assert(cfl_search_range >= 2 && cfl_search_range <= CFL_MAGS_SIZE);
   const MACROBLOCKD *const xd = &x->e_mbd;
   const MB_MODE_INFO *const mbmi = xd->mi[0];
   assert(mbmi->uv_mode == UV_CFL_PRED);
-  const MACROBLOCKD_PLANE *pd = &xd->plane[plane];
+  const struct macroblockd_plane *const pd = &xd->plane[AOM_PLANE_U];
   const BLOCK_SIZE plane_bsize =
       get_plane_block_size(mbmi->bsize, pd->subsampling_x, pd->subsampling_y);
-
-  const int start_cfl_idx = est_best_cfl_idx;
-  *idx_lo = AOMMAX(0, start_cfl_idx - (cfl_search_range - 1));
-  *idx_hi = AOMMIN(CFL_MAGS_SIZE - 1, start_cfl_idx + (cfl_search_range - 1));
-  cfl_eval_plane_rd(cpi, x, plane, tx_size, plane_bsize, start_cfl_idx,
-                    &cfl_rd_arr[start_cfl_idx]);
-
+  assert(block_size_wide[plane_bsize] == tx_size_wide[tx_size] &&
+         block_size_high[plane_bsize] == tx_size_high[tx_size]);
+  for (int cfl_idx = u_lo; cfl_idx <= u_hi; ++cfl_idx) {
+    av1_invalid_rd_stats(&cfl_rd_arr_u[cfl_idx]);
+  }
+  cfl_eval_u_cand(cpi, x, tx_size, plane_bsize, est_best_cfl_idx_u, ref_best_rd,
+                  uv_mode_cost, min_v_for_joint_sign, dc_u_stats,
+                  &cfl_rd_arr_u[est_best_cfl_idx_u]);
   for (int si = 0; si < 2; ++si) {
     const int dir = cfl_dir_ls[si];
     for (int i = 1; i < cfl_search_range; ++i) {
-      int cfl_idx = start_cfl_idx + dir * i;
+      const int cfl_idx = est_best_cfl_idx_u + dir * i;
       if (cfl_idx < 0 || cfl_idx >= CFL_MAGS_SIZE) break;
-      cfl_eval_plane_rd(cpi, x, plane, tx_size, plane_bsize, cfl_idx,
-                        &cfl_rd_arr[cfl_idx]);
+      cfl_eval_u_cand(cpi, x, tx_size, plane_bsize, cfl_idx, ref_best_rd,
+                      uv_mode_cost, min_v_for_joint_sign, dc_u_stats,
+                      &cfl_rd_arr_u[cfl_idx]);
     }
   }
 }
 
-// Outlined with AOM_NOINLINE so cfl_rd_pick_alpha keeps a small stack frame
-// and code footprint on the cfl_search_range == 1 fast path.
+static void cfl_pick_v_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
+                          TX_SIZE tx_size, int cfl_search_range,
+                          int64_t ref_best_rd, int uv_mode_cost,
+                          const RD_STATS cfl_rd_arr_u[CFL_MAGS_SIZE], int u_lo,
+                          int u_hi, const RD_STATS *dc_v_stats,
+                          RD_STATS cfl_rd_arr_v[CFL_MAGS_SIZE],
+                          int est_best_cfl_idx_v, int v_lo, int v_hi) {
+  assert(cfl_search_range >= 2 && cfl_search_range <= CFL_MAGS_SIZE);
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const MB_MODE_INFO *const mbmi = xd->mi[0];
+  assert(mbmi->uv_mode == UV_CFL_PRED);
+  const struct macroblockd_plane *const pd = &xd->plane[AOM_PLANE_V];
+  const BLOCK_SIZE plane_bsize =
+      get_plane_block_size(mbmi->bsize, pd->subsampling_x, pd->subsampling_y);
+  assert(block_size_wide[plane_bsize] == tx_size_wide[tx_size] &&
+         block_size_high[plane_bsize] == tx_size_high[tx_size]);
+  for (int cfl_idx = v_lo; cfl_idx <= v_hi; ++cfl_idx) {
+    av1_invalid_rd_stats(&cfl_rd_arr_v[cfl_idx]);
+  }
+  cfl_eval_v_cand(cpi, x, tx_size, plane_bsize, est_best_cfl_idx_v, ref_best_rd,
+                  uv_mode_cost, cfl_rd_arr_u, u_lo, u_hi, dc_v_stats,
+                  &cfl_rd_arr_v[est_best_cfl_idx_v]);
+  for (int si = 0; si < 2; ++si) {
+    const int dir = cfl_dir_ls[si];
+    for (int i = 1; i < cfl_search_range; ++i) {
+      const int cfl_idx = est_best_cfl_idx_v + dir * i;
+      if (cfl_idx < 0 || cfl_idx >= CFL_MAGS_SIZE) break;
+      cfl_eval_v_cand(cpi, x, tx_size, plane_bsize, cfl_idx, ref_best_rd,
+                      uv_mode_cost, cfl_rd_arr_u, u_lo, u_hi, dc_v_stats,
+                      &cfl_rd_arr_v[cfl_idx]);
+    }
+  }
+}
+
+// Marked AOM_NOINLINE so cfl_rd_pick_alpha keeps a small stack frame and code
+// footprint on the cfl_search_range == 1 fast path.
 static AOM_NOINLINE int cfl_rd_pick_alpha_multi(
     MACROBLOCK *const x, const AV1_COMP *const cpi, TX_SIZE tx_size,
-    int64_t ref_best_rd, int cfl_search_range, int est_best_cfl_idx_u,
-    int est_best_cfl_idx_v, RD_STATS *best_rd_stats,
+    int64_t ref_best_rd, int cfl_search_range, int uv_mode_cost,
+    int min_cfl_cost, const int min_v_for_joint_sign[CFL_JOINT_SIGNS],
+    const RD_STATS *dc_u_stats, const RD_STATS *dc_v_stats,
+    int est_best_cfl_idx_u, int est_best_cfl_idx_v, RD_STATS *best_rd_stats,
     uint8_t *best_cfl_alpha_idx, int8_t *best_cfl_alpha_signs) {
   const ModeCosts *mode_costs = &x->mode_costs;
   RD_STATS cfl_rd_arr_u[CFL_MAGS_SIZE];
   RD_STATS cfl_rd_arr_v[CFL_MAGS_SIZE];
   MACROBLOCKD *const xd = &x->e_mbd;
-  int u_lo, u_hi, v_lo, v_hi;
-  cfl_pick_plane_rd(cpi, x, 1, tx_size, cfl_search_range, cfl_rd_arr_u,
-                    est_best_cfl_idx_u, &u_lo, &u_hi);
-  cfl_pick_plane_rd(cpi, x, 2, tx_size, cfl_search_range, cfl_rd_arr_v,
-                    est_best_cfl_idx_v, &v_lo, &v_hi);
+  const int u_lo = AOMMAX(0, est_best_cfl_idx_u - (cfl_search_range - 1));
+  const int u_hi =
+      AOMMIN(CFL_MAGS_SIZE - 1, est_best_cfl_idx_u + (cfl_search_range - 1));
+  const int v_lo = AOMMAX(0, est_best_cfl_idx_v - (cfl_search_range - 1));
+  const int v_hi =
+      AOMMIN(CFL_MAGS_SIZE - 1, est_best_cfl_idx_v + (cfl_search_range - 1));
+  const int64_t min_overhead_rd =
+      ((int64_t)(uv_mode_cost + min_cfl_cost) * x->rdmult) >>
+      AV1_PROB_COST_SHIFT;
+
+  cfl_pick_u_rd(cpi, x, tx_size, cfl_search_range, ref_best_rd, uv_mode_cost,
+                min_v_for_joint_sign, dc_u_stats, cfl_rd_arr_u,
+                est_best_cfl_idx_u, u_lo, u_hi);
+  int64_t min_u_rd = INT64_MAX;
+  for (int ui = u_lo; ui <= u_hi; ++ui) {
+    if (cfl_rd_arr_u[ui].rate != INT_MAX && cfl_rd_arr_u[ui].rdcost < min_u_rd)
+      min_u_rd = cfl_rd_arr_u[ui].rdcost;
+  }
+  if (min_u_rd == INT64_MAX ||
+      (ref_best_rd < INT64_MAX && min_u_rd > ref_best_rd - min_overhead_rd)) {
+    set_invalid_cfl_parameters(best_cfl_alpha_idx, best_cfl_alpha_signs);
+    clear_cfl_dc_pred_cache_flags(&xd->cfl);
+    return 0;
+  }
+  cfl_pick_v_rd(cpi, x, tx_size, cfl_search_range, ref_best_rd, uv_mode_cost,
+                cfl_rd_arr_u, u_lo, u_hi, dc_v_stats, cfl_rd_arr_v,
+                est_best_cfl_idx_v, v_lo, v_hi);
 
   clear_cfl_dc_pred_cache_flags(&xd->cfl);
 
@@ -795,6 +1063,7 @@ static AOM_NOINLINE int cfl_rd_pick_alpha_multi(
     int cfl_alpha_u;
     CFL_SIGN_TYPE cfl_sign_u;
     cfl_idx_to_sign_and_alpha(ui, &cfl_sign_u, &cfl_alpha_u);
+    assert(cfl_alpha_u >= 0 && cfl_alpha_u < CFL_ALPHABET_SIZE);
     for (int vi = v_lo; vi <= v_hi; ++vi) {
       if (cfl_rd_arr_v[vi].rate == INT_MAX) continue;
       int cfl_alpha_v;
@@ -803,7 +1072,9 @@ static AOM_NOINLINE int cfl_rd_pick_alpha_multi(
       // cfl_sign_u == CFL_SIGN_ZERO && cfl_sign_v == CFL_SIGN_ZERO is not a
       // valid parameter for CFL
       if (cfl_sign_u == CFL_SIGN_ZERO && cfl_sign_v == CFL_SIGN_ZERO) continue;
-      int joint_sign = cfl_sign_u * CFL_SIGNS + cfl_sign_v - 1;
+      const int joint_sign = cfl_sign_u * CFL_SIGNS + cfl_sign_v - 1;
+      assert(joint_sign >= 0 && joint_sign < CFL_JOINT_SIGNS);
+      assert(cfl_alpha_v >= 0 && cfl_alpha_v < CFL_ALPHABET_SIZE);
       RD_STATS rd_stats = cfl_rd_arr_u[ui];
       av1_merge_rd_stats(&rd_stats, &cfl_rd_arr_v[vi]);
       if (rd_stats.rate != INT_MAX) {
@@ -816,18 +1087,22 @@ static AOM_NOINLINE int cfl_rd_pick_alpha_multi(
       if (rd_stats.rdcost < best_rd_stats->rdcost) {
         *best_rd_stats = rd_stats;
         *best_cfl_alpha_idx =
-            (cfl_alpha_u << CFL_ALPHABET_SIZE_LOG2) + cfl_alpha_v;
-        *best_cfl_alpha_signs = joint_sign;
+            (uint8_t)((cfl_alpha_u << CFL_ALPHABET_SIZE_LOG2) + cfl_alpha_v);
+        *best_cfl_alpha_signs = (int8_t)joint_sign;
       }
     }
   }
-  if (best_rd_stats->rdcost >= ref_best_rd) {
+  if (best_rd_stats->rate == INT_MAX ||
+      (ref_best_rd < INT64_MAX &&
+       RDCOST(x->rdmult, (int64_t)best_rd_stats->rate + uv_mode_cost,
+              best_rd_stats->dist) >= ref_best_rd)) {
     av1_invalid_rd_stats(best_rd_stats);
     set_invalid_cfl_parameters(best_cfl_alpha_idx, best_cfl_alpha_signs);
     return 0;
   }
   return 1;
 }
+/*!\endcond */
 
 /*!\brief Pick the optimal parameters for Chroma to Luma (CFL) component
  *
@@ -851,16 +1126,21 @@ static AOM_NOINLINE int cfl_rd_pick_alpha_multi(
  * \param[in] ref_best_rd      Reference best RD.
  * \param[in] cfl_search_range The search range of full RD search near the
  *                             estimated best CFL parameter.
+ * \param[in] dc_u_stats       Precomputed DC_PRED RD stats for U plane (may be
+ *                             NULL; reused only for CFL_INDEX_ZERO).
+ * \param[in] dc_v_stats       Precomputed DC_PRED RD stats for V plane (may be
+ *                             NULL; reused only for CFL_INDEX_ZERO).
  *
  * \param[out]   best_rd_stats          RD stats of the best CFL parameter
  * \param[out]   best_cfl_alpha_idx     Best CFL alpha index
  * \param[out]   best_cfl_alpha_signs   Best CFL joint signs
  *
- * Outlined with AOM_NOINLINE to prevent code bloat in chroma mode search.
+ * Marked AOM_NOINLINE to prevent code bloat in chroma mode search.
  */
 static AOM_NOINLINE int cfl_rd_pick_alpha(
     MACROBLOCK *const x, const AV1_COMP *const cpi, TX_SIZE tx_size,
-    int64_t ref_best_rd, int cfl_search_range, RD_STATS *best_rd_stats,
+    int64_t ref_best_rd, int cfl_search_range, const RD_STATS *dc_u_stats,
+    const RD_STATS *dc_v_stats, RD_STATS *best_rd_stats,
     uint8_t *best_cfl_alpha_idx, int8_t *best_cfl_alpha_signs) {
   assert(cfl_search_range >= 1 && cfl_search_range <= CFL_MAGS_SIZE);
   const ModeCosts *mode_costs = &x->mode_costs;
@@ -871,6 +1151,31 @@ static AOM_NOINLINE int cfl_rd_pick_alpha(
   int est_best_cfl_idx_u, est_best_cfl_idx_v;
 
   av1_invalid_rd_stats(best_rd_stats);
+
+  const int uv_mode_cost =
+      mode_costs
+          ->intra_uv_mode_cost[is_cfl_allowed(xd)][mbmi->mode][UV_CFL_PRED];
+  int min_cfl_cost = 0;
+  int min_v_for_joint_sign[CFL_JOINT_SIGNS] = { 0 };
+  if (ref_best_rd < INT64_MAX) {
+    min_cfl_cost = INT_MAX;
+    for (int joint_sign = 0; joint_sign < CFL_JOINT_SIGNS; ++joint_sign) {
+      int min_u = mode_costs->cfl_cost[joint_sign][CFL_PRED_U][0];
+      int min_v = mode_costs->cfl_cost[joint_sign][CFL_PRED_V][0];
+      for (int alpha_idx = 1; alpha_idx < CFL_ALPHABET_SIZE; ++alpha_idx) {
+        if (mode_costs->cfl_cost[joint_sign][CFL_PRED_U][alpha_idx] < min_u)
+          min_u = mode_costs->cfl_cost[joint_sign][CFL_PRED_U][alpha_idx];
+        if (mode_costs->cfl_cost[joint_sign][CFL_PRED_V][alpha_idx] < min_v)
+          min_v = mode_costs->cfl_cost[joint_sign][CFL_PRED_V][alpha_idx];
+      }
+      min_v_for_joint_sign[joint_sign] = min_v;
+      if (min_u + min_v < min_cfl_cost) min_cfl_cost = min_u + min_v;
+    }
+    if (RDCOST(x->rdmult, uv_mode_cost + min_cfl_cost, 0) > ref_best_rd) {
+      set_invalid_cfl_parameters(best_cfl_alpha_idx, best_cfl_alpha_signs);
+      return 0;
+    }
+  }
 
   // As the dc pred data is same for different values of alpha, enable the
   // caching of dc pred data. Call clear_cfl_dc_pred_cache_flags() before
@@ -926,14 +1231,14 @@ static AOM_NOINLINE int cfl_rd_pick_alpha(
     cfl_idx_to_sign_and_alpha(est_best_cfl_idx_u, &cfl_sign_u, &cfl_alpha_u);
     cfl_idx_to_sign_and_alpha(est_best_cfl_idx_v, &cfl_sign_v, &cfl_alpha_v);
     const int joint_sign = cfl_sign_u * CFL_SIGNS + cfl_sign_v - 1;
+    assert(joint_sign >= 0 && joint_sign < CFL_JOINT_SIGNS);
+    assert(cfl_alpha_u >= 0 && cfl_alpha_u < CFL_ALPHABET_SIZE);
+    assert(cfl_alpha_v >= 0 && cfl_alpha_v < CFL_ALPHABET_SIZE);
     // Compute alpha and mode signaling rate.
     const int cfl_rate =
         mode_costs->cfl_cost[joint_sign][CFL_PRED_U][cfl_alpha_u] +
         mode_costs->cfl_cost[joint_sign][CFL_PRED_V][cfl_alpha_v];
-    const int rate_overhead =
-        cfl_rate +
-        mode_costs
-            ->intra_uv_mode_cost[is_cfl_allowed(xd)][mbmi->mode][UV_CFL_PRED];
+    const int rate_overhead = cfl_rate + uv_mode_cost;
     // Skip the CfL mode evaluation if the RD cost derived using the rate needed
     // to signal the CfL mode and alpha parameter exceeds the ref_best_rd.
     if (RDCOST(x->rdmult, rate_overhead, 0) > ref_best_rd) {
@@ -941,17 +1246,65 @@ static AOM_NOINLINE int cfl_rd_pick_alpha(
       clear_cfl_dc_pred_cache_flags(&xd->cfl);
       return 0;
     }
+    assert(block_size_wide[plane_bsize] == tx_size_wide[tx_size] &&
+           block_size_high[plane_bsize] == tx_size_high[tx_size]);
+    int64_t u_ref_best_rd = INT64_MAX;
+    if (ref_best_rd < INT64_MAX) {
+      const int64_t header_floor =
+          ((int64_t)rate_overhead * x->rdmult) >> AV1_PROB_COST_SHIFT;
+      u_ref_best_rd = ref_best_rd - header_floor;
+      if (u_ref_best_rd < 0) {
+        set_invalid_cfl_parameters(best_cfl_alpha_idx, best_cfl_alpha_signs);
+        clear_cfl_dc_pred_cache_flags(&xd->cfl);
+        return 0;
+      }
+    }
     const int8_t orig_cfl_alpha_signs = mbmi->cfl_alpha_signs;
     const uint8_t orig_cfl_alpha_idx = mbmi->cfl_alpha_idx;
-    mbmi->cfl_alpha_signs = joint_sign;
-    mbmi->cfl_alpha_idx = (cfl_alpha_u << CFL_ALPHABET_SIZE_LOG2) + cfl_alpha_v;
+    mbmi->cfl_alpha_signs = (int8_t)joint_sign;
+    mbmi->cfl_alpha_idx =
+        (uint8_t)((cfl_alpha_u << CFL_ALPHABET_SIZE_LOG2) + cfl_alpha_v);
     RD_STATS rd_u, rd_v;
-    av1_init_rd_stats(&rd_u);
-    av1_txfm_rd_in_plane(x, cpi, &rd_u, INT64_MAX, 0, 1, plane_bsize, tx_size,
-                         FTXS_NONE);
-    av1_init_rd_stats(&rd_v);
-    av1_txfm_rd_in_plane(x, cpi, &rd_v, INT64_MAX, 0, 2, plane_bsize, tx_size,
-                         FTXS_NONE);
+    if (est_best_cfl_idx_u == CFL_INDEX_ZERO && dc_u_stats != NULL) {
+      if (dc_u_stats->rdcost <= u_ref_best_rd) {
+        rd_u = *dc_u_stats;
+      } else {
+        av1_invalid_rd_stats(&rd_u);
+      }
+    } else {
+      av1_init_rd_stats(&rd_u);
+      av1_txfm_rd_in_plane(x, cpi, &rd_u, u_ref_best_rd, 0, AOM_PLANE_U,
+                           plane_bsize, tx_size, FTXS_NONE);
+    }
+    int64_t v_ref_best_rd = INT64_MAX;
+    bool v_feasible = rd_u.rate != INT_MAX;
+    if (v_feasible && ref_best_rd < INT64_MAX) {
+      const int64_t u_header_rd =
+          RDCOST(x->rdmult, (int64_t)rd_u.rate + rate_overhead, rd_u.dist);
+      if (u_header_rd >= ref_best_rd) {
+        v_feasible = false;
+      } else {
+        const int64_t u_header_floor =
+            ((((int64_t)rd_u.rate + rate_overhead) * x->rdmult) >>
+             AV1_PROB_COST_SHIFT) +
+            RDCOST(0, 0, rd_u.dist);
+        v_ref_best_rd = ref_best_rd - u_header_floor;
+        if (v_ref_best_rd < 0) v_feasible = false;
+      }
+    }
+    if (!v_feasible) {
+      av1_invalid_rd_stats(&rd_v);
+    } else if (est_best_cfl_idx_v == CFL_INDEX_ZERO && dc_v_stats != NULL) {
+      if (dc_v_stats->rdcost <= v_ref_best_rd) {
+        rd_v = *dc_v_stats;
+      } else {
+        av1_invalid_rd_stats(&rd_v);
+      }
+    } else {
+      av1_init_rd_stats(&rd_v);
+      av1_txfm_rd_in_plane(x, cpi, &rd_v, v_ref_best_rd, 0, AOM_PLANE_V,
+                           plane_bsize, tx_size, FTXS_NONE);
+    }
     clear_cfl_dc_pred_cache_flags(&xd->cfl);
     mbmi->cfl_alpha_signs = orig_cfl_alpha_signs;
     mbmi->cfl_alpha_idx = orig_cfl_alpha_idx;
@@ -961,11 +1314,13 @@ static AOM_NOINLINE int cfl_rd_pick_alpha(
         rd_u.rate += cfl_rate;
       }
       av1_rd_cost_update(x->rdmult, &rd_u);
-      if (rd_u.rdcost < ref_best_rd) {
+      if (ref_best_rd == INT64_MAX ||
+          RDCOST(x->rdmult, (int64_t)rd_u.rate + uv_mode_cost, rd_u.dist) <
+              ref_best_rd) {
         *best_rd_stats = rd_u;
         *best_cfl_alpha_idx =
-            (cfl_alpha_u << CFL_ALPHABET_SIZE_LOG2) + cfl_alpha_v;
-        *best_cfl_alpha_signs = joint_sign;
+            (uint8_t)((cfl_alpha_u << CFL_ALPHABET_SIZE_LOG2) + cfl_alpha_v);
+        *best_cfl_alpha_signs = (int8_t)joint_sign;
         return 1;
       }
     }
@@ -973,10 +1328,11 @@ static AOM_NOINLINE int cfl_rd_pick_alpha(
     return 0;
   }
 
-  return cfl_rd_pick_alpha_multi(x, cpi, tx_size, ref_best_rd, cfl_search_range,
-                                 est_best_cfl_idx_u, est_best_cfl_idx_v,
-                                 best_rd_stats, best_cfl_alpha_idx,
-                                 best_cfl_alpha_signs);
+  return cfl_rd_pick_alpha_multi(
+      x, cpi, tx_size, ref_best_rd, cfl_search_range, uv_mode_cost,
+      min_cfl_cost, min_v_for_joint_sign, dc_u_stats, dc_v_stats,
+      est_best_cfl_idx_u, est_best_cfl_idx_v, best_rd_stats, best_cfl_alpha_idx,
+      best_cfl_alpha_signs);
 }
 
 static bool should_prune_chroma_smooth_pred_based_on_source_variance(
@@ -1135,8 +1491,17 @@ int64_t av1_rd_pick_intra_sbuv_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
   if (!cfl_allowed || !intra_mode_cfg->enable_cfl_intra) {
     allowed_uv_mask &= ~(1U << UV_CFL_PRED);
   }
+  const int use_angle_delta_bsize = av1_use_angle_delta(bsize);
   const int use_angle_delta =
-      av1_use_angle_delta(mbmi->bsize) && intra_mode_cfg->enable_angle_delta;
+      use_angle_delta_bsize && intra_mode_cfg->enable_angle_delta;
+  const bool cache_dc_for_cfl = (allowed_uv_mask & (1U << UV_CFL_PRED)) != 0;
+  const int dc_uv_palette_cost =
+      av1_allow_palette(cm->features.allow_screen_content_tools, mbmi->bsize)
+          ? mode_costs->palette_uv_mode_cost[mbmi->palette_mode_info
+                                                 .palette_size[0] > 0][0]
+          : 0;
+  RD_STATS dc_u_stats, dc_v_stats;
+  bool dc_u_valid = false, dc_v_valid = false;
 
   // Search through all non-palette modes.
   for (int mode_idx = 0; mode_idx < UV_INTRA_MODES; ++mode_idx) {
@@ -1144,9 +1509,11 @@ int64_t av1_rd_pick_intra_sbuv_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
     if (!(allowed_uv_mask & (1U << uv_mode))) continue;
 
     // Skip the current mode evaluation if the RD cost derived using the mode
-    // signaling rate exceeds the best_rd so far.
+    // signaling rate cannot beat the best_rd so far.
     const int mode_rate = uv_mode_cost[uv_mode];
-    if (RDCOST(x->rdmult, mode_rate, 0) > best_rd) continue;
+    if (best_rd < INT64_MAX && RDCOST(x->rdmult, mode_rate, 0) >= best_rd) {
+      continue;
+    }
 
     int this_rate;
     RD_STATS tokenonly_rd_stats;
@@ -1164,12 +1531,28 @@ int64_t av1_rd_pick_intra_sbuv_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
       }
 #endif  // !CONFIG_REALTIME_ONLY
       const TX_SIZE uv_tx_size = av1_get_tx_size(AOM_PLANE_U, xd);
-      if (!cfl_rd_pick_alpha(x, cpi, uv_tx_size, best_rd,
-                             sf->intra_sf.cfl_search_range, &tokenonly_rd_stats,
-                             &mbmi->cfl_alpha_idx, &mbmi->cfl_alpha_signs)) {
+      if (!cfl_rd_pick_alpha(
+              x, cpi, uv_tx_size, best_rd, sf->intra_sf.cfl_search_range,
+              dc_u_valid ? &dc_u_stats : NULL, dc_v_valid ? &dc_v_stats : NULL,
+              &tokenonly_rd_stats, &mbmi->cfl_alpha_idx,
+              &mbmi->cfl_alpha_signs)) {
         continue;
       }
     } else if (is_directional_mode && use_angle_delta) {
+      assert(intra_mode >= V_PRED && intra_mode <= D67_PRED);
+      if (best_rd < INT64_MAX) {
+        const int *const angle_costs =
+            mode_costs->angle_delta_cost[intra_mode - V_PRED];
+        int min_angle_cost = angle_costs[0];
+        for (int angle_idx = 1; angle_idx < 2 * MAX_ANGLE_DELTA + 1;
+             ++angle_idx) {
+          if (angle_costs[angle_idx] < min_angle_cost)
+            min_angle_cost = angle_costs[angle_idx];
+        }
+        if (RDCOST(x->rdmult, mode_rate + min_angle_cost, 0) >= best_rd) {
+          continue;
+        }
+      }
       if (sf->intra_sf.chroma_intra_pruning_with_hog &&
           !dir_mode_skip_mask_ready) {
         static const float thresh[2][4] = {
@@ -1178,6 +1561,8 @@ int64_t av1_rd_pick_intra_sbuv_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
         };
         const int is_chroma = 1;
         const int is_intra_frame = frame_is_intra_only(cm);
+        assert(sf->intra_sf.chroma_intra_pruning_with_hog >= 1 &&
+               sf->intra_sf.chroma_intra_pruning_with_hog <= 4);
         prune_intra_mode_with_hog(
             x, bsize, cm->seq_params->sb_size,
             thresh[is_intra_frame]
@@ -1199,13 +1584,48 @@ int64_t av1_rd_pick_intra_sbuv_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
                                                                    bsize))
         continue;
 
-      // Predict directly if we don't need to search for angle delta.
-      if (!av1_txfm_uvrd(cpi, x, &tokenonly_rd_stats, bsize, best_rd)) {
-        continue;
+      // UV_DC_PRED is searched first (best_rd == INT64_MAX); cache its
+      // unbudgeted U/V RD stats for CfL alpha == 0 reuse.
+      if (uv_mode == UV_DC_PRED && cache_dc_for_cfl && best_rd == INT64_MAX) {
+        const struct macroblockd_plane *const pd = &xd->plane[AOM_PLANE_U];
+        const BLOCK_SIZE plane_bsize =
+            get_plane_block_size(bsize, pd->subsampling_x, pd->subsampling_y);
+        const TX_SIZE uv_tx_size = av1_get_tx_size(AOM_PLANE_U, xd);
+        av1_init_rd_stats(&tokenonly_rd_stats);
+        av1_txfm_rd_in_plane(x, cpi, &dc_u_stats, INT64_MAX, 0, AOM_PLANE_U,
+                             plane_bsize, uv_tx_size, FTXS_NONE);
+        if (dc_u_stats.rate == INT_MAX) continue;
+        av1_rd_cost_update(x->rdmult, &dc_u_stats);
+        dc_u_valid = true;
+        av1_merge_rd_stats(&tokenonly_rd_stats, &dc_u_stats);
+        av1_txfm_rd_in_plane(x, cpi, &dc_v_stats, INT64_MAX, 0, AOM_PLANE_V,
+                             plane_bsize, uv_tx_size, FTXS_NONE);
+        if (dc_v_stats.rate == INT_MAX) continue;
+        av1_rd_cost_update(x->rdmult, &dc_v_stats);
+        dc_v_valid = true;
+        av1_merge_rd_stats(&tokenonly_rd_stats, &dc_v_stats);
+      } else {
+        // Sharpness=3 smooth-mode 1.25x scaling below only increases this_rd,
+        // so av1_txfm_uvrd_with_header() remains a valid lower bound.
+        if (!av1_txfm_uvrd_with_header(cpi, x, &tokenonly_rd_stats, bsize,
+                                       best_rd, mode_rate)) {
+          continue;
+        }
       }
     }
-    this_rate = tokenonly_rd_stats.rate +
-                intra_mode_info_cost_uv(cpi, x, mbmi, bsize, mode_rate);
+    // Non-palette chroma mode info cost (palette_size[1] is 0 in this loop).
+    int uv_info_cost = mode_rate;
+    if (uv_mode == UV_DC_PRED) {
+      uv_info_cost += dc_uv_palette_cost;
+    } else if (is_directional_mode && use_angle_delta_bsize) {
+      uv_info_cost +=
+          mode_costs->angle_delta_cost[intra_mode - V_PRED]
+                                      [mbmi->angle_delta[PLANE_TYPE_UV] +
+                                       MAX_ANGLE_DELTA];
+    }
+    assert(uv_info_cost ==
+           intra_mode_info_cost_uv(cpi, x, mbmi, bsize, mode_rate));
+    this_rate = tokenonly_rd_stats.rate + uv_info_cost;
     this_rd = RDCOST(x->rdmult, this_rate, tokenonly_rd_stats.dist);
 
 #if CONFIG_AV1_HIGHBITDEPTH
@@ -1403,17 +1823,16 @@ void av1_search_palette_mode_luma(const AV1_COMP *cpi, MACROBLOCK *x,
  *
  * \ingroup intra_mode_search
  * \callergraph
- * Currently this function is only used in the intra frame code path for
- * winner-mode processing.
+ * Shared by both multi-winner and single-winner intra mode refinement paths;
+ * marked AOM_NOINLINE so both callers share one out-of-line copy.
  *
  * \return Returns whether the current mode is an improvement over best_rd.
  */
-static inline int intra_block_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
-                                  BLOCK_SIZE bsize, const int *bmode_costs,
-                                  int64_t *best_rd, int *rate,
-                                  int *rate_tokenonly, int64_t *distortion,
-                                  uint8_t *skippable, MB_MODE_INFO *best_mbmi,
-                                  PICK_MODE_CONTEXT *ctx) {
+static AOM_NOINLINE int intra_block_yrd(
+    const AV1_COMP *const cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
+    const int *bmode_costs, int64_t *best_rd, int *rate, int *rate_tokenonly,
+    int64_t *distortion, uint8_t *skippable, MB_MODE_INFO *best_mbmi,
+    PICK_MODE_CONTEXT *ctx) {
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   RD_STATS rd_stats;
@@ -1469,17 +1888,21 @@ static inline void handle_filter_intra_mode(const AV1_COMP *cpi, MACROBLOCK *x,
   int filter_intra_selected_flag = 0;
   TX_SIZE best_tx_size = mbmi->tx_size;
   FILTER_INTRA_MODE best_fi_mode = FILTER_DC_PRED;
-  uint8_t best_tx_type_map[MAX_MIB_SIZE * MAX_MIB_SIZE];
+  assert(ctx->num_4x4_blk <= FILTER_INTRA_MAX_TX_TYPE_MAP_SIZE);
+  uint8_t best_tx_type_map[FILTER_INTRA_MAX_TX_TYPE_MAP_SIZE];
   av1_copy_tx_type_map(best_tx_type_map, xd->tx_type_map, ctx->num_4x4_blk);
   mbmi->filter_intra_mode_info.use_filter_intra = 1;
+  mbmi->filter_intra_mode_info.filter_intra_mode = FILTER_DC_PRED;
+  const int fi_base_cost =
+      intra_mode_info_cost_y(cpi, x, mbmi, bsize, mode_cost, 0) -
+      x->mode_costs.filter_intra_mode_cost[FILTER_DC_PRED];
   for (FILTER_INTRA_MODE fi_mode = FILTER_DC_PRED; fi_mode < FILTER_INTRA_MODES;
        ++fi_mode) {
     mbmi->filter_intra_mode_info.filter_intra_mode = fi_mode;
     av1_pick_uniform_tx_size_type_yrd(cpi, x, &rd_stats_y_fi, bsize, best_rd);
     if (rd_stats_y_fi.rate == INT_MAX) continue;
-    const int this_rate_tmp =
-        rd_stats_y_fi.rate +
-        intra_mode_info_cost_y(cpi, x, mbmi, bsize, mode_cost, 0);
+    const int this_rate_tmp = rd_stats_y_fi.rate + fi_base_cost +
+                              x->mode_costs.filter_intra_mode_cost[fi_mode];
     const int64_t this_rd_tmp =
         RDCOST(x->rdmult, this_rate_tmp, rd_stats_y_fi.dist);
 
@@ -1662,10 +2085,9 @@ int av1_search_intra_uv_modes_in_interframe(
 // angles of the corresponding directional mode.
 static inline int prune_luma_odd_delta_angles_using_rd_cost(
     const MB_MODE_INFO *const mbmi, const int64_t *const intra_modes_rd_cost,
-    int64_t best_rd, int prune_luma_odd_delta_angles_in_intra) {
+    int64_t best_rd) {
   const int luma_delta_angle = mbmi->angle_delta[PLANE_TYPE_Y];
-  if (!prune_luma_odd_delta_angles_in_intra ||
-      !av1_is_directional_mode(mbmi->mode) || !(abs(luma_delta_angle) & 1) ||
+  if (!av1_is_directional_mode(mbmi->mode) || !(abs(luma_delta_angle) & 1) ||
       best_rd == INT64_MAX)
     return 0;
 
@@ -1683,6 +2105,72 @@ static inline int prune_luma_odd_delta_angles_using_rd_cost(
          intra_modes_rd_cost[luma_delta_angle + MAX_ANGLE_DELTA + 2] >
              rd_thresh;
 }
+
+/*!\cond */
+// Marked AOM_NOINLINE for multi-winner-mode TX refinement (unused when
+// multi_winner_mode_type is MULTI_WINNER_MODE_OFF).
+static AOM_NOINLINE void process_multi_winner_intra_modes(
+    const AV1_COMP *const cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
+    const int *bmode_costs, int64_t *best_rd, int *rate, int *rate_tokenonly,
+    int64_t *distortion, uint8_t *skippable, MB_MODE_INFO *best_mbmi,
+    PICK_MODE_CONTEXT *ctx) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  int best_mode_idx = 0;
+  int block_width, block_height;
+  uint8_t *color_map_dst = xd->plane[PLANE_TYPE_Y].color_index_map;
+  av1_get_block_dimensions(bsize, AOM_PLANE_Y, xd, &block_width, &block_height,
+                           NULL, NULL);
+
+  for (int mode_idx = 0; mode_idx < x->winner_mode_count; mode_idx++) {
+    *mbmi = x->winner_mode_stats[mode_idx].mbmi;
+    if (is_winner_mode_processing_enabled(cpi, x, mbmi, 0)) {
+      // Restore color_map of palette mode before winner mode processing
+      if (mbmi->palette_mode_info.palette_size[0] > 0) {
+        uint8_t *color_map_src = x->winner_mode_stats[mode_idx].color_index_map;
+        memcpy(color_map_dst, color_map_src,
+               block_width * block_height * sizeof(*color_map_src));
+      }
+      // Set params for winner mode evaluation
+      set_mode_eval_params(cpi, x, WINNER_MODE_EVAL);
+
+      // Winner mode processing
+      // If previous searches use only the default tx type/no R-D optimization
+      // of quantized coeffs, do an extra search for the best tx type/better
+      // R-D optimization of quantized coeffs
+#if !CONFIG_REALTIME_ONLY
+      // Only the final candidate can preserve its pd->dst.buf luma recon into
+      // sbuv without being overwritten by a later candidate.
+      assert(!x->sby_cfl.valid);
+      x->sby_cfl.track = (mode_idx == x->winner_mode_count - 1)
+                             ? sby_cfl_can_track(cpi, x, mbmi)
+                             : 0;
+      x->sby_cfl.rewrote_txk = 0;
+#endif  // !CONFIG_REALTIME_ONLY
+      if (intra_block_yrd(cpi, x, bsize, bmode_costs, best_rd, rate,
+                          rate_tokenonly, distortion, skippable, best_mbmi,
+                          ctx)) {
+        best_mode_idx = mode_idx;
+#if !CONFIG_REALTIME_ONLY
+      } else {
+        // Clear in case a losing final candidate set valid=1 before failing RD.
+        x->sby_cfl.valid = 0;
+#endif  // !CONFIG_REALTIME_ONLY
+      }
+#if !CONFIG_REALTIME_ONLY
+      x->sby_cfl.track = 0;
+#endif  // !CONFIG_REALTIME_ONLY
+    }
+  }
+  // Copy color_map of palette mode for final winner mode
+  if (best_mbmi->palette_mode_info.palette_size[0] > 0) {
+    uint8_t *color_map_src =
+        x->winner_mode_stats[best_mode_idx].color_index_map;
+    memcpy(color_map_dst, color_map_src,
+           block_width * block_height * sizeof(*color_map_src));
+  }
+}
+/*!\endcond */
 
 // Finds the best non-intrabc mode on an intra frame.
 int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
@@ -1721,38 +2209,10 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
 
   mbmi->angle_delta[PLANE_TYPE_Y] = 0;
   const INTRA_MODE_SPEED_FEATURES *const intra_sf = &cpi->sf.intra_sf;
-  if (intra_sf->intra_pruning_with_hog) {
-    // Less aggressive thresholds are used here than those used in inter frame
-    // encoding in av1_handle_intra_y_mode() because we want key frames/intra
-    // frames to have higher quality.
-    const float thresh[4] = { -1.2f, -1.2f, -0.6f, 0.4f };
-    const int is_chroma = 0;
-    prune_intra_mode_with_hog(x, bsize, cpi->common.seq_params->sb_size,
-                              thresh[intra_sf->intra_pruning_with_hog - 1],
-                              directional_mode_skip_mask, is_chroma);
-  }
-  mbmi->filter_intra_mode_info.use_filter_intra = 0;
-  pmi->palette_size[0] = 0;
-
-  // Set params for mode evaluation
-  set_mode_eval_params(cpi, x, MODE_EVAL);
-
-  MB_MODE_INFO best_mbmi = *mbmi;
-  x->winner_mode_count = 0;
-
-  // Searches the intra-modes except for intrabc, palette, and filter_intra.
-  int64_t top_intra_model_rd[TOP_INTRA_MODEL_COUNT];
-  for (int i = 0; i < TOP_INTRA_MODEL_COUNT; i++) {
-    top_intra_model_rd[i] = INT64_MAX;
-  }
-
-  const int use_angle_delta =
-      av1_use_angle_delta(bsize) && intra_mode_cfg->enable_angle_delta;
-  const int max_mode_idx =
-      (use_angle_delta && intra_mode_cfg->enable_directional_intra)
-          ? LUMA_MODE_COUNT
-          : INTRA_MODE_END;
-
+  const uint16_t directional_mode_mask = (1u << V_PRED) | (1u << H_PRED) |
+                                         (1u << D45_PRED) | (1u << D135_PRED) |
+                                         (1u << D113_PRED) | (1u << D157_PRED) |
+                                         (1u << D203_PRED) | (1u << D67_PRED);
   uint16_t allowed_mode_mask =
       intra_sf->intra_y_mode_mask[max_txsize_lookup[bsize]];
   if (!intra_mode_cfg->enable_diagonal_intra)
@@ -1760,10 +2220,7 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
         ~((1 << D45_PRED) | (1 << D135_PRED) | (1 << D113_PRED) |
           (1 << D157_PRED) | (1 << D203_PRED) | (1 << D67_PRED));
   if (!intra_mode_cfg->enable_directional_intra)
-    allowed_mode_mask &=
-        ~((1 << V_PRED) | (1 << H_PRED) | (1 << D45_PRED) | (1 << D135_PRED) |
-          (1 << D113_PRED) | (1 << D157_PRED) | (1 << D203_PRED) |
-          (1 << D67_PRED));
+    allowed_mode_mask &= ~directional_mode_mask;
   if (!intra_mode_cfg->enable_smooth_intra || intra_sf->disable_smooth_intra) {
     allowed_mode_mask &= ~((1 << SMOOTH_H_PRED) | (1 << SMOOTH_V_PRED));
     if (!intra_mode_cfg->enable_smooth_intra ||
@@ -1774,19 +2231,59 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
     allowed_mode_mask &= ~(1 << PAETH_PRED);
   if (x->use_mb_mode_cache)
     allowed_mode_mask &= (uint16_t)(1u << x->mb_mode_cache->mode);
-  if (intra_sf->intra_pruning_with_hog) {
+  const bool need_hog = intra_sf->intra_pruning_with_hog &&
+                        ((allowed_mode_mask & directional_mode_mask) != 0);
+  if (need_hog) {
+    // Less aggressive thresholds are used here than those used in inter frame
+    // encoding in av1_handle_intra_y_mode() because we want key frames/intra
+    // frames to have higher quality.
+    const float thresh[4] = { -1.2f, -1.2f, -0.6f, 0.4f };
+    const int is_chroma = 0;
+    assert(intra_sf->intra_pruning_with_hog >= 1 &&
+           intra_sf->intra_pruning_with_hog <= 4);
+    prune_intra_mode_with_hog(x, bsize, cpi->common.seq_params->sb_size,
+                              thresh[intra_sf->intra_pruning_with_hog - 1],
+                              directional_mode_skip_mask, is_chroma);
     for (int m = V_PRED; m <= D67_PRED; ++m) {
       if (directional_mode_skip_mask[m]) allowed_mode_mask &= ~(1 << m);
     }
   }
+  mbmi->filter_intra_mode_info.use_filter_intra = 0;
+  pmi->palette_size[0] = 0;
 
-  // Initialize the rdcost corresponding to directional intra modes when odd
-  // delta angle pruning is active.
-  int64_t intra_modes_rd_cost[INTRA_MODE_END]
+  // Set params for mode evaluation
+  set_mode_eval_params(cpi, x, MODE_EVAL);
+
+  MB_MODE_INFO best_mbmi = *mbmi;
+  const MULTI_WINNER_MODE_TYPE multi_winner_mode_type =
+      cpi->sf.winner_mode_sf.multi_winner_mode_type;
+  x->winner_mode_count = 0;
+
+  // Searches the intra-modes except for intrabc, palette, and filter_intra.
+  int64_t top_intra_model_rd[TOP_INTRA_MODEL_COUNT];
+  for (int i = 0; i < TOP_INTRA_MODEL_COUNT; i++) {
+    top_intra_model_rd[i] = INT64_MAX;
+  }
+
+  const int use_angle_delta_bsize = av1_use_angle_delta(bsize);
+  const int use_angle_delta =
+      use_angle_delta_bsize && intra_mode_cfg->enable_angle_delta;
+  const int max_mode_idx =
+      (use_angle_delta && intra_mode_cfg->enable_directional_intra)
+          ? LUMA_MODE_COUNT
+          : INTRA_MODE_END;
+
+  // Initialize the rdcost corresponding to directional intra modes
+  // (V_PRED..D67_PRED, indexed by mode - V_PRED) when odd-delta pruning is
+  // active; only even-delta indices are read by
+  // prune_luma_odd_delta_angles_using_rd_cost().
+  int64_t intra_modes_rd_cost[DIRECTIONAL_MODES]
                              [SIZE_OF_ANGLE_DELTA_RD_COST_ARRAY];
-  if (use_angle_delta && intra_sf->prune_luma_odd_delta_angles_in_intra) {
-    for (int i = V_PRED; i <= D67_PRED; i++) {
-      if (!(allowed_mode_mask & (1 << i))) continue;
+  const bool prune_odd_angles =
+      intra_sf->prune_luma_odd_delta_angles_in_intra != 0 &&
+      max_mode_idx == LUMA_MODE_COUNT;
+  if (prune_odd_angles) {
+    for (int i = 0; i < DIRECTIONAL_MODES; i++) {
       for (int j = 0; j < SIZE_OF_ANGLE_DELTA_RD_COST_ARRAY; j += 2) {
         intra_modes_rd_cost[i][j] = INT64_MAX;
       }
@@ -1794,8 +2291,6 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
   }
 
   const TX_SIZE tx_size = AOMMIN(TX_32X32, max_txsize_lookup[bsize]);
-  const int reorder_delta_angle =
-      intra_sf->prune_luma_odd_delta_angles_in_intra != 0;
   const int base_model_rd_idx = intra_sf->top_intra_model_count_allowed - 1;
   static_assert(INTRA_MODES <= 16, "");
   assert(mbmi->bsize == bsize && !mbmi->use_intrabc);
@@ -1830,14 +2325,19 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
   if (av1_filter_intra_allowed_bsize(&cpi->common, bsize)) {
     dc_extra_cost += x->mode_costs.filter_intra_cost[bsize][0];
   }
-  const int use_angle_delta_bsize = av1_use_angle_delta(bsize);
   const int use_var_factor = (cpi->oxcf.mode == ALLINTRA) &&
                              (INTRA_RD_VAR_THRESH(cpi->oxcf.speed) > 0);
+  // Require MULTI_WINNER_MODE_OFF so winner-mode stats still see all evaluated
+  // modes; ALLINTRA is safe because intra_rd_variance_factor() >= 1.0.
+  const bool check_mode_header_bound =
+      multi_winner_mode_type == MULTI_WINNER_MODE_OFF;
+  const int min_tx_size_cost =
+      check_mode_header_bound ? get_min_tx_size_cost(x, bsize) : 0;
 
   for (int mode_idx = INTRA_MODE_START; mode_idx < max_mode_idx; ++mode_idx) {
     // Update mbmi for every mode_idx (do not skip disabled angle groups) so
     // mbmi->angle_delta[PLANE_TYPE_Y] at loop exit matches max_mode_idx - 1.
-    set_y_mode_and_delta_angle(mode_idx, mbmi, reorder_delta_angle);
+    set_y_mode_and_delta_angle(mode_idx, mbmi, prune_odd_angles);
     const PREDICTION_MODE mode = mbmi->mode;
     if (!(allowed_mode_mask & (1 << mode))) continue;
 
@@ -1845,10 +2345,15 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
     int this_rate, this_rate_tokenonly, s;
     int64_t this_distortion, this_rd;
     const int luma_delta_angle = mbmi->angle_delta[PLANE_TYPE_Y];
+    const int is_directional_mode = av1_is_directional_mode(mode);
 
-    if ((luma_delta_angle & 1) &&
+    if (is_directional_mode) {
+      assert(abs(luma_delta_angle) <= MAX_ANGLE_DELTA);
+    }
+
+    if (prune_odd_angles && is_directional_mode &&
         prune_luma_odd_delta_angles_using_rd_cost(
-            mbmi, intra_modes_rd_cost[mode], best_rd, reorder_delta_angle))
+            mbmi, intra_modes_rd_cost[mode - V_PRED], best_rd))
       continue;
 
     const int64_t this_model_rd =
@@ -1863,6 +2368,39 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
                            model_rd_index_for_pruning))
       continue;
 
+    int mode_info_cost = bmode_costs[mode];
+    if (mode == DC_PRED) {
+      mode_info_cost += dc_extra_cost;
+    } else {
+      mode_info_cost += base_non_dc_cost;
+      if (use_angle_delta_bsize && is_directional_mode) {
+        mode_info_cost +=
+            x->mode_costs.angle_delta_cost[mode - V_PRED]
+                                          [MAX_ANGLE_DELTA + luma_delta_angle];
+      }
+    }
+    assert(mode_info_cost ==
+           intra_mode_info_cost_y(cpi, x, mbmi, bsize, bmode_costs[mode], 0));
+    const bool need_rd_for_odd_prune =
+        prune_odd_angles && is_directional_mode && !(abs(luma_delta_angle) & 1);
+    if (check_mode_header_bound && best_rd < INT64_MAX) {
+      const int64_t header_rd =
+          RDCOST(x->rdmult, mode_info_cost + min_tx_size_cost, 0);
+      if (need_rd_for_odd_prune) {
+        // Even-delta directional modes feed
+        // prune_luma_odd_delta_angles_using_rd_cost(); skip only once header_rd
+        // exceeds its rd_thresh (best_rd + (best_rd >> 3)), leaving
+        // intra_modes_rd_cost initialized to INT64_MAX (tx_size/tx_type_map/
+        // winner stats are only consumed on evaluated improvements).
+        if (best_rd < (INT64_MAX >> 1) &&
+            header_rd > best_rd + (best_rd >> 3)) {
+          continue;
+        }
+      } else if (header_rd >= best_rd) {
+        continue;
+      }
+    }
+
     // Builds the actual prediction. The prediction from
     // model_intra_yrd_and_prune was just an estimation that did not take into
     // account the effect of txfm pipeline, so we need to redo it for real
@@ -1874,19 +2412,6 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
 
     if (this_rate_tokenonly == INT_MAX) continue;
 
-    int mode_info_cost = bmode_costs[mode];
-    if (mode == DC_PRED) {
-      mode_info_cost += dc_extra_cost;
-    } else {
-      mode_info_cost += base_non_dc_cost;
-      if (use_angle_delta_bsize && av1_is_directional_mode(mode)) {
-        mode_info_cost +=
-            x->mode_costs.angle_delta_cost[mode - V_PRED]
-                                          [MAX_ANGLE_DELTA + luma_delta_angle];
-      }
-    }
-    assert(mode_info_cost ==
-           intra_mode_info_cost_y(cpi, x, mbmi, bsize, bmode_costs[mode], 0));
     this_rate = this_rd_stats.rate + mode_info_cost;
     this_rd = RDCOST(x->rdmult, this_rate, this_distortion);
 
@@ -1895,13 +2420,16 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
       this_rd = (int64_t)(this_rd * intra_rd_variance_factor(cpi, x, bsize));
     }
 
-    intra_modes_rd_cost[mode][luma_delta_angle + MAX_ANGLE_DELTA + 1] = this_rd;
+    if (prune_odd_angles && is_directional_mode) {
+      intra_modes_rd_cost[mode - V_PRED]
+                         [luma_delta_angle + MAX_ANGLE_DELTA + 1] = this_rd;
+    }
 
     // Collect mode stats for multiwinner mode processing
-    const int txfm_search_done = 1;
-    store_winner_mode_stats(
-        cpi, x, mbmi, NULL, NULL, NULL, 0, NULL, bsize, this_rd,
-        cpi->sf.winner_mode_sf.multi_winner_mode_type, txfm_search_done);
+    if (multi_winner_mode_type != MULTI_WINNER_MODE_OFF) {
+      store_intra_winner_mode_stats(cpi, x, mbmi, bsize, this_rd,
+                                    multi_winner_mode_type);
+    }
     if (this_rd < best_rd) {
       if (!xd->lossless[mbmi->segment_id] &&
           block_signals_txsize(mbmi->bsize)) {
@@ -1948,62 +2476,10 @@ int64_t av1_rd_pick_intra_sby_mode(const AV1_COMP *const cpi, MACROBLOCK *x,
   // In multi-winner mode processing, perform tx search for few best modes
   // identified during mode evaluation. Winner mode processing uses best tx
   // configuration for tx search.
-  if (cpi->sf.winner_mode_sf.multi_winner_mode_type) {
-    int best_mode_idx = 0;
-    int block_width, block_height;
-    uint8_t *color_map_dst = xd->plane[PLANE_TYPE_Y].color_index_map;
-    av1_get_block_dimensions(bsize, AOM_PLANE_Y, xd, &block_width,
-                             &block_height, NULL, NULL);
-
-    for (int mode_idx = 0; mode_idx < x->winner_mode_count; mode_idx++) {
-      *mbmi = x->winner_mode_stats[mode_idx].mbmi;
-      if (is_winner_mode_processing_enabled(cpi, x, mbmi, 0)) {
-        // Restore color_map of palette mode before winner mode processing
-        if (mbmi->palette_mode_info.palette_size[0] > 0) {
-          uint8_t *color_map_src =
-              x->winner_mode_stats[mode_idx].color_index_map;
-          memcpy(color_map_dst, color_map_src,
-                 block_width * block_height * sizeof(*color_map_src));
-        }
-        // Set params for winner mode evaluation
-        set_mode_eval_params(cpi, x, WINNER_MODE_EVAL);
-
-        // Winner mode processing
-        // If previous searches use only the default tx type/no R-D optimization
-        // of quantized coeffs, do an extra search for the best tx type/better
-        // R-D optimization of quantized coeffs
-#if !CONFIG_REALTIME_ONLY
-        // Only the final candidate can preserve its pd->dst.buf luma recon into
-        // sbuv without being overwritten by a later candidate.
-        assert(!x->sby_cfl.valid);
-        x->sby_cfl.track = (mode_idx == x->winner_mode_count - 1)
-                               ? sby_cfl_can_track(cpi, x, mbmi)
-                               : 0;
-        x->sby_cfl.rewrote_txk = 0;
-#endif  // !CONFIG_REALTIME_ONLY
-        if (intra_block_yrd(cpi, x, bsize, bmode_costs, &best_rd, rate,
-                            rate_tokenonly, distortion, skippable, &best_mbmi,
-                            ctx)) {
-          best_mode_idx = mode_idx;
-#if !CONFIG_REALTIME_ONLY
-        } else {
-          // Clear in case a losing final candidate set valid=1 before failing
-          // RD.
-          x->sby_cfl.valid = 0;
-#endif  // !CONFIG_REALTIME_ONLY
-        }
-#if !CONFIG_REALTIME_ONLY
-        x->sby_cfl.track = 0;
-#endif  // !CONFIG_REALTIME_ONLY
-      }
-    }
-    // Copy color_map of palette mode for final winner mode
-    if (best_mbmi.palette_mode_info.palette_size[0] > 0) {
-      uint8_t *color_map_src =
-          x->winner_mode_stats[best_mode_idx].color_index_map;
-      memcpy(color_map_dst, color_map_src,
-             block_width * block_height * sizeof(*color_map_src));
-    }
+  if (multi_winner_mode_type != MULTI_WINNER_MODE_OFF) {
+    process_multi_winner_intra_modes(cpi, x, bsize, bmode_costs, &best_rd, rate,
+                                     rate_tokenonly, distortion, skippable,
+                                     &best_mbmi, ctx);
   } else {
     // If previous searches use only the default tx type/no R-D optimization of
     // quantized coeffs, do an extra search for the best tx type/better R-D
