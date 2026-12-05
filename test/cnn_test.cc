@@ -10,6 +10,7 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -2509,6 +2510,162 @@ TEST_F(CNNTest, TestMultiOutput) {
                      &thread_data, &output_struct, expected, MSE_FLOAT_TOL);
 
   aom_free(output_);
+}
+
+TEST_F(CNNTest, TestBranchConcatReuse) {
+  const float input[] = { 2.0f };
+  const float expected[] = { 51.0f };
+  float weights_l0[] = { 1.0f, 2.0f, 3.0f, 4.0f };
+  float bias_l0[] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  float weights_l1[] = { 1.0f, 1.0f, 1.0f, 1.0f };
+  float bias_l1[] = { 0.0f };
+  float weights_l2[] = { 0.5f };
+  float bias_l2[] = { 1.0f };
+  float weights_l3[] = { 1.0f, 2.0f };
+  float bias_l3[] = { 0.0f };
+
+  CNN_CONFIG cnn_config = {
+    4,  // num_layers
+    0,  // is_residue
+    0,  // ext_width
+    0,  // ext_height
+    0,  // strict_bounds
+    {
+        {
+            1,                  // in_channels
+            1,                  // filter_width
+            1,                  // filter_height
+            4,                  // out_channels
+            1,                  // skip_width
+            1,                  // skip_height
+            0,                  // maxpool
+            weights_l0,         // weights
+            bias_l0,            // bias
+            PADDING_SAME_ZERO,  // pad
+            NONE,               // activation
+            0,                  // deconvolve
+            0,                  // branch
+            BRANCH_NO_COPY,     // branch_copy_type
+            BRANCH_NOC,         // branch_combine_type
+            { 0, 0, 0 },        // branch_config
+            {},                 // bn_params
+            -1,                 // output_num
+        },
+        {
+            4,                  // in_channels
+            1,                  // filter_width
+            1,                  // filter_height
+            1,                  // out_channels
+            1,                  // skip_width
+            1,                  // skip_height
+            0,                  // maxpool
+            weights_l1,         // weights
+            bias_l1,            // bias
+            PADDING_SAME_ZERO,  // pad
+            NONE,               // activation
+            0,                  // deconvolve
+            0,                  // branch
+            BRANCH_OUTPUT,      // branch_copy_type
+            BRANCH_NOC,         // branch_combine_type
+            { 1 << 1, 0, 0 },   // branch_config
+            {},                 // bn_params
+            -1,                 // output_num
+        },
+        {
+            1,                  // in_channels
+            1,                  // filter_width
+            1,                  // filter_height
+            1,                  // out_channels
+            1,                  // skip_width
+            1,                  // skip_height
+            0,                  // maxpool
+            weights_l2,         // weights
+            bias_l2,            // bias
+            PADDING_SAME_ZERO,  // pad
+            NONE,               // activation
+            0,                  // deconvolve
+            0,                  // branch
+            BRANCH_NO_COPY,     // branch_copy_type
+            BRANCH_CAT,         // branch_combine_type
+            { 0, 0, 1 << 1 },   // branch_config
+            {},                 // bn_params
+            -1,                 // output_num
+        },
+        {
+            2,                  // in_channels
+            1,                  // filter_width
+            1,                  // filter_height
+            1,                  // out_channels
+            1,                  // skip_width
+            1,                  // skip_height
+            0,                  // maxpool
+            weights_l3,         // weights
+            bias_l3,            // bias
+            PADDING_SAME_ZERO,  // pad
+            NONE,               // activation
+            0,                  // deconvolve
+            0,                  // branch
+            BRANCH_NO_COPY,     // branch_copy_type
+            BRANCH_NOC,         // branch_combine_type
+            { 0, 0, 0 },        // branch_config
+            {},                 // bn_params
+            0,                  // output_num
+        },
+    },
+  };
+
+  CNN_THREAD_DATA thread_data = { 1, nullptr };
+  RunCNNTest(1, 1, input, expected, &cnn_config, 1, &thread_data,
+             MSE_FLOAT_TOL);
+}
+
+TEST_F(CNNTest, TestPredictImgInvalidDims) {
+  uint8_t img_lbd_buf[4] = { 0 };
+  uint16_t img_hbd_buf[4] = { 0 };
+  uint8_t *img_lbd[1] = { img_lbd_buf };
+  uint16_t *img_hbd[1] = { img_hbd_buf };
+  float out_buf[4] = { 0 };
+  float *out_ptrs[1] = { out_buf };
+  const int out_chs[1] = { 1 };
+  const int out_strides[1] = { 2 };
+  CNN_MULTI_OUT out = { 1, out_chs, out_strides, out_ptrs };
+  CNN_THREAD_DATA thread_data = { 1, nullptr };
+
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out(img_lbd, 2, 2, 2, nullptr,
+                                             &thread_data, &out));
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out_highbd(img_hbd, 2, 2, 2, nullptr,
+                                                    &thread_data, 8, &out));
+
+  CNN_CONFIG cfg = av1_intra_mode_cnn_partition_cnn_config;
+  cfg.num_layers = 0;
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out(img_lbd, 2, 2, 2, &cfg,
+                                             &thread_data, &out));
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out_highbd(img_hbd, 2, 2, 2, &cfg,
+                                                    &thread_data, 8, &out));
+
+  cfg.num_layers = CNN_MAX_LAYERS + 1;
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out(img_lbd, 2, 2, 2, &cfg,
+                                             &thread_data, &out));
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out_highbd(img_hbd, 2, 2, 2, &cfg,
+                                                    &thread_data, 8, &out));
+
+  cfg = av1_intra_mode_cnn_partition_cnn_config;
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out(img_lbd, 0, 2, 2, &cfg,
+                                             &thread_data, &out));
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out_highbd(img_hbd, 2, 0, 2, &cfg,
+                                                    &thread_data, 8, &out));
+
+  cfg.ext_width = -1;
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out(img_lbd, 2, 2, 2, &cfg,
+                                             &thread_data, &out));
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out_highbd(img_hbd, 2, 2, 2, &cfg,
+                                                    &thread_data, 8, &out));
+
+  cfg.ext_width = INT_MAX / 2;
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out(img_lbd, 4, 2, 2, &cfg,
+                                             &thread_data, &out));
+  EXPECT_FALSE(av1_cnn_predict_img_multi_out_highbd(img_hbd, 4, 2, 2, &cfg,
+                                                    &thread_data, 8, &out));
 }
 
 namespace {

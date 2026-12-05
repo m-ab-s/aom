@@ -149,8 +149,7 @@ static void intra_mode_cnn_partition(const AV1_COMMON *const cm, MACROBLOCK *x,
   const BLOCK_SIZE bsize = blk_params->bsize;
 
   const int bsize_idx = convert_bsize_to_idx(bsize);
-
-  if (bsize == BLOCK_128X128) {
+  if (bsize_idx <= 0) {
     return;
   }
 
@@ -303,6 +302,7 @@ static void intra_mode_cnn_partition(const AV1_COMMON *const cm, MACROBLOCK *x,
     dnn_features[f_idx++] = part_info->log_q;
   } else {
     assert(0 && "Invalid bsize in intra_cnn partition");
+    return;
   }
 
   // Make decision
