@@ -159,6 +159,101 @@ TEST_P(SumSSETest, ArbitraryWidthAndHeight) {
   RunTest(1, 0);
 }
 
+TEST_P(SumSSETest, EdgeValues) {
+  static constexpr int kEdgeSizes[][2] = { { 8, 128 }, { 16, 128 } };
+  static constexpr int16_t kExtremeVals[] = { (1 << 12) - 1, -((1 << 12) - 1) };
+  for (const auto &size : kEdgeSizes) {
+    const int width = size[0];
+    const int height = size[1];
+    const int strides[] = { width, 256 };
+    for (int stride : strides) {
+      for (int16_t val : kExtremeVals) {
+        for (int r = 0; r < height; ++r) {
+          for (int c = 0; c < width; ++c) {
+            src_[r * stride + c] = val;
+          }
+        }
+        int sum_ref = 777;
+        int sum_tst = 777;
+        const uint64_t sse_ref =
+            params_.ref_func(src_, stride, width, height, &sum_ref);
+        uint64_t sse_tst = 0;
+        API_REGISTER_STATE_CHECK(
+            sse_tst = params_.tst_func(src_, stride, width, height, &sum_tst));
+        EXPECT_EQ(sse_ref, sse_tst)
+            << "Error: SumSSE Edge Test [" << width << "x" << height
+            << ", stride=" << stride << "] C SSE does not match optimized.";
+        EXPECT_EQ(sum_ref, sum_tst)
+            << "Error: SumSSE Edge Test [" << width << "x" << height
+            << ", stride=" << stride << "] C Sum does not match optimized.";
+      }
+    }
+  }
+#if HAVE_AVX2
+  // SSE2/NEON lack non-positive bounds guards, 4x4 *sum += accumulation (SSE2),
+  // and 32-bit lane overflow guards on large heights, so these target AVX2.
+  if (params_.tst_func == &aom_sum_sse_2d_i16_avx2) {
+    static constexpr int kAvx2EdgeSizes[][2] = {
+      { 4, 4 },  { 4, 256 }, { 4, 260 }, { 8, 132 },  { 16, 132 },
+      { 32, 4 }, { 512, 4 }, { 528, 8 }, { 1024, 4 }, { 0, 4 },
+      { 4, 0 },  { 0, 0 },   { -16, 4 }, { 4, -4 }
+    };
+    for (const auto &size : kAvx2EdgeSizes) {
+      const int width = size[0];
+      const int height = size[1];
+      const int strides[] = {
+        width > 0 ? width + (width == 528 ? 8 : 0) : 4,
+        (width > 0 && width <= 16) ? (height <= 256 ? 256 : 128) : 0,
+      };
+      for (int stride : strides) {
+        if (stride == 0) continue;
+        for (int iter = 0; iter < 4; ++iter) {
+          if (width > 0 && height > 0) {
+            // Poison stride padding columns to catch over-reads.
+            for (int r = 0; r < height; ++r) {
+              for (int c = width; c < stride; ++c) {
+                src_[r * stride + c] = 1234;
+              }
+            }
+          }
+          if (iter < 2) {
+            const int16_t val = kExtremeVals[iter];
+            for (int r = 0; r < height; ++r) {
+              for (int c = 0; c < width; ++c) {
+                src_[r * stride + c] = val;
+              }
+            }
+          } else if (iter == 2) {
+            for (int r = 0; r < height; ++r) {
+              for (int c = 0; c < width; ++c) {
+                src_[r * stride + c] =
+                    ((r + c) & 1) ? kExtremeVals[0] : kExtremeVals[1];
+              }
+            }
+          } else {
+            if (width <= 0 || height <= 0) continue;
+            GenRandomData(width, height, stride);
+          }
+          int sum_ref = 777;
+          int sum_tst = 777;
+          const uint64_t sse_ref =
+              params_.ref_func(src_, stride, width, height, &sum_ref);
+          uint64_t sse_tst = 0;
+          API_REGISTER_STATE_CHECK(sse_tst = params_.tst_func(
+                                       src_, stride, width, height, &sum_tst));
+          EXPECT_EQ(sse_ref, sse_tst)
+              << "Error: SumSSE AVX2 Edge Test [" << width << "x" << height
+              << ", stride=" << stride << "] C SSE does not match optimized.";
+          EXPECT_EQ(sum_ref, sum_tst)
+              << "Error: SumSSE AVX2 Edge Test [" << width << "x" << height
+              << ", stride=" << stride << "] C Sum does not match optimized.";
+        }
+      }
+    }
+  }
+#endif  // HAVE_AVX2
+}
+
 TEST_P(SumSSETest, DISABLED_Speed) { RunSpeedTest(); }
 
 #if HAVE_SSE2

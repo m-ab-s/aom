@@ -160,6 +160,93 @@ TEST_P(SumSquaresTest, ArbitraryWidthAndHeight) {
   RunTest(true, false);
 }
 
+TEST_P(SumSquaresTest, EdgeValues) {
+  static constexpr int kEdgeSizes[][2] = { { 8, 128 }, { 16, 128 } };
+  static constexpr int16_t kExtremeVals[] = { kInt13Max, -kInt13Max };
+  for (const auto &size : kEdgeSizes) {
+    const int width = size[0];
+    const int height = size[1];
+    const int strides[] = { width, 256 };
+    for (int stride : strides) {
+      for (int16_t val : kExtremeVals) {
+        for (int r = 0; r < height; ++r) {
+          for (int c = 0; c < width; ++c) {
+            src_[r * stride + c] = val;
+          }
+        }
+        const uint64_t res_ref = params_.ref_func(src_, stride, width, height);
+        uint64_t res_tst;
+        API_REGISTER_STATE_CHECK(
+            res_tst = params_.tst_func(src_, stride, width, height));
+        EXPECT_EQ(res_ref, res_tst)
+            << "Error: Sum Squares Edge Test [" << width << "x" << height
+            << ", stride=" << stride
+            << "] C output does not match optimized output.";
+      }
+    }
+  }
+#if HAVE_AVX2
+  // SSE2/NEON lack non-positive bounds guards and overflow 32-bit lanes on
+  // large heights (e.g., 4x260, 8x132), so these edge cases target AVX2.
+  if (params_.tst_func == &aom_sum_squares_2d_i16_avx2) {
+    static constexpr int kAvx2EdgeSizes[][2] = {
+      { 4, 256 }, { 4, 260 }, { 8, 132 },  { 16, 132 }, { 32, 4 },
+      { 512, 4 }, { 528, 8 }, { 1024, 4 }, { 0, 4 },    { 4, 0 },
+      { 0, 0 },   { -16, 4 }, { 4, -4 }
+    };
+    for (const auto &size : kAvx2EdgeSizes) {
+      const int width = size[0];
+      const int height = size[1];
+      const int strides[] = {
+        width > 0 ? width + (width == 528 ? 8 : 0) : 4,
+        (width > 0 && width <= 16) ? (height <= 256 ? 256 : 128) : 0,
+      };
+      for (int stride : strides) {
+        if (stride == 0) continue;
+        for (int iter = 0; iter < 4; ++iter) {
+          if (width > 0 && height > 0) {
+            // Poison stride padding columns to catch over-reads.
+            for (int r = 0; r < height; ++r) {
+              for (int c = width; c < stride; ++c) {
+                src_[r * stride + c] = 1234;
+              }
+            }
+          }
+          if (iter < 2) {
+            const int16_t val = kExtremeVals[iter];
+            for (int r = 0; r < height; ++r) {
+              for (int c = 0; c < width; ++c) {
+                src_[r * stride + c] = val;
+              }
+            }
+          } else if (iter == 2) {
+            for (int r = 0; r < height; ++r) {
+              for (int c = 0; c < width; ++c) {
+                src_[r * stride + c] = ((r + c) & 1)
+                                           ? kInt13Max
+                                           : static_cast<int16_t>(-kInt13Max);
+              }
+            }
+          } else {
+            if (width <= 0 || height <= 0) continue;
+            GenRandomData(width, height, stride);
+          }
+          const uint64_t res_ref =
+              params_.ref_func(src_, stride, width, height);
+          uint64_t res_tst;
+          API_REGISTER_STATE_CHECK(
+              res_tst = params_.tst_func(src_, stride, width, height));
+          EXPECT_EQ(res_ref, res_tst)
+              << "Error: Sum Squares AVX2 Edge Test [" << width << "x" << height
+              << ", stride=" << stride
+              << "] C output does not match optimized output.";
+        }
+      }
+    }
+  }
+#endif  // HAVE_AVX2
+}
+
 TEST_P(SumSquaresTest, DISABLED_Speed) { RunSpeedTest(); }
 
 #if HAVE_SSE2
