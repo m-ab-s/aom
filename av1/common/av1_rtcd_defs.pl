@@ -502,6 +502,8 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   specialize qw/av1_get_nz_map_contexts sse2 neon/;
   add_proto qw/void av1_txb_init_levels/, "const tran_low_t *const coeff, const int width, const int height, uint8_t *const levels";
   specialize qw/av1_txb_init_levels sse4_1 avx2 neon/;
+  add_proto qw/int av1_cost_coeffs_txb_2d/, "const tran_low_t *const qcoeff, const int16_t *const scan, const int16_t *const iscan, const int eob, const TX_SIZE tx_size, const int dc_sign_ctx, const int base_cost[][8], const int base_eob_cost[][4], const int lps_cost[][16], const int dc_sign_cost[][2]";
+  specialize qw/av1_cost_coeffs_txb_2d avx2/;
 
   add_proto qw/uint64_t av1_wedge_sse_from_residuals/, "const int16_t *r1, const int16_t *d, const uint8_t *m, int N";
   specialize qw/av1_wedge_sse_from_residuals sse2 avx2 neon sve/;
