@@ -10,7 +10,10 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "av1/common/pred_common.h"
@@ -32,6 +35,9 @@
 #define AV1_K_MEANS_DIM 2
 #include "av1/encoder/k_means_template.h"
 #undef AV1_K_MEANS_DIM
+
+static_assert(PALETTE_MAX_SIZE == 8 && PALETTE_MIN_SIZE == 2,
+              "palette rate bounds assume 2..8 colors");
 
 /*!\brief Removes duplicated centroid indices.
  *
@@ -225,6 +231,39 @@ static inline void optimize_palette_colors(uint16_t *color_cache, int n_cache,
   }
 }
 
+/*!\brief Lower-bound the color-index map coding cost for an n-color palette. */
+static inline int min_palette_color_map_cost(
+    const int (*color_cost)[PALETTE_COLOR_INDEX_CONTEXTS][PALETTE_COLORS],
+    int n, int rows, int cols) {
+  assert(n >= PALETTE_MIN_SIZE && n <= PALETTE_MAX_SIZE);
+  assert(rows >= 1 && cols >= 1);
+  const int palette_size_idx = n - PALETTE_MIN_SIZE;
+  // Row 0 / col 0 pixels have at most one causal neighbor -> ctx 0;
+  // interior pixels (row >= 1 && col >= 1) only use ctx 1..4.
+  const int *const edge_costs = color_cost[palette_size_idx][0];
+  int min_edge_cost = edge_costs[0];
+  for (int i = 1; i < n; ++i) {
+    if (edge_costs[i] < min_edge_cost) min_edge_cost = edge_costs[i];
+  }
+  int min_interior_cost = color_cost[palette_size_idx][1][0];
+  for (int ctx = 1; ctx < PALETTE_COLOR_INDEX_CONTEXTS; ++ctx) {
+    for (int i = 0; i < n; ++i) {
+      if (color_cost[palette_size_idx][ctx][i] < min_interior_cost) {
+        min_interior_cost = color_cost[palette_size_idx][ctx][i];
+      }
+    }
+  }
+  return (rows + cols - 2) * min_edge_cost +
+         (rows - 1) * (cols - 1) * min_interior_cost;
+}
+
+static inline bool palette_rate_bounds_allowed(const AV1_COMP *cpi) {
+  return cpi->sf.winner_mode_sf.multi_winner_mode_type ==
+             MULTI_WINNER_MODE_OFF &&
+         !cpi->sf.rt_sf.discount_color_cost &&
+         cpi->oxcf.algo_cfg.sharpness != 3;
+}
+
 /*!\brief Calculate the luma palette cost from a given color palette
  *
  * \ingroup palette_mode_search
@@ -240,7 +279,8 @@ static inline void palette_rd_y(
     int *rate, int *rate_tokenonly, int64_t *distortion, uint8_t *skippable,
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *tx_type_map,
     int *beat_best_palette_rd, bool *do_header_rd_based_breakout,
-    int discount_color_cost) {
+    int discount_color_cost, const int *min_rate_prefix,
+    const int *min_map_rate) {
   if (do_header_rd_based_breakout != NULL) *do_header_rd_based_breakout = false;
   optimize_palette_colors(color_cache, n_cache, n, 1, centroids,
                           cpi->common.seq_params->bit_depth);
@@ -249,6 +289,30 @@ static inline void palette_rd_y(
     // Too few unique colors to create a palette. And DC_PRED will work
     // well for that case anyway. So skip.
     return;
+  }
+  assert(num_unique_colors <= PALETTE_MAX_SIZE);
+  const bool bounds_allowed = palette_rate_bounds_allowed(cpi);
+  assert((min_rate_prefix == NULL) == (min_map_rate == NULL));
+  assert(
+      IMPLIES(min_rate_prefix != NULL, bounds_allowed && *best_rd < INT64_MAX));
+  // Less aggressive pruning when prune_luma_palette_size_search_level == 1.
+  const int header_rd_shift =
+      (cpi->sf.intra_sf.prune_luma_palette_size_search_level == 1) ? 1 : 0;
+  // Reuse min_rate_prefix[num_unique_colors] (<= the exact bound for
+  // num_unique_colors) to skip av1_palette_color_cost_y() without passing a
+  // third rate array.
+  if (min_rate_prefix != NULL) {
+    const int64_t min_prefix_rd =
+        RDCOST(x->rdmult, min_rate_prefix[num_unique_colors], 0);
+    if (do_header_rd_based_gating) {
+      assert(do_header_rd_based_breakout != NULL);
+      if ((min_prefix_rd >> header_rd_shift) > *best_rd) {
+        *do_header_rd_based_breakout = true;
+        return;
+      }
+    } else if (min_prefix_rd >= *best_rd) {
+      return;
+    }
   }
   PALETTE_MODE_INFO *const pmi = &mbmi->palette_mode_info;
   if (cpi->common.seq_params->use_highbitdepth) {
@@ -264,6 +328,37 @@ static inline void palette_rd_y(
   pmi->palette_size[0] = num_unique_colors;
   MACROBLOCKD *const xd = &x->e_mbd;
   uint8_t *const color_map = xd->plane[0].color_index_map;
+
+  int y_header_without_map = 0;
+  const bool check_y_header =
+      do_header_rd_based_gating || (bounds_allowed && *best_rd < INT64_MAX);
+  if (check_y_header) {
+    const ModeCosts *const mode_costs = &x->mode_costs;
+    const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
+    const int mode_ctx = av1_get_palette_mode_ctx(xd);
+    y_header_without_map =
+        dc_mode_cost + mode_costs->palette_y_mode_cost[bsize_ctx][mode_ctx][1] +
+        mode_costs->palette_y_size_cost[bsize_ctx]
+                                       [num_unique_colors - PALETTE_MIN_SIZE] +
+        av1_palette_color_cost_y(pmi, color_cache, n_cache,
+                                 cpi->common.seq_params->bit_depth) +
+        (av1_allow_intrabc(&cpi->common) ? mode_costs->intrabc_cost[0] : 0);
+    if (min_map_rate != NULL) {
+      const int min_header_rate =
+          y_header_without_map + min_map_rate[num_unique_colors];
+      const int64_t min_header_rd = RDCOST(x->rdmult, min_header_rate, 0);
+      if (do_header_rd_based_gating) {
+        assert(do_header_rd_based_breakout != NULL);
+        if ((min_header_rd >> header_rd_shift) > *best_rd) {
+          *do_header_rd_based_breakout = true;
+          return;
+        }
+      } else if (min_header_rd >= *best_rd) {
+        return;
+      }
+    }
+  }
+
   int block_width, block_height, rows, cols;
   av1_get_block_dimensions(bsize, 0, xd, &block_width, &block_height, &rows,
                            &cols);
@@ -274,20 +369,30 @@ static inline void palette_rd_y(
   RD_STATS tokenonly_rd_stats;
   int this_rate;
 
-  if (do_header_rd_based_gating) {
-    assert(do_header_rd_based_breakout != NULL);
-    const int palette_mode_rate = intra_mode_info_cost_y(
-        cpi, x, mbmi, bsize, dc_mode_cost, discount_color_cost);
+  if (check_y_header) {
+    const int palette_mode_rate =
+        y_header_without_map +
+        write_uniform_cost(num_unique_colors, color_map[0]) +
+        (discount_color_cost ? 0
+                             : av1_cost_color_map(x, AOM_PLANE_Y, bsize,
+                                                  mbmi->tx_size, PALETTE_MAP));
+    assert(palette_mode_rate == intra_mode_info_cost_y(cpi, x, mbmi, bsize,
+                                                       dc_mode_cost,
+                                                       discount_color_cost));
     const int64_t header_rd = RDCOST(x->rdmult, palette_mode_rate, 0);
-    // Less aggressive pruning when prune_luma_palette_size_search_level == 1.
-    const int header_rd_shift =
-        (cpi->sf.intra_sf.prune_luma_palette_size_search_level == 1) ? 1 : 0;
-    // Terminate further palette_size search, if the header cost corresponding
-    // to lower palette_size is more than *best_rd << header_rd_shift. This
-    // logic is implemented with a right shift in the LHS to prevent a possible
-    // overflow with the left shift in RHS.
-    if ((header_rd >> header_rd_shift) > *best_rd) {
-      *do_header_rd_based_breakout = true;
+    if (do_header_rd_based_gating) {
+      assert(do_header_rd_based_breakout != NULL);
+      // Terminate further palette_size search, if the header cost
+      // corresponding to lower palette_size is more than
+      // *best_rd << header_rd_shift. This logic is implemented with a right
+      // shift in the LHS to prevent a possible overflow with the left shift
+      // in RHS.
+      if ((header_rd >> header_rd_shift) > *best_rd) {
+        *do_header_rd_based_breakout = true;
+        return;
+      }
+    }
+    if (bounds_allowed && header_rd >= *best_rd) {
       return;
     }
     av1_pick_uniform_tx_size_type_yrd(cpi, x, &tokenonly_rd_stats, bsize,
@@ -346,15 +451,30 @@ static inline int perform_top_color_palette_search(
     int n_cache, MB_MODE_INFO *best_mbmi, uint8_t *best_palette_color_map,
     int64_t *best_rd, int *rate, int *rate_tokenonly, int64_t *distortion,
     uint8_t *skippable, int *beat_best_rd, PICK_MODE_CONTEXT *ctx,
-    uint8_t *tx_type_map, int discount_color_cost) {
+    uint8_t *tx_type_map, int discount_color_cost, const int *min_rate_prefix,
+    const int *min_map_rate) {
   int16_t centroids[PALETTE_MAX_SIZE];
   int n = start_n;
   int top_color_winner = end_n;
+  assert(IMPLIES(min_rate_prefix != NULL,
+                 palette_rate_bounds_allowed(cpi) && *best_rd < INT64_MAX));
   /* clang-format off */
   assert(IMPLIES(step_size < 0, start_n > end_n));
   /* clang-format on */
   assert(IMPLIES(step_size > 0, start_n < end_n));
   while (!is_iter_over(n, end_n, step_size)) {
+    assert(n >= PALETTE_MIN_SIZE && n <= PALETTE_MAX_SIZE);
+    // Header-RD early breakout must wait for remove_duplicates() inside
+    // palette_rd_y() when do_header_rd_based_gating is active.
+    if (!do_header_rd_based_gating && min_rate_prefix != NULL &&
+        RDCOST(x->rdmult, min_rate_prefix[n], 0) >= *best_rd) {
+      *last_n_searched = n;
+      if (cpi->sf.intra_sf.prune_palette_search_level == 2) {
+        return top_color_winner;
+      }
+      n += step_size;
+      continue;
+    }
     int beat_best_palette_rd = 0;
     bool do_header_rd_based_breakout = false;
     memcpy(centroids, top_colors, n * sizeof(top_colors[0]));
@@ -363,7 +483,7 @@ static inline int perform_top_color_palette_search(
                  best_palette_color_map, best_rd, rate, rate_tokenonly,
                  distortion, skippable, beat_best_rd, ctx, tx_type_map,
                  &beat_best_palette_rd, &do_header_rd_based_breakout,
-                 discount_color_cost);
+                 discount_color_cost, min_rate_prefix, min_map_rate);
     *last_n_searched = n;
     if (do_header_rd_based_breakout) {
       // Terminate palette_size search by setting last_n_searched to end_n.
@@ -394,16 +514,29 @@ static inline int perform_k_means_palette_search(
     int64_t *best_rd, int *rate, int *rate_tokenonly, int64_t *distortion,
     uint8_t *skippable, int *beat_best_rd, PICK_MODE_CONTEXT *ctx,
     uint8_t *tx_type_map, uint8_t *color_map, int data_points,
-    int discount_color_cost) {
+    int discount_color_cost, const int *min_rate_prefix,
+    const int *min_map_rate) {
   int16_t centroids[PALETTE_MAX_SIZE];
   const int max_itr = 50;
   int n = start_n;
   int top_color_winner = end_n;
+  assert(IMPLIES(min_rate_prefix != NULL,
+                 palette_rate_bounds_allowed(cpi) && *best_rd < INT64_MAX));
   /* clang-format off */
   assert(IMPLIES(step_size < 0, start_n > end_n));
   /* clang-format on */
   assert(IMPLIES(step_size > 0, start_n < end_n));
   while (!is_iter_over(n, end_n, step_size)) {
+    assert(n >= PALETTE_MIN_SIZE && n <= PALETTE_MAX_SIZE);
+    if (!do_header_rd_based_gating && min_rate_prefix != NULL &&
+        RDCOST(x->rdmult, min_rate_prefix[n], 0) >= *best_rd) {
+      *last_n_searched = n;
+      if (cpi->sf.intra_sf.prune_palette_search_level == 2) {
+        return top_color_winner;
+      }
+      n += step_size;
+      continue;
+    }
     int beat_best_palette_rd = 0;
     bool do_header_rd_based_breakout = false;
     for (int i = 0; i < n; ++i) {
@@ -416,7 +549,7 @@ static inline int perform_k_means_palette_search(
                  best_palette_color_map, best_rd, rate, rate_tokenonly,
                  distortion, skippable, beat_best_rd, ctx, tx_type_map,
                  &beat_best_palette_rd, &do_header_rd_based_breakout,
-                 discount_color_cost);
+                 discount_color_cost, min_rate_prefix, min_map_rate);
     *last_n_searched = n;
     if (do_header_rd_based_breakout) {
       // Terminate palette_size search by setting last_n_searched to end_n.
@@ -496,15 +629,18 @@ struct ColorCount {
   int count;
 };
 
-static void find_top_colors(const int *const count_buf, int bit_depth,
-                            int n_colors, int16_t *top_colors) {
+static void find_top_colors(const int *const count_buf, int lower_bound,
+                            int upper_bound, int n_colors,
+                            int16_t *top_colors) {
   assert(n_colors >= PALETTE_MIN_SIZE && n_colors <= PALETTE_MAX_SIZE);
+  assert(lower_bound >= 0 && lower_bound <= upper_bound &&
+         upper_bound < (1 << 12));
   // Top color array, serving as a priority queue if more than n_colors are
   // found.
   struct ColorCount top_color_counts[PALETTE_MAX_SIZE] = { { 0 } };
   int n_color_count = 0;
   int min_count = 0;
-  for (int i = 0; i < (1 << bit_depth); ++i) {
+  for (int i = lower_bound; i <= upper_bound; ++i) {
     const int count = count_buf[i];
     if (count > min_count) {
       int j = n_color_count < n_colors ? n_color_count++ : n_colors - 1;
@@ -524,6 +660,50 @@ static void find_top_colors(const int *const count_buf, int bit_depth,
   }
 }
 
+/*!\brief Precompute prefix minima of palette header + color-map bit costs. */
+static void compute_min_y_palette_rates(
+    const AV1_COMP *cpi, const MACROBLOCK *x, BLOCK_SIZE bsize,
+    int dc_mode_cost, int n_cache, int rows, int cols,
+    int min_rate_prefix[PALETTE_MAX_SIZE + 1],
+    int min_map_rate[PALETTE_MAX_SIZE + 1]) {
+  // Minimum tail delta bits: sum of ceil(log2(m)) for m = 1..(k - 2) from the
+  // shrinking delta range in delta_encode_cost().
+  static const int kMinTailDeltaBits[PALETTE_MAX_SIZE + 1] = { 0, 0, 0, 0, 1,
+                                                               3, 5, 8, 11 };
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
+  const int mode_ctx = av1_get_palette_mode_ctx(xd);
+  const int bit_depth = cpi->common.seq_params->bit_depth;
+  assert(rows >= 1 && cols >= 1);
+  assert(bit_depth >= 8 && bit_depth <= 12);
+  assert(n_cache >= 0);
+  int base_rate =
+      dc_mode_cost + mode_costs->palette_y_mode_cost[bsize_ctx][mode_ctx][1];
+  if (av1_allow_intrabc(&cpi->common)) base_rate += mode_costs->intrabc_cost[0];
+  int best_so_far = INT_MAX;
+  for (int k = PALETTE_MIN_SIZE; k <= PALETTE_MAX_SIZE; ++k) {
+    const int n_out = k > n_cache ? k - n_cache : 0;
+    const int uncached_bits =
+        n_out == 0 ? 0
+                   : (n_out == 1 ? bit_depth
+                                 : (bit_depth + 2 + (bit_depth - 3) +
+                                    kMinTailDeltaBits[n_out]));
+    const int color_bits = n_cache + uncached_bits;
+    // Uniform code length is minimized at index 0.
+    const int map_rate = write_uniform_cost(k, 0) +
+                         min_palette_color_map_cost(
+                             mode_costs->palette_y_color_cost, k, rows, cols);
+    min_map_rate[k] = map_rate;
+    const int palette_rate =
+        base_rate +
+        mode_costs->palette_y_size_cost[bsize_ctx][k - PALETTE_MIN_SIZE] +
+        map_rate + av1_cost_literal(color_bits);
+    if (palette_rate < best_so_far) best_so_far = palette_rate;
+    min_rate_prefix[k] = best_so_far;
+  }
+}
+
 void av1_rd_pick_palette_intra_sby(
     const AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int dc_mode_cost,
     MB_MODE_INFO *best_mbmi, uint8_t *best_palette_color_map, int64_t *best_rd,
@@ -536,6 +716,7 @@ void av1_rd_pick_palette_intra_sby(
                            bsize));
   assert(PALETTE_MAX_SIZE == 8);
   assert(PALETTE_MIN_SIZE == 2);
+  assert(best_mbmi->palette_mode_info.palette_size[0] == 0);
 
   const int src_stride = x->plane[0].src.stride;
   const uint8_t *const src = x->plane[0].src.buf;
@@ -547,6 +728,34 @@ void av1_rd_pick_palette_intra_sby(
   const int bit_depth = seq_params->bit_depth;
   const int discount_color_cost = cpi->sf.rt_sf.discount_color_cost;
   int unused;
+
+  uint16_t color_cache[2 * PALETTE_MAX_SIZE];
+  int n_cache = 0;
+  int min_rate_prefix[PALETTE_MAX_SIZE + 1];
+  int min_map_rate[PALETTE_MAX_SIZE + 1];
+  // Precompute rate lower bounds only when palette_rate_bounds_allowed()
+  // holds and an existing best_rd < INT64_MAX exists to prune against:
+  // - MULTI_WINNER_MODE_OFF: store_winner_mode_stats() needs losing modes;
+  // - !discount_color_cost: --rt omits av1_cost_color_map() from
+  //   intra_mode_info_cost_y(), so min_map_rate[] is not a valid lower bound;
+  // - sharpness != 3: av1_get_variance_stats() reads dst.buf side effects
+  //   from skipped tx searches.
+  const bool check_min_y_rate =
+      palette_rate_bounds_allowed(cpi) && *best_rd < INT64_MAX;
+  if (check_min_y_rate) {
+    n_cache = av1_get_palette_cache(xd, AOM_PLANE_Y, color_cache);
+    compute_min_y_palette_rates(cpi, x, bsize, dc_mode_cost, n_cache, rows,
+                                cols, min_rate_prefix, min_map_rate);
+    if (RDCOST(x->rdmult, min_rate_prefix[PALETTE_MAX_SIZE], 0) >= *best_rd) {
+      // Callers enter with *best_mbmi having palette_size[0] == 0, and
+      // palette_tries_idtx() only reads palette_luma_colors when
+      // palette_size[0] > 0, so skipping av1_count_colors* and trailing
+      // best_palette_color_map memcpy is bit-exact.
+      x->palette_luma_colors = 0;
+      *mbmi = *best_mbmi;
+      return;
+    }
+  }
 
   int count_buf[1 << 12];  // Maximum (1 << 12) color levels.
   int colors, colors_threshold = 0;
@@ -583,6 +792,20 @@ void av1_rd_pick_palette_intra_sby(
     if (norm_color_dist < 8000) color_thresh_palette += 20;
   }
   if (colors_threshold > 1 && colors_threshold <= color_thresh_palette) {
+    const int max_n = AOMMIN(colors, PALETTE_MAX_SIZE);
+    assert(max_n >= PALETTE_MIN_SIZE);
+    if (check_min_y_rate && max_n < PALETTE_MAX_SIZE &&
+        RDCOST(x->rdmult, min_rate_prefix[max_n], 0) >= *best_rd) {
+      // Callers enter with *best_mbmi having palette_size[0] == 0.
+      *mbmi = *best_mbmi;
+      return;
+    }
+    if (!check_min_y_rate) {
+      n_cache = av1_get_palette_cache(xd, AOM_PLANE_Y, color_cache);
+    }
+    const int *const y_min_rate_prefix =
+        check_min_y_rate ? min_rate_prefix : NULL;
+    const int *const y_min_map_rate = check_min_y_rate ? min_map_rate : NULL;
     int16_t *const data = x->palette_buffer->kmeans_data_buf;
     int16_t centroids[PALETTE_MAX_SIZE];
     int lower_bound, upper_bound;
@@ -592,12 +815,14 @@ void av1_rd_pick_palette_intra_sby(
     mbmi->mode = DC_PRED;
     mbmi->filter_intra_mode_info.use_filter_intra = 0;
 
-    uint16_t color_cache[2 * PALETTE_MAX_SIZE];
-    const int n_cache = av1_get_palette_cache(xd, 0, color_cache);
-
     // Find the dominant colors, stored in top_colors[].
+    // Clamp bounds to count_buf's initialized [0, (1 << bit_depth) - 1] range
+    // in case unvalidated highbd input contains out-of-range samples.
+    const int max_hist_val = (1 << bit_depth) - 1;
+    const int hist_lower_bound = AOMMIN(lower_bound, max_hist_val);
+    const int hist_upper_bound = AOMMIN(upper_bound, max_hist_val);
     int16_t top_colors[PALETTE_MAX_SIZE] = { 0 };
-    find_top_colors(count_buf, bit_depth, AOMMIN(colors, PALETTE_MAX_SIZE),
+    find_top_colors(count_buf, hist_lower_bound, hist_upper_bound, max_n,
                     top_colors);
 
     // The following are the approaches used for header rdcost based gating
@@ -642,7 +867,6 @@ void av1_rd_pick_palette_intra_sby(
 
       // Choose the start index and step size for coarse search based on number
       // of colors
-      const int max_n = AOMMIN(colors, PALETTE_MAX_SIZE);
       const int min_n = start_n_lookup_table[max_n];
       const int step_size = step_size_lookup_table[max_n];
       assert(min_n >= PALETTE_MIN_SIZE);
@@ -652,7 +876,7 @@ void av1_rd_pick_palette_intra_sby(
           step_size, do_header_rd_based_gating, &unused, color_cache, n_cache,
           best_mbmi, best_palette_color_map, best_rd, rate, rate_tokenonly,
           distortion, skippable, beat_best_rd, ctx, tx_type_map,
-          discount_color_cost);
+          discount_color_cost, y_min_rate_prefix, y_min_map_rate);
       // Evaluate neighbors for the winner color (if winner is found) in the
       // above coarse search for dominant colors
       if (top_color_winner <= max_n) {
@@ -666,7 +890,7 @@ void av1_rd_pick_palette_intra_sby(
             /*do_header_rd_based_gating=*/false, &unused, color_cache, n_cache,
             best_mbmi, best_palette_color_map, best_rd, rate, rate_tokenonly,
             distortion, skippable, beat_best_rd, ctx, tx_type_map,
-            discount_color_cost);
+            discount_color_cost, y_min_rate_prefix, y_min_map_rate);
       }
       // K-means clustering.
       // Perform k-means coarse palette search to find the winner candidate
@@ -675,7 +899,8 @@ void av1_rd_pick_palette_intra_sby(
           min_n, max_n + 1, step_size, do_header_rd_based_gating, &unused,
           color_cache, n_cache, best_mbmi, best_palette_color_map, best_rd,
           rate, rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-          tx_type_map, color_map, rows * cols, discount_color_cost);
+          tx_type_map, color_map, rows * cols, discount_color_cost,
+          y_min_rate_prefix, y_min_map_rate);
       // Evaluate neighbors for the winner color (if winner is found) in the
       // above coarse search for k-means
       if (k_means_winner <= max_n) {
@@ -689,11 +914,11 @@ void av1_rd_pick_palette_intra_sby(
             /*do_header_rd_based_gating=*/false, &unused, color_cache, n_cache,
             best_mbmi, best_palette_color_map, best_rd, rate, rate_tokenonly,
             distortion, skippable, beat_best_rd, ctx, tx_type_map, color_map,
-            rows * cols, discount_color_cost);
+            rows * cols, discount_color_cost, y_min_rate_prefix,
+            y_min_map_rate);
       }
     } else {
-      const int max_n = AOMMIN(colors, PALETTE_MAX_SIZE),
-                min_n = PALETTE_MIN_SIZE;
+      const int min_n = PALETTE_MIN_SIZE;
       // Perform top color palette search in ascending order
       int last_n_searched = min_n;
       perform_top_color_palette_search(
@@ -701,7 +926,7 @@ void av1_rd_pick_palette_intra_sby(
           1, do_header_rd_based_gating, &last_n_searched, color_cache, n_cache,
           best_mbmi, best_palette_color_map, best_rd, rate, rate_tokenonly,
           distortion, skippable, beat_best_rd, ctx, tx_type_map,
-          discount_color_cost);
+          discount_color_cost, y_min_rate_prefix, y_min_map_rate);
       if (last_n_searched < max_n) {
         // Search in descending order until we get to the previous best
         perform_top_color_palette_search(
@@ -709,7 +934,8 @@ void av1_rd_pick_palette_intra_sby(
             last_n_searched, -1, /*do_header_rd_based_gating=*/false, &unused,
             color_cache, n_cache, best_mbmi, best_palette_color_map, best_rd,
             rate, rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-            tx_type_map, discount_color_cost);
+            tx_type_map, discount_color_cost, y_min_rate_prefix,
+            y_min_map_rate);
       }
       // K-means clustering.
       if (colors == PALETTE_MIN_SIZE) {
@@ -721,7 +947,8 @@ void av1_rd_pick_palette_intra_sby(
                      color_cache, n_cache, /*do_header_rd_based_gating=*/false,
                      best_mbmi, best_palette_color_map, best_rd, rate,
                      rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-                     tx_type_map, NULL, NULL, discount_color_cost);
+                     tx_type_map, NULL, NULL, discount_color_cost,
+                     y_min_rate_prefix, y_min_map_rate);
       } else {
         // Perform k-means palette search in ascending order
         last_n_searched = min_n;
@@ -730,7 +957,8 @@ void av1_rd_pick_palette_intra_sby(
             min_n, max_n + 1, 1, do_header_rd_based_gating, &last_n_searched,
             color_cache, n_cache, best_mbmi, best_palette_color_map, best_rd,
             rate, rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-            tx_type_map, color_map, rows * cols, discount_color_cost);
+            tx_type_map, color_map, rows * cols, discount_color_cost,
+            y_min_rate_prefix, y_min_map_rate);
         if (last_n_searched < max_n) {
           // Search in descending order until we get to the previous best
           perform_k_means_palette_search(
@@ -739,7 +967,7 @@ void av1_rd_pick_palette_intra_sby(
               &unused, color_cache, n_cache, best_mbmi, best_palette_color_map,
               best_rd, rate, rate_tokenonly, distortion, skippable,
               beat_best_rd, ctx, tx_type_map, color_map, rows * cols,
-              discount_color_cost);
+              discount_color_cost, y_min_rate_prefix, y_min_map_rate);
         }
       }
     }
@@ -750,6 +978,46 @@ void av1_rd_pick_palette_intra_sby(
            block_width * block_height * sizeof(best_palette_color_map[0]));
   }
   *mbmi = *best_mbmi;
+}
+
+/*!\brief Precompute per-size chroma palette rate lower bounds. */
+static int compute_min_uv_palette_rates(
+    const MACROBLOCK *x, BLOCK_SIZE bsize, int dc_mode_cost, int n_cache,
+    int bit_depth, int rows, int cols, bool y_palette_active,
+    int min_uv_rate[PALETTE_MAX_SIZE + 1],
+    int min_uv_map_rate[PALETTE_MAX_SIZE + 1]) {
+  assert(rows >= 1 && cols >= 1);
+  assert(bit_depth >= 8 && bit_depth <= 12);
+  assert(n_cache >= 0);
+  const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  const int uv_base_rate =
+      dc_mode_cost + mode_costs->palette_uv_mode_cost[y_palette_active][1];
+  int min_uv_palette_rate = INT_MAX;
+  for (int k = PALETTE_MIN_SIZE; k <= PALETTE_MAX_SIZE; ++k) {
+    // Each uncached U color pays delta_encode_cost() (>= bit_depth for 1 color,
+    // >= 2 * bit_depth - 1 for >= 2 colors with min_val = 0).
+    const int n_out = k > n_cache ? k - n_cache : 0;
+    const int min_u_bits =
+        n_cache +
+        (n_out == 0 ? 0 : (n_out == 1 ? bit_depth : (2 * bit_depth - 1)));
+    // Initial "1 +" accounts for the V delta-vs-raw flag bit in
+    // av1_palette_color_cost_uv().
+    const int min_v_bits =
+        1 + AOMMIN(2 + bit_depth + (bit_depth - 4) * (k - 1), bit_depth * k);
+    // Uniform code length is minimized at index 0.
+    const int map_rate = write_uniform_cost(k, 0) +
+                         min_palette_color_map_cost(
+                             mode_costs->palette_uv_color_cost, k, rows, cols);
+    min_uv_map_rate[k] = map_rate;
+    const int rate =
+        uv_base_rate +
+        mode_costs->palette_uv_size_cost[bsize_ctx][k - PALETTE_MIN_SIZE] +
+        map_rate + av1_cost_literal(min_u_bits + min_v_bits);
+    min_uv_rate[k] = rate;
+    if (rate < min_uv_palette_rate) min_uv_palette_rate = rate;
+  }
+  return min_uv_palette_rate;
 }
 
 void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
@@ -764,6 +1032,7 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
   assert(!is_inter_block(mbmi));
   assert(av1_allow_palette(cpi->common.features.allow_screen_content_tools,
                            mbmi->bsize));
+  assert(best_mbmi->palette_mode_info.palette_size[1] == 0);
   PALETTE_MODE_INFO *const pmi = &mbmi->palette_mode_info;
   const BLOCK_SIZE bsize = mbmi->bsize;
   const SequenceHeader *const seq_params = cpi->common.seq_params;
@@ -779,17 +1048,37 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
   int plane_block_width, plane_block_height, rows, cols;
   av1_get_block_dimensions(bsize, 1, xd, &plane_block_width,
                            &plane_block_height, &rows, &cols);
+  assert(rows >= 1 && cols >= 1);
+  assert(seq_params->bit_depth >= 8 && seq_params->bit_depth <= 12);
 
   // Relax chroma palette color threshold for static screen-content KF groups.
   const int max_colors_thresh =
       cpi->ppi->twopass.is_static_sc_kf_group ? 256 : 64;
   mbmi->uv_mode = UV_DC_PRED;
+  uint16_t color_cache[2 * PALETTE_MAX_SIZE];
+  int n_cache = 0;
+  int min_uv_rate[PALETTE_MAX_SIZE + 1];
+  int min_uv_map_rate[PALETTE_MAX_SIZE + 1];
+  const bool y_palette_active = pmi->palette_size[0] > 0;
+  bool min_uv_rates_ready = false;
+  if (*best_rd < INT64_MAX) {
+    n_cache = av1_get_palette_cache(xd, AOM_PLANE_U, color_cache);
+    const int min_uv_palette_rate = compute_min_uv_palette_rates(
+        x, bsize, dc_mode_cost, n_cache, seq_params->bit_depth, rows, cols,
+        y_palette_active, min_uv_rate, min_uv_map_rate);
+    min_uv_rates_ready = true;
+    // Callers enter with *best_mbmi having palette_size[1] == 0, so early
+    // returns before searching skip the trailing best_palette_color_map memcpy.
+    if (RDCOST(x->rdmult, min_uv_palette_rate, 0) >= *best_rd) return;
+  }
+
   if (seq_params->use_highbitdepth) {
     int count_buf[1 << 12];      // Maximum (1 << 12) color levels.
     int count_buf_8bit[1 << 8];  // Maximum (1 << 8) bins for hbd path.
     av1_count_colors_highbd(src_u, src_stride, rows, cols,
                             seq_params->bit_depth, count_buf, count_buf_8bit,
                             &colors_threshold_u, &colors_u);
+    if (colors_threshold_u > max_colors_thresh) return;
     av1_count_colors_highbd(src_v, src_stride, rows, cols,
                             seq_params->bit_depth, count_buf, count_buf_8bit,
                             &colors_threshold_v, &colors_v);
@@ -804,13 +1093,31 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
     colors_threshold_v = colors_v;
   }
 
-  uint16_t color_cache[2 * PALETTE_MAX_SIZE];
-  const int n_cache = av1_get_palette_cache(xd, 1, color_cache);
-
   colors_threshold = colors_threshold_u > colors_threshold_v
                          ? colors_threshold_u
                          : colors_threshold_v;
   if (colors_threshold > 1 && colors_threshold <= max_colors_thresh) {
+    const int colors = colors_u > colors_v ? colors_u : colors_v;
+    const int max_colors =
+        colors > PALETTE_MAX_SIZE ? PALETTE_MAX_SIZE : colors;
+    assert(max_colors >= PALETTE_MIN_SIZE);
+    if (min_uv_rates_ready) {
+      if (max_colors < PALETTE_MAX_SIZE) {
+        int min_candidate_rate = INT_MAX;
+        for (int k = PALETTE_MIN_SIZE; k <= max_colors; ++k) {
+          if (min_uv_rate[k] < min_candidate_rate) {
+            min_candidate_rate = min_uv_rate[k];
+          }
+        }
+        if (RDCOST(x->rdmult, min_candidate_rate, 0) >= *best_rd) return;
+      }
+    } else {
+      n_cache = av1_get_palette_cache(xd, AOM_PLANE_U, color_cache);
+      compute_min_uv_palette_rates(
+          x, bsize, dc_mode_cost, n_cache, seq_params->bit_depth, rows, cols,
+          y_palette_active, min_uv_rate, min_uv_map_rate);
+    }
+
     int r, c, n, i, j;
     const int max_itr = 50;
     int lb_u, ub_u, val_u;
@@ -856,10 +1163,17 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
       }
     }
 
-    const int colors = colors_u > colors_v ? colors_u : colors_v;
-    const int max_colors =
-        colors > PALETTE_MAX_SIZE ? PALETTE_MAX_SIZE : colors;
+    const int bsize_ctx = av1_get_palette_bsize_ctx(bsize);
+    const ModeCosts *const mode_costs = &x->mode_costs;
+    const int uv_base_rate =
+        dc_mode_cost + mode_costs->palette_uv_mode_cost[y_palette_active][1];
     for (n = PALETTE_MIN_SIZE; n <= max_colors; ++n) {
+      // Stop searching larger n when early_term_chroma_palette_size_search
+      // is enabled; otherwise skip only this n.
+      if (RDCOST(x->rdmult, min_uv_rate[n], 0) >= *best_rd) {
+        if (cpi->sf.intra_sf.early_term_chroma_palette_size_search) break;
+        continue;
+      }
       for (i = 0; i < n; ++i) {
         centroids[i * 2] = lb_u + (2 * i + 1) * (ub_u - lb_u) / n / 2;
         centroids[i * 2 + 1] = lb_v + (2 * i + 1) * (ub_v - lb_v) / n / 2;
@@ -880,9 +1194,6 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
           centroids[min_idx] = temp_u, centroids[min_idx + 1] = temp_v;
         }
       }
-      av1_calc_indices(data, centroids, color_map, rows * cols, n, 2);
-      extend_palette_color_map(color_map, cols, rows, plane_block_width,
-                               plane_block_height);
       pmi->palette_size[1] = n;
       for (i = 1; i < 3; ++i) {
         for (j = 0; j < n; ++j) {
@@ -894,23 +1205,38 @@ void av1_rd_pick_palette_intra_sbuv(const AV1_COMP *cpi, MACROBLOCK *x,
                 clip_pixel((int)centroids[j * 2 + i - 1]);
         }
       }
-
-      if (cpi->sf.intra_sf.early_term_chroma_palette_size_search) {
-        const int palette_mode_rate =
-            intra_mode_info_cost_uv(cpi, x, mbmi, bsize, dc_mode_cost);
-        const int64_t header_rd = RDCOST(x->rdmult, palette_mode_rate, 0);
-        // Terminate further palette_size search, if header cost corresponding
-        // to lower palette_size is more than the best_rd.
-        if (header_rd >= *best_rd) break;
-        av1_txfm_uvrd(cpi, x, &tokenonly_rd_stats, bsize, *best_rd);
-        if (tokenonly_rd_stats.rate == INT_MAX) continue;
-        this_rate = tokenonly_rd_stats.rate + palette_mode_rate;
-      } else {
-        av1_txfm_uvrd(cpi, x, &tokenonly_rd_stats, bsize, *best_rd);
-        if (tokenonly_rd_stats.rate == INT_MAX) continue;
-        this_rate = tokenonly_rd_stats.rate +
-                    intra_mode_info_cost_uv(cpi, x, mbmi, bsize, dc_mode_cost);
+      const int uv_header_without_map =
+          uv_base_rate +
+          mode_costs->palette_uv_size_cost[bsize_ctx][n - PALETTE_MIN_SIZE] +
+          av1_palette_color_cost_uv(pmi, color_cache, n_cache,
+                                    seq_params->bit_depth);
+      const int min_uv_header_rate = uv_header_without_map + min_uv_map_rate[n];
+      if (RDCOST(x->rdmult, min_uv_header_rate, 0) >= *best_rd) {
+        if (cpi->sf.intra_sf.early_term_chroma_palette_size_search) break;
+        continue;
       }
+
+      av1_calc_indices(data, centroids, color_map, rows * cols, n, 2);
+      extend_palette_color_map(color_map, cols, rows, plane_block_width,
+                               plane_block_height);
+
+      const int palette_mode_rate =
+          uv_header_without_map + write_uniform_cost(n, color_map[0]) +
+          av1_cost_color_map(x, AOM_PLANE_U, bsize, mbmi->tx_size, PALETTE_MAP);
+      assert(palette_mode_rate ==
+             intra_mode_info_cost_uv(cpi, x, mbmi, bsize, dc_mode_cost));
+      const int64_t header_rd = RDCOST(x->rdmult, palette_mode_rate, 0);
+      // Chroma never updates winner-mode stats or Y recon variance, so skipping
+      // av1_txfm_uvrd() when header_rd >= *best_rd is bit-exact under all
+      // modes; stop searching larger n if early_term_chroma_palette_size_search
+      // is enabled, otherwise skip only this n.
+      if (header_rd >= *best_rd) {
+        if (cpi->sf.intra_sf.early_term_chroma_palette_size_search) break;
+        continue;
+      }
+      av1_txfm_uvrd(cpi, x, &tokenonly_rd_stats, bsize, *best_rd);
+      if (tokenonly_rd_stats.rate == INT_MAX) continue;
+      this_rate = tokenonly_rd_stats.rate + palette_mode_rate;
 
       this_rd = RDCOST(x->rdmult, this_rate, tokenonly_rd_stats.dist);
       if (this_rd < *best_rd) {
