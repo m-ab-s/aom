@@ -265,9 +265,13 @@ PICK_MODE_CONTEXT *av1_alloc_pmc(const struct AV1_COMP *const cpi,
       assert(pool->count[use_palette][idx] > 0);
       --pool->count[use_palette][idx];
       assert(ctx->num_4x4_blk == num_blk);
+      assert(ctx->tx_type_map != NULL);
+      // Clear tx_type_map before zero_pmc_fast(). zero_pmc_fast() preserves
+      // the tx_type_map pointer, but static analyzers may not model its
+      // partial memset() and treat the pointer as nulled afterwards.
+      zero_tx_type_map(ctx->tx_type_map, num_blk);
       zero_pmc_fast(ctx);
       av1_invalid_rd_stats(&ctx->rd_stats);
-      zero_tx_type_map(ctx->tx_type_map, num_blk);
       return ctx;
     }
   }
