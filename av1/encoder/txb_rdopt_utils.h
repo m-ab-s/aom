@@ -13,6 +13,7 @@
 #define AOM_AV1_ENCODER_TXB_RDOPT_UTILS_H_
 
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -434,4 +435,31 @@ static AOM_FORCE_INLINE int optimize_txb_2d_fast_core(
   *txb_entropy_ctx = (uint8_t)cul;
   return 1;
 }
+
+static AOM_FORCE_INLINE int get_lower_levels_ctx_dc(const uint8_t *levels,
+                                                    intptr_t stride,
+                                                    TX_CLASS tx_class) {
+  static_assert(TX_PAD_HOR == 4 && TX_PAD_BOTTOM == 4, "");
+  assert(levels != NULL);
+  assert(stride >= (1 << MIN_TX_SIZE_LOG2) + TX_PAD_HOR);
+  if (tx_class == TX_CLASS_2D) return 0;
+  const uint8_t *const lvs = levels + stride;
+  if (tx_class == TX_CLASS_VERT) {
+    if ((lvs[0] | levels[1] | levels[2] | levels[3] | levels[4]) == 0)
+      return nz_map_ctx_offset_1d[0];
+    const int mag = clip_max3[lvs[0]] + clip_max3[levels[1]] +
+                    clip_max3[levels[2]] + clip_max3[levels[3]] +
+                    clip_max3[levels[4]];
+    return nz_map_ctx_offset_1d[0] + AOMMIN((mag + 1) >> 1, 4);
+  }
+  assert(tx_class == TX_CLASS_HORIZ);
+  const uint8_t *const lvs2 = lvs + stride;
+  if ((lvs[0] | levels[1] | lvs2[0] | lvs2[stride] | lvs2[stride * 2]) == 0)
+    return nz_map_ctx_offset_1d[0];
+  const int mag = clip_max3[lvs[0]] + clip_max3[levels[1]] +
+                  clip_max3[lvs2[0]] + clip_max3[lvs2[stride]] +
+                  clip_max3[lvs2[stride * 2]];
+  return nz_map_ctx_offset_1d[0] + AOMMIN((mag + 1) >> 1, 4);
+}
+
 #endif  // AOM_AV1_ENCODER_TXB_RDOPT_UTILS_H_
