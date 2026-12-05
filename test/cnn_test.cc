@@ -2805,6 +2805,178 @@ TEST_P(CNNConvolveTest, CheckOutput) { RunCNNConvolveSetup(1); }
 TEST_P(CNNConvolveTest, DISABLED_Speed) { RunCNNConvolveSetup(100000); }
 
 #if HAVE_AVX2 && !CONFIG_EXCLUDE_SIMD_MISMATCH
+namespace {
+
+void RunCNNConvolveAvx2Case(libaom_test::ACMRandom *rng, int in_width,
+                            int in_height, int in_stride, int out_stride,
+                            const CNN_LAYER_CONFIG *layer_config, int start_idx,
+                            int channel_step) {
+  int out_width = 0, out_height = 0;
+  av1_find_cnn_layer_output_size(in_width, in_height, layer_config, &out_width,
+                                 &out_height);
+  ASSERT_GE(in_stride, in_width);
+  ASSERT_GE(out_stride, out_width);
+
+  const int in_ch = layer_config->in_channels;
+  const int out_ch = layer_config->out_channels;
+  const int cstep = in_ch * out_ch;
+  const size_t in_plane_size = static_cast<size_t>(in_stride) * in_height;
+  const size_t out_plane_size = static_cast<size_t>(out_stride) * out_height;
+  constexpr float kPadSentinel = 123.5f;
+
+  std::vector<float> in_buf(in_plane_size * in_ch, -99.0f);
+  std::vector<float> out_ref_buf(out_plane_size * out_ch, kPadSentinel);
+  std::vector<float> out_mod_buf(out_plane_size * out_ch, kPadSentinel);
+  std::vector<const float *> input_ptrs(in_ch);
+  std::vector<float *> out_ref_ptrs(out_ch);
+  std::vector<float *> out_mod_ptrs(out_ch);
+
+  for (int k = 0; k < in_ch; ++k) {
+    float *ch_ptr = in_buf.data() + static_cast<size_t>(k) * in_plane_size;
+    input_ptrs[k] = ch_ptr;
+    for (int r = 0; r < in_height; ++r) {
+      for (int c = 0; c < in_width; ++c) {
+        ch_ptr[r * in_stride + c] =
+            ((float)rng->Rand31() - (1 << 30)) / (1u << 31);
+      }
+    }
+  }
+  for (int i = 0; i < out_ch; ++i) {
+    out_ref_ptrs[i] =
+        out_ref_buf.data() + static_cast<size_t>(i) * out_plane_size;
+    out_mod_ptrs[i] =
+        out_mod_buf.data() + static_cast<size_t>(i) * out_plane_size;
+  }
+
+  av1_cnn_convolve_no_maxpool_padding_valid_c(
+      input_ptrs.data(), in_width, in_height, in_stride, layer_config,
+      out_ref_ptrs.data(), out_stride, start_idx, cstep, channel_step);
+  API_REGISTER_STATE_CHECK(av1_cnn_convolve_no_maxpool_padding_valid_avx2(
+      input_ptrs.data(), in_width, in_height, in_stride, layer_config,
+      out_mod_ptrs.data(), out_stride, start_idx, cstep, channel_step));
+
+  for (int ch = 0; ch < out_ch; ++ch) {
+    const bool active_ch =
+        (ch >= start_idx) && (((ch - start_idx) % channel_step) == 0);
+    const float *ref = out_ref_ptrs[ch];
+    const float *mod = out_mod_ptrs[ch];
+    for (int r = 0; r < out_height; ++r) {
+      for (int c = 0; c < out_width; ++c) {
+        const int idx = r * out_stride + c;
+        if (!active_ch) {
+          ASSERT_EQ(kPadSentinel, mod[idx])
+              << "Untouched channel modified at ch=" << ch << " r=" << r
+              << " c=" << c;
+        } else {
+          const float tol =
+              AOMMAX(CNN_CONVOLVE_PIXELWISE_FLOAT_TOL,
+                     CNN_CONVOLVE_PIXELWISE_FLOAT_TOL * fabsf(ref[idx]));
+          ASSERT_NEAR(ref[idx], mod[idx], tol)
+              << "w=" << in_width << " h=" << in_height
+              << " in_stride=" << in_stride << " out_stride=" << out_stride
+              << " in_ch=" << in_ch << " ch=" << ch << " r=" << r << " c=" << c;
+        }
+      }
+      for (int c = out_width; c < out_stride; ++c) {
+        const int idx = r * out_stride + c;
+        ASSERT_EQ(kPadSentinel, mod[idx])
+            << "Out-of-bounds stride write at ch=" << ch << " r=" << r
+            << " c=" << c;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST(AVX2, CNNConvolveEdgeCases) {
+  libaom_test::ACMRandom rng(libaom_test::ACMRandom::DeterministicSeed());
+  const CNN_CONFIG *cnn_config = &av1_intra_mode_cnn_partition_cnn_config;
+  // Layer 0 (5x5, stride 4, 1 -> 20) across w = 65: min h=5, h=65..68, and
+  // h=69 (> kMaxInHeightForPrepack fallback to generic path).
+  RunCNNConvolveAvx2Case(&rng, 65, 5, 71, 21, &cnn_config->layer_config[0], 0,
+                         1);
+  for (int h = 65; h <= 68; ++h) {
+    RunCNNConvolveAvx2Case(&rng, 65, h, 71, 21, &cnn_config->layer_config[0], 0,
+                           1);
+  }
+  RunCNNConvolveAvx2Case(&rng, 65, 69, 71, 21, &cnn_config->layer_config[0], 0,
+                         1);
+  // Layers 1..4 with non-trivial out_stride > out_width (including out_stride
+  // > 4 for Layer 2) and in_stride > in_width.
+  RunCNNConvolveAvx2Case(&rng, 16, 16, 20, 13, &cnn_config->layer_config[1], 0,
+                         1);
+  RunCNNConvolveAvx2Case(&rng, 8, 8, 12, 9, &cnn_config->layer_config[2], 0, 1);
+  RunCNNConvolveAvx2Case(&rng, 4, 4, 8, 7, &cnn_config->layer_config[3], 0, 1);
+  RunCNNConvolveAvx2Case(&rng, 2, 2, 6, 5, &cnn_config->layer_config[4], 0, 1);
+
+  // Multi-thread channel_step = 2 coverage across all layers.
+  RunCNNConvolveAvx2Case(&rng, 65, 65, 69, 19, &cnn_config->layer_config[0], 1,
+                         2);
+  RunCNNConvolveAvx2Case(&rng, 16, 16, 20, 13, &cnn_config->layer_config[1], 1,
+                         2);
+  RunCNNConvolveAvx2Case(&rng, 8, 8, 12, 9, &cnn_config->layer_config[2], 1, 2);
+  RunCNNConvolveAvx2Case(&rng, 4, 4, 8, 7, &cnn_config->layer_config[3], 1, 2);
+  RunCNNConvolveAvx2Case(&rng, 2, 2, 6, 5, &cnn_config->layer_config[4], 1, 2);
+
+  // Non-multiple-of-4 out_channels on w = 65 and non-w65 5x5 path.
+  std::vector<float> weights_5x5(5 * 5 * 1 * 21);
+  std::vector<float> bias_21(21);
+  for (float &v : weights_5x5) {
+    v = ((float)rng.Rand31() - (1 << 30)) / (1u << 31);
+  }
+  for (float &v : bias_21) {
+    v = ((float)rng.Rand31() - (1 << 30)) / (1u << 31);
+  }
+  CNN_LAYER_CONFIG layer_w65_21 = cnn_config->layer_config[0];
+  layer_w65_21.out_channels = 21;
+  layer_w65_21.weights = weights_5x5.data();
+  layer_w65_21.bias = bias_21.data();
+  RunCNNConvolveAvx2Case(&rng, 65, 65, 70, 20, &layer_w65_21, 0, 1);
+  layer_w65_21.out_channels = 5;
+  RunCNNConvolveAvx2Case(&rng, 17, 9, 23, 9, &layer_w65_21, 0, 1);
+
+  // Non-multiple-of-2/4/8 out_channels with channel_step = 1 on Layers 2..4.
+  constexpr int kOddInCh = 4;
+  constexpr int kMaxOddOutCh = 13;
+  std::vector<float> weights_odd(2 * 2 * kOddInCh * kMaxOddOutCh);
+  std::vector<float> bias_odd(kMaxOddOutCh);
+  for (float &v : weights_odd) {
+    v = ((float)rng.Rand31() - (1 << 30)) / (1u << 31);
+  }
+  for (float &v : bias_odd) {
+    v = ((float)rng.Rand31() - (1 << 30)) / (1u << 31);
+  }
+  CNN_LAYER_CONFIG layer_odd = cnn_config->layer_config[2];
+  layer_odd.in_channels = kOddInCh;
+  layer_odd.weights = weights_odd.data();
+  layer_odd.bias = bias_odd.data();
+  layer_odd.out_channels = 5;
+  RunCNNConvolveAvx2Case(&rng, 8, 8, 12, 9, &layer_odd, 0, 1);
+  RunCNNConvolveAvx2Case(&rng, 4, 4, 8, 7, &layer_odd, 0, 1);
+  layer_odd.out_channels = kMaxOddOutCh;
+  RunCNNConvolveAvx2Case(&rng, 2, 2, 6, 5, &layer_odd, 0, 1);
+
+  // in_channels > 20 fallback paths for Layer 1 (16x16) and Layer 2 (8x8).
+  constexpr int kLargeInCh = 24;
+  constexpr int kOutCh = 4;
+  std::vector<float> weights_2x2(2 * 2 * kLargeInCh * kOutCh);
+  std::vector<float> bias_4(kOutCh);
+  for (float &v : weights_2x2) {
+    v = ((float)rng.Rand31() - (1 << 30)) / (1u << 31);
+  }
+  for (float &v : bias_4) {
+    v = ((float)rng.Rand31() - (1 << 30)) / (1u << 31);
+  }
+  CNN_LAYER_CONFIG layer_large_in = cnn_config->layer_config[1];
+  layer_large_in.in_channels = kLargeInCh;
+  layer_large_in.out_channels = kOutCh;
+  layer_large_in.weights = weights_2x2.data();
+  layer_large_in.bias = bias_4.data();
+  RunCNNConvolveAvx2Case(&rng, 16, 16, 19, 12, &layer_large_in, 0, 1);
+  RunCNNConvolveAvx2Case(&rng, 8, 8, 11, 8, &layer_large_in, 0, 1);
+}
+
 INSTANTIATE_TEST_SUITE_P(AVX2, CNNConvolveTest,
                          ::testing::Values(CNNConvolveTestFuncs(
                              &av1_cnn_convolve_no_maxpool_padding_valid_c,
