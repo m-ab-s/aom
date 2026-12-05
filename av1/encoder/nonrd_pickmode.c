@@ -2198,6 +2198,8 @@ void av1_nonrd_pick_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_cost,
       mi->interp_filters = av1_broadcast_interp_filter(BILINEAR);
       memset(&mi->palette_mode_info, 0, sizeof(mi->palette_mode_info));
       memset(mi->inter_tx_size, mi->tx_size, sizeof(mi->inter_tx_size));
+      // The IntraBC cost assumes DCT, not the transform type of a palette.
+      memset(ctx->tx_type_map, DCT_DCT, ctx->num_4x4_blk);
     } else {
       mi->use_intrabc = 0;
     }
