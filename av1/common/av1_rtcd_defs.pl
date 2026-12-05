@@ -32,6 +32,7 @@ struct macroblockd;
 struct cfl_ctx;
 struct macroblock;
 struct txfm_param;
+struct OptimizeTxb2dParams;
 struct aom_variance_vtable;
 struct search_site_config;
 struct yv12_buffer_config;
@@ -507,6 +508,8 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   specialize qw/av1_txb_init_levels sse4_1 avx2 neon/;
   add_proto qw/int av1_cost_coeffs_txb_2d/, "const tran_low_t *const qcoeff, const int16_t *const scan, const int16_t *const iscan, const int eob, const TX_SIZE tx_size, const int dc_sign_ctx, const int base_cost[][8], const int base_eob_cost[][4], const int lps_cost[][16], const int dc_sign_cost[][2]";
   specialize qw/av1_cost_coeffs_txb_2d avx2/;
+  add_proto qw/int av1_optimize_txb_2d/, "int eob, int64_t rdmult, tran_low_t *const qcoeff, tran_low_t *const dqcoeff, struct OptimizeTxb2dParams *const params, TX_SIZE tx_size";
+  specialize qw/av1_optimize_txb_2d avx2/;
 
   add_proto qw/uint64_t av1_wedge_sse_from_residuals/, "const int16_t *r1, const int16_t *d, const uint8_t *m, int N";
   specialize qw/av1_wedge_sse_from_residuals sse2 avx2 neon sve/;

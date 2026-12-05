@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <memory>
 #include <tuple>
 #include <vector>
 
@@ -30,7 +31,11 @@
 #include "av1/common/idct.h"
 #include "av1/common/scan.h"
 #include "av1/common/txb_common.h"
+#include "av1/encoder/block.h"
 #include "av1/encoder/cost.h"
+#include "av1/encoder/encoder.h"
+#include "av1/encoder/txb_rdopt.h"
+#include "av1/encoder/txb_rdopt_utils.h"
 #include "test/acm_random.h"
 #include "test/register_state_check.h"
 #include "test/util.h"
@@ -845,5 +850,783 @@ INSTANTIATE_TEST_SUITE_P(C, EncodeTxbCostCoeffs2dTest,
 INSTANTIATE_TEST_SUITE_P(AVX2, EncodeTxbCostCoeffs2dTest,
                          ::testing::Values(av1_cost_coeffs_txb_2d_avx2));
 #endif
+
+typedef int (*OptimizeTxb2dFunc)(int eob, int64_t rdmult,
+                                 tran_low_t *const qcoeff,
+                                 tran_low_t *const dqcoeff,
+                                 OptimizeTxb2dParams *const params,
+                                 TX_SIZE tx_size);
+
+static OptimizeTxb2dParams MakeOpt2dParams(
+    const int16_t *const dequant, const SCAN_ORDER *const scan_order,
+    const int *const eob_cost_2d, const LV_MAP_COEFF_COST *const txb_costs,
+    const tran_low_t *const tcoeff, int dc_sign_ctx, int txb_skip_ctx,
+    int sharpness, int is_noise_pattern) {
+  OptimizeTxb2dParams params = {};
+  params.dequant = dequant;
+  params.scan_order = scan_order;
+  params.eob_cost_2d = eob_cost_2d;
+  params.txb_costs = txb_costs;
+  params.tcoeff = tcoeff;
+  params.dc_sign_ctx = static_cast<uint8_t>(dc_sign_ctx);
+  params.txb_skip_ctx = static_cast<uint8_t>(txb_skip_ctx);
+  params.sharpness = static_cast<uint8_t>(sharpness);
+  params.is_noise_pattern = static_cast<uint8_t>(is_noise_pattern);
+  return params;
+}
+
+class EncodeTxbOptimize2dTest
+    : public ::testing::TestWithParam<OptimizeTxb2dFunc> {
+ public:
+  void SetUp() override {
+    opt_func_ = GetParam();
+    rnd_.Reset(ACMRandom::DeterministicSeed());
+  }
+
+  static constexpr int kEobCostCount =
+      sizeof(static_cast<LV_MAP_EOB_COST *>(nullptr)->eob_cost[0]) /
+      sizeof(int);
+
+  static void InitCosts(LV_MAP_COEFF_COST *txb_costs,
+                        int eob_cost_2d[kEobCostCount], ACMRandom *rnd) {
+    memset(txb_costs, 0, sizeof(*txb_costs));
+    for (int i = 0; i < kEobCostCount; ++i) {
+      eob_cost_2d[i] = 100 + static_cast<int>(rnd->Rand16() % 3000);
+    }
+    for (int i = 0; i < EOB_COEF_CONTEXTS; ++i) {
+      txb_costs->eob_extra_cost[i][0] = 50 + static_cast<int>(rnd->Rand8());
+      txb_costs->eob_extra_cost[i][1] = 50 + static_cast<int>(rnd->Rand8());
+    }
+    const int lit = av1_cost_literal(1);
+    for (int c = 0; c < SIG_COEF_CONTEXTS; ++c) {
+      for (int k = 0; k < 4; ++k) {
+        txb_costs->base_cost[c][k] =
+            100 + static_cast<int>(rnd->Rand16() % 4096);
+      }
+      txb_costs->base_cost[c][4] = txb_costs->base_cost[c][0];
+      txb_costs->base_cost[c][5] = txb_costs->base_cost[c][1] + lit;
+      txb_costs->base_cost[c][6] = txb_costs->base_cost[c][2] + lit;
+      txb_costs->base_cost[c][7] = txb_costs->base_cost[c][3] + lit;
+    }
+    for (int c = 0; c < SIG_COEF_CONTEXTS_EOB; ++c) {
+      for (int k = 0; k < 3; ++k) {
+        txb_costs->base_eob_cost[c][k] =
+            100 + static_cast<int>(rnd->Rand16() % 4096);
+      }
+    }
+    for (int c = 0; c < TXB_SKIP_CONTEXTS; ++c) {
+      txb_costs->txb_skip_cost[c][0] = 400 + static_cast<int>(rnd->Rand8());
+      txb_costs->txb_skip_cost[c][1] = 150 + static_cast<int>(rnd->Rand8());
+    }
+    for (int c = 0; c < DC_SIGN_CONTEXTS; ++c) {
+      txb_costs->dc_sign_cost[c][0] = 100 + static_cast<int>(rnd->Rand8());
+      txb_costs->dc_sign_cost[c][1] = 100 + static_cast<int>(rnd->Rand8());
+    }
+    for (int c = 0; c < LEVEL_CONTEXTS; ++c) {
+      int *const row = txb_costs->lps_cost[c];
+      int prev = 0;
+      for (int i = 0; i <= COEFF_BASE_RANGE; ++i) {
+        prev += static_cast<int>(rnd->Rand8() % 256);
+        row[i] = prev;
+      }
+    }
+  }
+
+  void InitCosts(LV_MAP_COEFF_COST *txb_costs, int eob_cost_2d[kEobCostCount]) {
+    InitCosts(txb_costs, eob_cost_2d, &rnd_);
+  }
+
+  void RunCorrectness() {
+    LV_MAP_COEFF_COST txb_costs;
+    int eob_cost_2d[kEobCostCount];
+    InitCosts(&txb_costs, eob_cost_2d);
+    constexpr tran_low_t kCanary = 0x5A5A5A5A;
+
+    for (int tx_size = TX_4X4; tx_size < TX_SIZES_ALL; ++tx_size) {
+      const TX_SIZE txs = static_cast<TX_SIZE>(tx_size);
+      const int width = get_txb_wide(txs);
+      const int height = get_txb_high(txs);
+      const int area = width * height;
+      const int shift = av1_get_tx_scale(txs);
+      const SCAN_ORDER *const scan_order = &av1_scan_orders[txs][DCT_DCT];
+      const int16_t *const scan = scan_order->scan;
+      const int off21_min = get_off21_min_si_2d(txs);
+
+      std::vector<tran_low_t> tcoeff(area);
+      std::vector<tran_low_t> qcoeff(area);
+      std::vector<tran_low_t> dqcoeff(area);
+
+      // 7 stress patterns:
+      // 0: very sparse (long off21 + non-off21 zero runs, update_skip triggers)
+      // 1: medium (EOB truncation + simple_2d transition)
+      // 2: dense + Golomb (>= 15) + dirty_mask lowering chains
+      // 3: sharpness == 3, is_noise_pattern == 0
+      // 4: HighBD 12-bit large tcoeff/dequant/rdmult, sharpness == 3, noise 1
+      // 5: mismatched dqcoeff + opposite-sign tcoeff edge cases
+      // 6: |qc| >= 128 saturation-clamp boundary (128..300 and +/-32768)
+      for (int pattern = 0; pattern < 7; ++pattern) {
+        int16_t dequant[2];
+        int64_t rdmult;
+        if (pattern == 4) {
+          dequant[0] = static_cast<int16_t>(1000 + (rnd_.Rand16() % 8000));
+          dequant[1] = static_cast<int16_t>(1200 + (rnd_.Rand16() % 12000));
+          rdmult = static_cast<int64_t>(500000 + (rnd_.Rand16() % 500000)) * 64;
+        } else if (pattern == 6) {
+          // High magnitudes (up to +/-32768) occur at small quantizers; keep
+          // dequant small so |dqc| stays within valid 12-bit coeff bounds
+          // and RDCOST int64_t arithmetic does not overflow.
+          dequant[0] = static_cast<int16_t>(4 + (rnd_.Rand8() % 12));
+          dequant[1] = static_cast<int16_t>(4 + (rnd_.Rand8() % 12));
+          rdmult = static_cast<int64_t>(200 + (rnd_.Rand16() % 12000));
+        } else {
+          dequant[0] = static_cast<int16_t>(12 + (rnd_.Rand8() % 120));
+          dequant[1] = static_cast<int16_t>(16 + (rnd_.Rand8() % 140));
+          rdmult = static_cast<int64_t>(200 + (rnd_.Rand16() % 12000));
+        }
+        const int sharpness = (pattern == 3 || pattern == 4) ? 3 : 0;
+        const int is_noise = (pattern == 4) ? 1 : 0;
+        const int txb_skip_ctx = pattern % TXB_SKIP_CONTEXTS;
+
+        for (int i = 0; i < area; ++i) {
+          const int r = rnd_.Rand8();
+          int qc = 0;
+          if (pattern == 0) {
+            qc = (r < 10) ? (static_cast<int>(rnd_.Rand8() % 3) - 1) : 0;
+          } else if (pattern == 1) {
+            qc = (r < 64) ? (static_cast<int>(rnd_.Rand8() % 9) - 4) : 0;
+          } else if (pattern == 2) {
+            qc = (r < 190) ? (static_cast<int>(rnd_.Rand8() % 45) - 22) : 0;
+          } else if (pattern == 3) {
+            qc = (r < 120) ? (static_cast<int>(rnd_.Rand8() % 15) - 7) : 0;
+          } else if (pattern == 4) {
+            qc = (r < 110) ? (static_cast<int>(rnd_.Rand8() % 51) - 25) : 0;
+          } else if (pattern == 5) {
+            qc = (r < 150) ? (static_cast<int>(rnd_.Rand8() % 13) - 6) : 0;
+          } else {
+            if (r < 80) {
+              qc = 0;
+            } else if (r < 190) {
+              const int mag = 128 + (rnd_.Rand8() % 175);
+              qc = (r & 1) ? mag : -mag;
+            } else if (r < 235) {
+              qc = (r & 1) ? 32768 : -32768;
+            } else {
+              qc = (r & 1) ? 2000 : -2000;
+            }
+          }
+          qcoeff[i] = qc;
+          const int dqv = (i == 0) ? dequant[0] : dequant[1];
+          const int sign = qc < 0 ? 1 : 0;
+          const int aqc = abs(qc);
+          int adqc = (aqc * dqv) >> shift;
+          if (pattern == 5 && qc != 0 && (r & 3) == 0) {
+            adqc += static_cast<int>(rnd_.Rand8() % 31) - 15;
+            if (adqc < 0) adqc = 0;
+          }
+          dqcoeff[i] = sign ? -adqc : adqc;
+          const int jitter =
+              static_cast<int>(rnd_.Rand16() % (dqv + 1)) - (dqv / 2);
+          tcoeff[i] = dqcoeff[i] + jitter;
+          if (pattern == 5 && (r & 7) == 0) tcoeff[i] = -tcoeff[i];
+        }
+
+        const int eob_list[] = {
+          2,        3,    4,  5,  6,  7,  8,  10, 11,  15,        16,
+          17,       18,   33, 34, 37, 49, 50, 64, 137, off21_min, off21_min + 1,
+          area / 2, area,
+        };
+        for (int eob : eob_list) {
+          if (eob < 2 || eob > area) continue;
+          const int dc_sign_ctx = (eob + pattern) % DC_SIGN_CONTEXTS;
+          std::vector<tran_low_t> q_ref_buf(area + 2, kCanary);
+          std::vector<tran_low_t> dq_ref_buf(area + 2, kCanary);
+          tran_low_t *const q_ref = q_ref_buf.data() + 1;
+          tran_low_t *const dq_ref = dq_ref_buf.data() + 1;
+          memcpy(q_ref, qcoeff.data(), area * sizeof(tran_low_t));
+          memcpy(dq_ref, dqcoeff.data(), area * sizeof(tran_low_t));
+          for (int c = eob; c < area; ++c) {
+            q_ref[scan[c]] = 0;
+            dq_ref[scan[c]] = 0;
+          }
+          const int last_ci = scan[eob - 1];
+          if (q_ref[last_ci] == 0) {
+            const int qc = (pattern == 6)
+                               ? -130
+                               : ((pattern == 2 || pattern == 4) ? -5 : 1);
+            q_ref[last_ci] = qc;
+            const int adqc = (abs(qc) * dequant[1]) >> shift;
+            dq_ref[last_ci] = qc < 0 ? -adqc : adqc;
+          }
+          std::vector<tran_low_t> q_opt_buf = q_ref_buf;
+          std::vector<tran_low_t> dq_opt_buf = dq_ref_buf;
+          tran_low_t *const q_opt = q_opt_buf.data() + 1;
+          tran_low_t *const dq_opt = dq_opt_buf.data() + 1;
+
+          OptimizeTxb2dParams p_ref = MakeOpt2dParams(
+              dequant, scan_order, eob_cost_2d, &txb_costs, tcoeff.data(),
+              dc_sign_ctx, txb_skip_ctx, sharpness, is_noise);
+          OptimizeTxb2dParams p_opt = p_ref;
+          const int eob_ref =
+              av1_optimize_txb_2d_c(eob, rdmult, q_ref, dq_ref, &p_ref, txs);
+          int eob_opt = 0;
+          API_REGISTER_STATE_CHECK(
+              eob_opt = opt_func_(eob, rdmult, q_opt, dq_opt, &p_opt, txs));
+          ASSERT_EQ(eob_ref, eob_opt)
+              << "eob mismatch tx_size=" << tx_size << " pattern=" << pattern
+              << " eob=" << eob;
+          ASSERT_EQ(p_ref.rate_cost, p_opt.rate_cost)
+              << "rate mismatch tx_size=" << tx_size << " pattern=" << pattern
+              << " eob=" << eob;
+          ASSERT_EQ(p_ref.txb_entropy_ctx, p_opt.txb_entropy_ctx)
+              << "entropy_ctx mismatch tx_size=" << tx_size
+              << " pattern=" << pattern << " eob=" << eob;
+          ASSERT_EQ(q_ref_buf, q_opt_buf)
+              << "qcoeff mismatch tx_size=" << tx_size << " pattern=" << pattern
+              << " eob=" << eob;
+          ASSERT_EQ(dq_ref_buf, dq_opt_buf)
+              << "dqcoeff mismatch tx_size=" << tx_size
+              << " pattern=" << pattern << " eob=" << eob;
+        }
+      }
+    }
+  }
+
+  void RunLegacyMultiOracle() {
+    LV_MAP_COEFF_COST txb_costs;
+    int eob_cost_2d[kEobCostCount];
+    InitCosts(&txb_costs, eob_cost_2d);
+
+    std::unique_ptr<AV1_COMP> cpi(new AV1_COMP());
+    std::unique_ptr<MACROBLOCK> x(new MACROBLOCK());
+    MB_MODE_INFO mbmi = {};
+    MB_MODE_INFO *mi_ptr = &mbmi;
+    cpi->common.features.reduced_tx_set_used = 0;
+    cpi->oxcf.tune_cfg.tuning = AOM_TUNE_PSNR;
+    // Populate identity quantization matrices so av1_optimize_txb_multi takes
+    // the legacy path instead of delegating back to av1_optimize_txb_2d.
+    cpi->oxcf.tune_cfg.dist_metric = AOM_DIST_METRIC_QM_PSNR;
+    mbmi.ref_frame[0] = INTRA_FRAME;
+    mbmi.ref_frame[1] = NONE_FRAME;
+    mbmi.mode = DC_PRED;
+    mbmi.bsize = BLOCK_64X64;
+    mbmi.segment_id = 0;
+    x->e_mbd.mi = &mi_ptr;
+
+#if CONFIG_AV1_HIGHBITDEPTH
+    YV12_BUFFER_CONFIG cur_buf = {};
+    cur_buf.flags = YV12_FLAG_HIGHBITDEPTH;
+    x->e_mbd.cur_buf = &cur_buf;
+    std::vector<uint16_t> hbd_src(64 * 64);
+    for (size_t i = 0; i < hbd_src.size(); ++i) {
+      hbd_src[i] = (i & 1) ? 514 : 510;
+    }
+    std::vector<uint16_t> hbd_dst(64 * 64, 512);
+    x->plane[AOM_PLANE_Y].src.buf = CONVERT_TO_BYTEPTR(hbd_src.data());
+    x->plane[AOM_PLANE_Y].src.stride = 64;
+    x->e_mbd.plane[AOM_PLANE_Y].dst.buf = CONVERT_TO_BYTEPTR(hbd_dst.data());
+    x->e_mbd.plane[AOM_PLANE_Y].dst.stride = 64;
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+
+    std::vector<qm_val_t> id_qm(4096, static_cast<qm_val_t>(1 << AOM_QM_BITS));
+    for (int tx_size = TX_4X4; tx_size < TX_SIZES_ALL; ++tx_size) {
+      const TX_SIZE txs = static_cast<TX_SIZE>(tx_size);
+      const int width = get_txb_wide(txs);
+      const int height = get_txb_high(txs);
+      const int area = width * height;
+      const int shift = av1_get_tx_scale(txs);
+      const TX_TYPE tx_type = (tx_size & 1) ? DCT_DCT : ADST_ADST;
+      const SCAN_ORDER *const scan_order = &av1_scan_orders[txs][tx_type];
+      const int16_t *const scan = scan_order->scan;
+      const TX_SIZE txs_ctx = get_txsize_entropy_ctx(txs);
+      const int eob_multi_size = txsize_log2_minus4[txs];
+
+      x->e_mbd.plane[AOM_PLANE_Y].seg_iqmatrix[0][txs] = id_qm.data();
+      x->e_mbd.plane[AOM_PLANE_Y].seg_qmatrix[0][txs] = id_qm.data();
+      x->coeff_costs.coeff_costs[txs_ctx][PLANE_TYPE_Y] = txb_costs;
+      for (int k = 0; k < kEobCostCount; ++k) {
+        x->coeff_costs.eob_costs[eob_multi_size][PLANE_TYPE_Y].eob_cost[0][k] =
+            eob_cost_2d[k];
+      }
+
+      std::vector<tran_low_t> tcoeff(area);
+      std::vector<tran_low_t> qcoeff(area);
+      std::vector<tran_low_t> dqcoeff(area);
+
+      // Cases 0..7 cover sharpness 0..7; cases 8..11 add rdmult == 0 and sparse
+      // blocks at sharpness == 0, |qc| >= 128 / +/-32768, and bd == 12.
+      const int num_cases = CONFIG_AV1_HIGHBITDEPTH ? 12 : 11;
+      for (int case_idx = 0; case_idx < num_cases; ++case_idx) {
+        const int sharpness =
+            (case_idx <= 7) ? case_idx : ((case_idx == 11) ? 3 : 0);
+#if CONFIG_AV1_HIGHBITDEPTH
+        const int is_hbd_10 = (case_idx == 3 || case_idx == 5);
+        const int is_hbd_12 = (case_idx == 10 || case_idx == 11);
+        x->e_mbd.bd = is_hbd_12 ? 12 : (is_hbd_10 ? 10 : 8);
+        const int is_noise_pattern = (case_idx == 3 || case_idx == 11) ? 1 : 0;
+#else
+        x->e_mbd.bd = 8;
+        const int is_noise_pattern = 0;
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+        int16_t dequant[2];
+        if (case_idx == 10) {
+          dequant[0] = static_cast<int16_t>(4 + (rnd_.Rand8() % 12));
+          dequant[1] = static_cast<int16_t>(4 + (rnd_.Rand8() % 12));
+        } else if (x->e_mbd.bd > 8) {
+          dequant[0] = static_cast<int16_t>(200 + (rnd_.Rand16() % 1200));
+          dequant[1] = static_cast<int16_t>(240 + (rnd_.Rand16() % 1600));
+        } else {
+          dequant[0] = static_cast<int16_t>(16 + (rnd_.Rand8() % 120));
+          dequant[1] = static_cast<int16_t>(20 + (rnd_.Rand8() % 140));
+        }
+        // Cover rdmult == 0 at both sharpness == 0 (case 8) and sharpness == 2.
+        const int base_rdmult =
+            (case_idx == 2 || case_idx == 8)
+                ? 0
+                : ((case_idx == 10) ? (10 + (rnd_.Rand8() % 180))
+                                    : (10 + (rnd_.Rand16() % 800)));
+        x->rdmult = base_rdmult;
+        const int rshift = is_noise_pattern ? 6 : 5;
+        const int64_t rdmult = ROUND_POWER_OF_TWO(
+            static_cast<int64_t>(base_rdmult) * (8 - sharpness) *
+                (plane_rd_mult[0][PLANE_TYPE_Y] << (2 * (x->e_mbd.bd - 8))),
+            rshift);
+
+        // Exercise sparse blocks (cases 1, 8, 9), Golomb >= 15 (case 4),
+        // |qc| >= 128 / +/-32768 (case 10), and standard dense inputs.
+        const int is_sparse = (case_idx == 1 || case_idx == 8 || case_idx == 9);
+        const int prob = is_sparse ? 16 : 140;
+        const int mod = (case_idx == 4) ? 61 : (is_sparse ? 5 : 29);
+        const int bias = (case_idx == 4) ? 30 : (is_sparse ? 2 : 14);
+        for (int i = 0; i < area; ++i) {
+          const int r = rnd_.Rand8();
+          int qc = 0;
+          if (case_idx == 10) {
+            if (r < 80) {
+              qc = 0;
+            } else if (r < 190) {
+              const int mag = 128 + (rnd_.Rand8() % 175);
+              qc = (r & 1) ? mag : -mag;
+            } else if (r < 235) {
+              qc = (r & 1) ? 32768 : -32768;
+            } else {
+              qc = (r & 1) ? 2000 : -2000;
+            }
+          } else {
+            qc = (r < prob) ? (static_cast<int>(rnd_.Rand8() % mod) - bias) : 0;
+          }
+          qcoeff[i] = qc;
+          const int dqv = (i == 0) ? dequant[0] : dequant[1];
+          const int adqc = (abs(qc) * dqv) >> shift;
+          dqcoeff[i] = (qc < 0) ? -adqc : adqc;
+          const int jitter =
+              static_cast<int>(rnd_.Rand16() % (dqv + 1)) - (dqv / 2);
+          tcoeff[i] = dqcoeff[i] + jitter;
+        }
+
+        const int off21_min = get_off21_min_si_2d(txs);
+        const int eob_list[] = {
+          2,        3,    5,  8,  11, 16, 17,
+          18,       33,   34, 37, 49, 50, off21_min + 1,
+          area / 2, area,
+        };
+        for (int eob : eob_list) {
+          if (eob < 2 || eob > area) continue;
+          const int dc_sign_ctx = (eob + sharpness) % DC_SIGN_CONTEXTS;
+          const int txb_skip_ctx = (eob + sharpness) % TXB_SKIP_CONTEXTS;
+          std::vector<tran_low_t> q_legacy = qcoeff;
+          std::vector<tran_low_t> dq_legacy = dqcoeff;
+          for (int c = eob; c < area; ++c) {
+            q_legacy[scan[c]] = 0;
+            dq_legacy[scan[c]] = 0;
+          }
+          const int last_ci = scan[eob - 1];
+          if (q_legacy[last_ci] == 0) {
+            q_legacy[last_ci] = (eob & 1) ? 1 : -3;
+            const int adqc = (abs(q_legacy[last_ci]) * dequant[1]) >> shift;
+            dq_legacy[last_ci] = q_legacy[last_ci] < 0 ? -adqc : adqc;
+          }
+          std::vector<tran_low_t> q_opt = q_legacy;
+          std::vector<tran_low_t> dq_opt = dq_legacy;
+
+          uint16_t eobs_arr[1] = { static_cast<uint16_t>(eob) };
+          uint8_t ent_arr[1] = { 0 };
+          x->plane[AOM_PLANE_Y].qcoeff = q_legacy.data();
+          x->plane[AOM_PLANE_Y].dqcoeff = dq_legacy.data();
+          x->plane[AOM_PLANE_Y].coeff = tcoeff.data();
+          x->plane[AOM_PLANE_Y].eobs = eobs_arr;
+          x->plane[AOM_PLANE_Y].txb_entropy_ctx = ent_arr;
+          x->plane[AOM_PLANE_Y].dequant_QTX = dequant;
+
+          TXB_CTX txb_ctx = { static_cast<uint8_t>(txb_skip_ctx),
+                              static_cast<uint8_t>(dc_sign_ctx) };
+          int legacy_rate = 0;
+          const int eob_legacy = av1_optimize_txb_multi(
+              cpi.get(), x.get(), AOM_PLANE_Y, 0, txs, tx_type, &txb_ctx,
+              &legacy_rate, sharpness);
+
+          OptimizeTxb2dParams p_opt = MakeOpt2dParams(
+              dequant, scan_order, eob_cost_2d, &txb_costs, tcoeff.data(),
+              dc_sign_ctx, txb_skip_ctx, sharpness, is_noise_pattern);
+          int eob_opt = 0;
+          API_REGISTER_STATE_CHECK(eob_opt =
+                                       opt_func_(eob, rdmult, q_opt.data(),
+                                                 dq_opt.data(), &p_opt, txs));
+          const int opt_rate =
+              p_opt.rate_cost +
+              ((eob_opt == 0) ? txb_costs.txb_skip_cost[txb_skip_ctx][1]
+                              : txb_costs.txb_skip_cost[txb_skip_ctx][0]);
+          const uint8_t opt_ent = (eob_opt == 0) ? 0 : p_opt.txb_entropy_ctx;
+          ASSERT_EQ(eob_legacy, eob_opt)
+              << "legacy eob mismatch tx_size=" << tx_size
+              << " sharpness=" << sharpness << " eob=" << eob;
+          ASSERT_EQ(legacy_rate, opt_rate)
+              << "legacy rate mismatch tx_size=" << tx_size
+              << " sharpness=" << sharpness << " eob=" << eob;
+          ASSERT_EQ(ent_arr[0], opt_ent)
+              << "legacy entropy_ctx mismatch tx_size=" << tx_size
+              << " sharpness=" << sharpness << " eob=" << eob;
+          ASSERT_EQ(q_legacy, q_opt)
+              << "legacy qcoeff mismatch tx_size=" << tx_size
+              << " sharpness=" << sharpness << " eob=" << eob;
+          ASSERT_EQ(dq_legacy, dq_opt)
+              << "legacy dqcoeff mismatch tx_size=" << tx_size
+              << " sharpness=" << sharpness << " eob=" << eob;
+        }
+      }
+    }
+  }
+
+  void RunSharpnessBoundary() {
+    LV_MAP_COEFF_COST txb_costs;
+    int eob_cost_2d[kEobCostCount];
+    InitCosts(&txb_costs, eob_cost_2d);
+    const int16_t dequant[2] = { 24, 32 };
+    const int64_t rdmult = 2400;
+    static constexpr TX_SIZE kSmallSizes[] = { TX_4X4, TX_8X8, TX_4X8 };
+
+    // Test eob == 2..8 directly through av1_optimize_txb_2d() at
+    // sharpness == 3 (eob == 1 is handled in av1_optimize_txb()): fast-path
+    // hits (abs_qc <= 2 and |last_qc| >= 3, sparse) and Stage 2 fallbacks
+    // (abs_qc == 1/2/3, nz_num > 2 with dc != 0, and eob == 6..8 cutoffs).
+    for (TX_SIZE txs : kSmallSizes) {
+      const int area = get_txb_wide(txs) * get_txb_high(txs);
+      const int shift = av1_get_tx_scale(txs);
+      const SCAN_ORDER *const scan_order = &av1_scan_orders[txs][DCT_DCT];
+      const int16_t *const scan = scan_order->scan;
+
+      for (int eob = 2; eob <= 8; ++eob) {
+        const int is_noise = (eob >= 7) ? 1 : 0;
+        for (int subcase = 0; subcase < 7; ++subcase) {
+          std::vector<tran_low_t> tcoeff(area, 0);
+          std::vector<tran_low_t> q_ref(area, 0);
+          std::vector<tran_low_t> dq_ref(area, 0);
+          for (int s = 0; s < eob - 1; ++s) {
+            int v = 0;
+            if (subcase == 0) {
+              v = (s == 0 || s == eob - 2) ? ((s & 1) ? -1 : 1) : 0;
+            } else if (subcase == 1) {
+              v = 1;  // all abs_qc == 1, including dc != 0 (Stage 2 fallback)
+            } else if (subcase == 2) {
+              v = (s == 1) ? 2 : 1;  // abs_qc == 2 at si == 1 (Stage 2 skip)
+            } else if (subcase == 3) {
+              // fast_core hit with |2| for eob <= 4; Stage 2 at eob >= 5
+              v = (s == 0) ? 0 : ((s & 1) ? 2 : -1);
+            } else if (subcase == 4) {
+              v = (s == 1) ? 3 : 1;  // abs_qc == 3 lowers to 2 -> Stage 2
+            } else if (subcase == 5) {
+              v = (s == 2) ? -2 : ((s == 0) ? 2 : 0);
+            } else {
+              // sparse interior with |last_qc| == 3 (stage1_gt1 in fast path)
+              v = (s == 0) ? 1 : 0;
+            }
+            const int ci = scan[s];
+            q_ref[ci] = v;
+            const int dqv = (ci == 0) ? dequant[0] : dequant[1];
+            const int adqc = (abs(v) * dqv) >> shift;
+            dq_ref[ci] = (v < 0) ? -adqc : adqc;
+            tcoeff[ci] = dq_ref[ci] / 2;
+          }
+          const int last_ci = scan[eob - 1];
+          const int last_qc =
+              (subcase == 6) ? 3 : ((subcase == 3 || subcase == 5) ? -2 : 1);
+          q_ref[last_ci] = last_qc;
+          const int adqc_last = (abs(last_qc) * dequant[1]) >> shift;
+          dq_ref[last_ci] = (last_qc < 0) ? -adqc_last : adqc_last;
+          tcoeff[last_ci] = dq_ref[last_ci] / 2;
+
+          std::vector<tran_low_t> q_opt = q_ref;
+          std::vector<tran_low_t> dq_opt = dq_ref;
+          OptimizeTxb2dParams p_ref = MakeOpt2dParams(
+              dequant, scan_order, eob_cost_2d, &txb_costs, tcoeff.data(),
+              eob % DC_SIGN_CONTEXTS, eob % TXB_SKIP_CONTEXTS,
+              /*sharpness=*/3, is_noise);
+          OptimizeTxb2dParams p_opt = p_ref;
+          const int eob_ref = av1_optimize_txb_2d_c(eob, rdmult, q_ref.data(),
+                                                    dq_ref.data(), &p_ref, txs);
+          int eob_opt = 0;
+          API_REGISTER_STATE_CHECK(eob_opt =
+                                       opt_func_(eob, rdmult, q_opt.data(),
+                                                 dq_opt.data(), &p_opt, txs));
+          ASSERT_EQ(eob_ref, eob_opt)
+              << "tx_size=" << txs << " eob=" << eob << " subcase=" << subcase;
+          ASSERT_EQ(p_ref.rate_cost, p_opt.rate_cost)
+              << "tx_size=" << txs << " eob=" << eob << " subcase=" << subcase;
+          ASSERT_EQ(p_ref.txb_entropy_ctx, p_opt.txb_entropy_ctx)
+              << "tx_size=" << txs << " eob=" << eob << " subcase=" << subcase;
+          ASSERT_EQ(q_ref, q_opt)
+              << "tx_size=" << txs << " eob=" << eob << " subcase=" << subcase;
+          ASSERT_EQ(dq_ref, dq_opt)
+              << "tx_size=" << txs << " eob=" << eob << " subcase=" << subcase;
+        }
+      }
+    }
+  }
+
+  void RunSpeed() {
+    LV_MAP_COEFF_COST txb_costs;
+    int eob_cost_2d[kEobCostCount];
+    InitCosts(&txb_costs, eob_cost_2d);
+
+    constexpr int kSchedSize = 4096;
+    constexpr int kNumBufs = 256;
+    static constexpr TX_SIZE kSizes[] = {
+      TX_4X4,  TX_4X8,  TX_8X4,   TX_8X8,   TX_4X16,  TX_16X4,
+      TX_8X16, TX_16X8, TX_16X16, TX_16X32, TX_32X16, TX_32X32,
+    };
+    const char *const mode_names[] = { "sparse", "medium", "dense" };
+    const int16_t dequant[2] = { 32, 40 };
+    const int64_t rdmult = 2000;
+
+    for (int mode = 0; mode < 3; ++mode) {
+      for (TX_SIZE txs : kSizes) {
+        const int width = get_txb_wide(txs);
+        const int height = get_txb_high(txs);
+        const int area = width * height;
+        const int shift = av1_get_tx_scale(txs);
+        const SCAN_ORDER *const scan_order = &av1_scan_orders[txs][DCT_DCT];
+        const int16_t *const scan = scan_order->scan;
+
+        std::vector<tran_low_t> tbufs(kNumBufs * area, 0);
+        std::vector<tran_low_t> qbufs(kNumBufs * area, 0);
+        std::vector<tran_low_t> dqbufs(kNumBufs * area, 0);
+        std::vector<int> eob_bufs(kNumBufs, 2);
+        for (int b = 0; b < kNumBufs; ++b) {
+          tran_low_t *tc = &tbufs[b * area];
+          tran_low_t *qc = &qbufs[b * area];
+          tran_low_t *dqc = &dqbufs[b * area];
+          const int eob_max =
+              (mode == 0) ? AOMMIN(area, AOMMAX(12, area / 2)) : area;
+          const int eob = 2 + (rnd_.Rand16() % (eob_max - 1));
+          eob_bufs[b] = eob;
+          for (int c = 0; c < eob; ++c) {
+            const int ci = scan[c];
+            const int r = rnd_.Rand8();
+            int v = 0;
+            if (mode == 0) {
+              v = (r < 12) ? ((r & 1) ? 1 : -1) : 0;
+            } else if (mode == 1) {
+              v = (r < 72) ? (static_cast<int>(rnd_.Rand8() % 7) - 3) : 0;
+            } else {
+              v = (r < 160) ? (static_cast<int>(rnd_.Rand8() % 15) - 7) : 0;
+            }
+            if (c == eob - 1 && v == 0) v = 1;
+            qc[ci] = v;
+            const int dqv = (ci == 0) ? dequant[0] : dequant[1];
+            const int adqc = (abs(v) * dqv) >> shift;
+            dqc[ci] = v < 0 ? -adqc : adqc;
+            const int dqv_eff = AOMMAX(1, dqv >> shift);
+            tc[ci] = dqc[ci] + static_cast<int>(rnd_.Rand16() % (dqv_eff + 1)) -
+                     (dqv_eff / 2);
+          }
+        }
+        std::vector<int> buf_sched(kSchedSize);
+        for (int s = 0; s < kSchedSize; ++s) {
+          buf_sched[s] = rnd_.Rand16() % kNumBufs;
+        }
+        const int iters = AOMMAX(kSchedSize, 4000000 / area);
+        std::vector<tran_low_t> q(area), dq(area);
+        aom_usec_timer t_ref, t_opt;
+        volatile int64_t sink = 0;
+
+        aom_usec_timer_start(&t_ref);
+        for (int i = 0; i < iters; ++i) {
+          const int b = buf_sched[i & (kSchedSize - 1)];
+          memcpy(q.data(), &qbufs[b * area], area * sizeof(tran_low_t));
+          memcpy(dq.data(), &dqbufs[b * area], area * sizeof(tran_low_t));
+          OptimizeTxb2dParams params = MakeOpt2dParams(
+              dequant, scan_order, eob_cost_2d, &txb_costs, &tbufs[b * area],
+              i % DC_SIGN_CONTEXTS, i % TXB_SKIP_CONTEXTS, 0, 0);
+          sink += av1_optimize_txb_2d_c(eob_bufs[b], rdmult, q.data(),
+                                        dq.data(), &params, txs);
+          sink += params.rate_cost;
+        }
+        aom_usec_timer_mark(&t_ref);
+
+        aom_usec_timer_start(&t_opt);
+        for (int i = 0; i < iters; ++i) {
+          const int b = buf_sched[i & (kSchedSize - 1)];
+          memcpy(q.data(), &qbufs[b * area], area * sizeof(tran_low_t));
+          memcpy(dq.data(), &dqbufs[b * area], area * sizeof(tran_low_t));
+          OptimizeTxb2dParams params = MakeOpt2dParams(
+              dequant, scan_order, eob_cost_2d, &txb_costs, &tbufs[b * area],
+              i % DC_SIGN_CONTEXTS, i % TXB_SKIP_CONTEXTS, 0, 0);
+          sink +=
+              opt_func_(eob_bufs[b], rdmult, q.data(), dq.data(), &params, txs);
+          sink += params.rate_cost;
+        }
+        aom_usec_timer_mark(&t_opt);
+
+        const double ref_ms = aom_usec_timer_elapsed(&t_ref) / 1000.0;
+        const double opt_ms = aom_usec_timer_elapsed(&t_opt) / 1000.0;
+        printf(
+            "opt_txb_2d_%2dx%2d [%6s]: opt=%6.1f ms ref=%6.1f ms"
+            " gain=%4.2fx\n",
+            width, height, mode_names[mode], opt_ms, ref_ms, ref_ms / opt_ms);
+        (void)sink;
+      }
+    }
+  }
+
+ private:
+  OptimizeTxb2dFunc opt_func_;
+  ACMRandom rnd_;
+};
+
+TEST_P(EncodeTxbOptimize2dTest, Match) { RunCorrectness(); }
+
+TEST_P(EncodeTxbOptimize2dTest, MatchesLegacyMulti) { RunLegacyMultiOracle(); }
+
+TEST_P(EncodeTxbOptimize2dTest, SharpnessBoundary) { RunSharpnessBoundary(); }
+
+TEST_P(EncodeTxbOptimize2dTest, DISABLED_Speed) { RunSpeed(); }
+
+// For C, Match tests determinism while MatchesLegacyMulti is the legacy oracle.
+INSTANTIATE_TEST_SUITE_P(C, EncodeTxbOptimize2dTest,
+                         ::testing::Values(av1_optimize_txb_2d_c));
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(AVX2, EncodeTxbOptimize2dTest,
+                         ::testing::Values(av1_optimize_txb_2d_avx2));
+#endif
+
+// Standalone oracle test for av1_optimize_txb() at eob == 1..6, sharpness == 3
+// (covering both pre-RTCD fast-path hits and fallbacks) vs identity-QM
+// av1_optimize_txb_multi().
+TEST(EncodeTxbOptimize2dSharpnessTest, BoundaryThroughOptimizeTxb) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  LV_MAP_COEFF_COST txb_costs;
+  int eob_cost_2d[EncodeTxbOptimize2dTest::kEobCostCount];
+  EncodeTxbOptimize2dTest::InitCosts(&txb_costs, eob_cost_2d, &rnd);
+  const int16_t dequant[2] = { 24, 32 };
+  static constexpr TX_SIZE kSmallSizes[] = { TX_4X4, TX_8X8, TX_4X8 };
+
+  std::unique_ptr<AV1_COMP> cpi(new AV1_COMP());
+  std::unique_ptr<MACROBLOCK> x(new MACROBLOCK());
+  MB_MODE_INFO mbmi = {};
+  MB_MODE_INFO *mi_ptr = &mbmi;
+  cpi->common.features.reduced_tx_set_used = 0;
+  cpi->oxcf.tune_cfg.tuning = AOM_TUNE_PSNR;
+  cpi->oxcf.tune_cfg.dist_metric = AOM_DIST_METRIC_QM_PSNR;
+  mbmi.ref_frame[0] = INTRA_FRAME;
+  mbmi.ref_frame[1] = NONE_FRAME;
+  mbmi.mode = DC_PRED;
+  mbmi.bsize = BLOCK_16X16;
+  mbmi.segment_id = 0;
+  x->e_mbd.mi = &mi_ptr;
+  x->e_mbd.bd = 8;
+  x->rdmult = 400;
+  std::vector<qm_val_t> id_qm(64, static_cast<qm_val_t>(1 << AOM_QM_BITS));
+  for (TX_SIZE txs : kSmallSizes) {
+    const int area = get_txb_wide(txs) * get_txb_high(txs);
+    const int shift = av1_get_tx_scale(txs);
+    const SCAN_ORDER *const scan_order = &av1_scan_orders[txs][DCT_DCT];
+    const int16_t *const scan = scan_order->scan;
+    const TX_SIZE txs_ctx = get_txsize_entropy_ctx(txs);
+    const int eob_multi_size = txsize_log2_minus4[txs];
+    x->coeff_costs.coeff_costs[txs_ctx][PLANE_TYPE_Y] = txb_costs;
+    for (int k = 0; k < EncodeTxbOptimize2dTest::kEobCostCount; ++k) {
+      x->coeff_costs.eob_costs[eob_multi_size][PLANE_TYPE_Y].eob_cost[0][k] =
+          eob_cost_2d[k];
+    }
+    for (int eob = 1; eob <= 6; ++eob) {
+      for (int sparse : { 0, 1 }) {
+        for (int last_qc : { 1, -2, 3 }) {
+          std::vector<tran_low_t> tcoeff(area, 0);
+          std::vector<tran_low_t> q_opt(area, 0);
+          std::vector<tran_low_t> dq_opt(area, 0);
+          for (int s = 0; s < eob - 1; ++s) {
+            const int ci = scan[s];
+            const int v =
+                sparse ? ((s == eob - 2 && s > 0) ? 1 : 0) : ((s == 1) ? 2 : 1);
+            q_opt[ci] = v;
+            const int dqv = (ci == 0) ? dequant[0] : dequant[1];
+            dq_opt[ci] = (v * dqv) >> shift;
+            tcoeff[ci] = dq_opt[ci] / 2;
+          }
+          const int last_ci = scan[eob - 1];
+          q_opt[last_ci] = last_qc;
+          const int adqc =
+              (abs(last_qc) * (last_ci == 0 ? dequant[0] : dequant[1])) >>
+              shift;
+          dq_opt[last_ci] = (last_qc < 0) ? -adqc : adqc;
+          tcoeff[last_ci] = dq_opt[last_ci] / 2;
+
+          std::vector<tran_low_t> q_leg = q_opt;
+          std::vector<tran_low_t> dq_leg = dq_opt;
+          uint16_t eobs_opt[1] = { static_cast<uint16_t>(eob) };
+          uint16_t eobs_leg[1] = { static_cast<uint16_t>(eob) };
+          uint8_t ent_opt[1] = { 0 };
+          uint8_t ent_leg[1] = { 0 };
+          TXB_CTX txb_ctx = { 1, 1 };
+
+          x->e_mbd.plane[AOM_PLANE_Y].seg_iqmatrix[0][txs] = nullptr;
+          x->e_mbd.plane[AOM_PLANE_Y].seg_qmatrix[0][txs] = nullptr;
+          x->plane[AOM_PLANE_Y].qcoeff = q_opt.data();
+          x->plane[AOM_PLANE_Y].dqcoeff = dq_opt.data();
+          x->plane[AOM_PLANE_Y].coeff = tcoeff.data();
+          x->plane[AOM_PLANE_Y].eobs = eobs_opt;
+          x->plane[AOM_PLANE_Y].txb_entropy_ctx = ent_opt;
+          x->plane[AOM_PLANE_Y].dequant_QTX = dequant;
+          int rate_opt = 0;
+          const int out_eob_opt =
+              av1_optimize_txb(cpi.get(), x.get(), AOM_PLANE_Y, 0, txs, DCT_DCT,
+                               &txb_ctx, &rate_opt, /*sharpness=*/3);
+
+          x->e_mbd.plane[AOM_PLANE_Y].seg_iqmatrix[0][txs] = id_qm.data();
+          x->e_mbd.plane[AOM_PLANE_Y].seg_qmatrix[0][txs] = id_qm.data();
+          x->plane[AOM_PLANE_Y].qcoeff = q_leg.data();
+          x->plane[AOM_PLANE_Y].dqcoeff = dq_leg.data();
+          x->plane[AOM_PLANE_Y].eobs = eobs_leg;
+          x->plane[AOM_PLANE_Y].txb_entropy_ctx = ent_leg;
+          int rate_leg = 0;
+          const int out_eob_leg =
+              (eob == 1)
+                  ? av1_optimize_txb(cpi.get(), x.get(), AOM_PLANE_Y, 0, txs,
+                                     DCT_DCT, &txb_ctx, &rate_leg,
+                                     /*sharpness=*/3)
+                  : av1_optimize_txb_multi(cpi.get(), x.get(), AOM_PLANE_Y, 0,
+                                           txs, DCT_DCT, &txb_ctx, &rate_leg,
+                                           /*sharpness=*/3);
+
+          ASSERT_EQ(out_eob_leg, out_eob_opt)
+              << "tx_size=" << txs << " eob=" << eob << " sparse=" << sparse
+              << " last_qc=" << last_qc;
+          ASSERT_EQ(rate_leg, rate_opt)
+              << "tx_size=" << txs << " eob=" << eob << " sparse=" << sparse
+              << " last_qc=" << last_qc;
+          ASSERT_EQ(ent_leg[0], ent_opt[0])
+              << "tx_size=" << txs << " eob=" << eob << " sparse=" << sparse
+              << " last_qc=" << last_qc;
+          ASSERT_EQ(q_leg, q_opt)
+              << "tx_size=" << txs << " eob=" << eob << " sparse=" << sparse
+              << " last_qc=" << last_qc;
+          ASSERT_EQ(dq_leg, dq_opt)
+              << "tx_size=" << txs << " eob=" << eob << " sparse=" << sparse
+              << " last_qc=" << last_qc;
+        }
+      }
+    }
+  }
+}
 
 }  // namespace
