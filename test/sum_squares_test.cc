@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -543,10 +544,10 @@ void SSE_Sum_Test::RunTest(bool is_random, int tx_size, int run_times) {
         GenExtremeData(width, height, stride, src_, -limit);
       }
     }
-    int sum_c = 0;
-    int64_t sse_intr = 0;
-    int sum_intr = 0;
-    int64_t sse_c = 0;
+    int sum_c = 12345;
+    int64_t sse_intr = -987654321LL;
+    int sum_intr = -54321;
+    int64_t sse_c = 123456789LL;
 
     params_.ref_func(src_, stride, width, height, &sum_c, &sse_c);
     params_.tst_func(src_, stride, width, height, &sum_intr, &sse_intr);
@@ -616,6 +617,56 @@ TestSSE_SumFuncs sse_sum_avx2[] = { TestSSE_SumFuncs(
 INSTANTIATE_TEST_SUITE_P(AVX2, SSE_Sum_Test,
                          Combine(ValuesIn(sse_sum_avx2),
                                  ValuesIn(kValidBlockSize)));
+
+TEST(AVX2_BlkSseSumTest, EdgeValues) {
+  static constexpr int kEdgeSizes[][2] = {
+    { 4, 128 }, { 8, 128 },  { 16, 128 }, { 32, 128 }, { 64, 128 }, { 4, 132 },
+    { 8, 132 }, { 16, 132 }, { 32, 132 }, { 64, 132 }, { 16, 6 },   { 0, 4 },
+    { 4, 0 },   { 0, 0 },    { 4, -4 },   { -4, 4 }
+  };
+  static constexpr int16_t kExtremeVals[] = { kInt13Max, -kInt13Max };
+  for (const auto &size : kEdgeSizes) {
+    const int width = size[0];
+    const int height = size[1];
+    const int strides[] = { width > 0 ? width : 4, 256 };
+    for (int stride : strides) {
+      const size_t buf_elems =
+          height > 0 ? static_cast<size_t>(height) * stride : 1;
+      for (int iter = 0; iter < 3; ++iter) {
+        std::vector<int16_t> buf(buf_elems, 1234);
+        if (iter < 2) {
+          const int16_t val = kExtremeVals[iter];
+          for (int r = 0; r < height; ++r) {
+            for (int c = 0; c < width; ++c) {
+              buf[static_cast<size_t>(r) * stride + c] = val;
+            }
+          }
+        } else {
+          for (int r = 0; r < height; ++r) {
+            for (int c = 0; c < width; ++c) {
+              buf[static_cast<size_t>(r) * stride + c] =
+                  ((r + c) & 1) ? kInt13Max : static_cast<int16_t>(-kInt13Max);
+            }
+          }
+        }
+        int sum_c = 12345;
+        int64_t sse_c = 123456789LL;
+        int sum_tst = -54321;
+        int64_t sse_tst = -987654321LL;
+        aom_get_blk_sse_sum_c(buf.data(), stride, width, height, &sum_c,
+                              &sse_c);
+        API_REGISTER_STATE_CHECK(aom_get_blk_sse_sum_avx2(
+            buf.data(), stride, width, height, &sum_tst, &sse_tst));
+        EXPECT_EQ(sum_c, sum_tst)
+            << "Error: BlkSseSum AVX2 Edge Test [" << width << "x" << height
+            << ", stride=" << stride << ", iter=" << iter << "] sum mismatch.";
+        EXPECT_EQ(sse_c, sse_tst)
+            << "Error: BlkSseSum AVX2 Edge Test [" << width << "x" << height
+            << ", stride=" << stride << ", iter=" << iter << "] sse mismatch.";
+      }
+    }
+  }
+}
 #endif  // HAVE_AVX2
 
 #if CONFIG_HIGHWAY && HAVE_AVX512
