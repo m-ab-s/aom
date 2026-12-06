@@ -1547,6 +1547,56 @@ TEST(EncodeAPI, Buganizer339877165) {
   aom_codec_destroy(&enc);
 }
 
+// A key frame restarts the encoded frame count. The high motion screen flag
+// must then wait for a run of high motion frames after the key frame.
+TEST(EncodeAPI, HighMotionScreenFlagAfterKeyFrame) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = 1280;
+  cfg.g_h = 720;
+  cfg.g_lag_in_frames = 0;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 11), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN),
+            AOM_CODEC_OK);
+
+  aom_image_t *const image =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, cfg.g_w, cfg.g_h, 1);
+  ASSERT_NE(image, nullptr);
+  ::libaom_test::ACMRandom rnd(::libaom_test::ACMRandom::DeterministicSeed());
+  constexpr int kKeyFrame = 5;
+  for (int i = 0; i <= kKeyFrame + 1; ++i) {
+    // Frame 2 repeats frame 1, so it has a low source sad.
+    if (i != 2) {
+      for (int p = 0; p < 3; ++p) {
+        const int w = p ? (cfg.g_w + 1) / 2 : cfg.g_w;
+        const int h = p ? (cfg.g_h + 1) / 2 : cfg.g_h;
+        for (int r = 0; r < h; ++r) {
+          uint8_t *const row = image->planes[p] + r * image->stride[p];
+          for (int c = 0; c < w; ++c) row[c] = rnd.Rand8();
+        }
+      }
+    }
+    ASSERT_EQ(aom_codec_encode(&enc, image, i, 1,
+                               i == kKeyFrame ? AOM_EFLAG_FORCE_KF : 0),
+              AOM_CODEC_OK);
+    int high_motion = -1;
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_GET_HIGH_MOTION_CONTENT_SCREEN_RTC,
+                                &high_motion),
+              AOM_CODEC_OK);
+    if (i >= kKeyFrame) {
+      EXPECT_EQ(high_motion, 0) << "frame " << i;
+    }
+  }
+
+  aom_img_free(image);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
 TEST(EncodeAPI, AomediaIssue3509VbrMinSection2Percent) {
   // Initialize libaom encoder.
   aom_codec_iface_t *const iface = aom_codec_av1_cx();

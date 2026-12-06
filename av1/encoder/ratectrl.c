@@ -3906,6 +3906,7 @@ void av1_get_one_pass_rt_params(AV1_COMP *cpi, FRAME_TYPE *const frame_type,
       svc->layer_context[layer].is_key_frame = 1;
     }
     rc->frame_number_encoded = 0;
+    rc->last_frame_low_source_sad = 0;
     cpi->ppi->rtc_ref.non_reference_frame = 0;
     rc->static_since_last_scene_change = 0;
   } else {
