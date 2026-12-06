@@ -18,6 +18,7 @@
 
 #include "config/aom_config.h"
 
+#include "aom/aom_image.h"
 #include "test/codec_factory.h"
 #include "test/encode_test_driver.h"
 #include "test/i420_video_source.h"
@@ -208,6 +209,60 @@ AV1_INSTANTIATE_TEST_SUITE(RTEndToEndTestThreaded,
                            ::testing::Values<unsigned int>(0, 3),
                            ::testing::Range(2, 6), ::testing::Range(1, 5),
                            ::testing::Range(1, 5));
+
+// Encodes the top left 317x173 of a 320x180 clip, so the 8x8 blocks on the
+// right and bottom edges cross the frame edge.
+class CroppedVideoSource : public ::libaom_test::I420VideoSource {
+ public:
+  CroppedVideoSource()
+      : I420VideoSource("desktop1.320_180.yuv", 320, 180, 30, 1, 0, 3) {}
+
+  aom_image_t *img() const override {
+    aom_image_t *img = I420VideoSource::img();
+    if (img != nullptr) aom_img_set_rect(img, 0, 0, 317, 173, 0);
+    return img;
+  }
+};
+
+// Params: use intra DCT only, enable flip and identity transforms.
+class RTScreenKeyFrameTest
+    : public ::libaom_test::CodecTestWith2Params<int, int>,
+      public ::libaom_test::EncoderTest {
+ protected:
+  RTScreenKeyFrameTest()
+      : EncoderTest(GET_PARAM(0)), intra_dct_only_(GET_PARAM(1)),
+        enable_flip_idtx_(GET_PARAM(2)) {}
+  ~RTScreenKeyFrameTest() override = default;
+
+  void SetUp() override {
+    InitializeConfig(::libaom_test::kRealTime);
+    cfg_.g_threads = 1;
+    cfg_.rc_end_usage = AOM_Q;
+    cfg_.kf_max_dist = 0;
+  }
+
+  void PreEncodeFrameHook(::libaom_test::VideoSource *video,
+                          ::libaom_test::Encoder *encoder) override {
+    if (video->frame() == 0) {
+      encoder->Control(AOME_SET_CPUUSED, 10);
+      encoder->Control(AOME_SET_CQ_LEVEL, 22);
+      encoder->Control(AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN);
+      encoder->Control(AV1E_SET_INTRA_DCT_ONLY, intra_dct_only_);
+      encoder->Control(AV1E_SET_ENABLE_FLIP_IDTX, enable_flip_idtx_);
+    }
+  }
+
+  int intra_dct_only_;
+  int enable_flip_idtx_;
+};
+
+TEST_P(RTScreenKeyFrameTest, EncoderDecoderMatch) {
+  CroppedVideoSource video;
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+}
+
+AV1_INSTANTIATE_TEST_SUITE(RTScreenKeyFrameTest, ::testing::Values(0, 1),
+                           ::testing::Values(0, 1));
 
 #if !CONFIG_REALTIME_ONLY
 // Keeps warped motion and OBMC at their defaults, so motion mode symbols are

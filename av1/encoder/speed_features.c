@@ -10,6 +10,7 @@
  */
 
 #include <limits.h>
+#include <stdbool.h>
 
 #include "av1/common/reconintra.h"
 
@@ -2106,6 +2107,7 @@ static void set_rt_speed_feature_framesize_dependent(const AV1_COMP *const cpi,
       sf->rt_sf.thresh_active_maps_skip_lf_cdef = 90;
       sf->rt_sf.hybrid_intra_pickmode = 0;
       sf->rt_sf.dct_idtx_palette_nonrd = 1;
+      sf->rt_sf.check_palette_vs_intra_nonrd = true;
       sf->rt_sf.prune_palette_search_nonrd = 1;
       sf->rt_sf.prune_intra_mode_using_best_sad_so_far = true;
       sf->rt_sf.rc_faster_convergence_static = 1;
@@ -2965,6 +2967,7 @@ static inline void init_rt_sf(REAL_TIME_SPEED_FEATURES *rt_sf) {
   rt_sf->use_idtx_nonrd = 0;
   rt_sf->prune_idtx_nonrd = 0;
   rt_sf->dct_idtx_palette_nonrd = 0;
+  rt_sf->check_palette_vs_intra_nonrd = false;
   rt_sf->part_early_exit_zeromv = 0;
   rt_sf->sse_early_term_inter_search = EARLY_TERM_DISABLED;
   rt_sf->skip_lf_screen = 0;

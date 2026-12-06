@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_SPEED_FEATURES_H_
 #define AOM_AV1_ENCODER_SPEED_FEATURES_H_
 
+#include <stdbool.h>
+
 #include "av1/common/enums.h"
 #include "av1/encoder/enc_enums.h"
 #include "av1/encoder/mcomp.h"
@@ -2072,6 +2074,10 @@ typedef struct REAL_TIME_SPEED_FEATURES {
   // Use only DCT for palette search in nonrd pickmode, and also IDTX for
   // luma palettes that can't hold every color of the block.
   int dct_idtx_palette_nonrd;
+
+  // On key frames, price 8x8 palette winners and the best plain intra mode
+  // with the real transform and coefficient cost, and keep the cheaper one.
+  bool check_palette_vs_intra_nonrd;
 
   // Skip loopfilter, for static content after slide change
   // or key frame, once quality has ramped up.

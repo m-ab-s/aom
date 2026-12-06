@@ -13,21 +13,27 @@
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "av1/common/idct.h"
 #include "av1/common/mvref_common.h"
 #include "av1/common/reconinter.h"
 #include "av1/common/reconintra.h"
 
+#include "av1/encoder/av1_quantize.h"
+#include "av1/encoder/encodemb.h"
 #include "av1/encoder/encodemv.h"
 #include "av1/encoder/intra_mode_search.h"
+#include "av1/encoder/intra_mode_search_utils.h"
 #include "av1/encoder/mcomp.h"
 #include "av1/encoder/model_rd.h"
 #include "av1/encoder/motion_search_facade.h"
 #include "av1/encoder/nonrd_opt.h"
 #include "av1/encoder/palette.h"
 #include "av1/encoder/reconinter_enc.h"
+#include "av1/encoder/txb_rdopt.h"
 #include "av1/encoder/var_based_part.h"
 
 static inline int early_term_inter_search_with_sse(int early_term_idx,
@@ -1863,6 +1869,143 @@ static void av1_search_intrabc_nonrd(AV1_COMP *cpi, MACROBLOCK *x,
   for (int i = 0; i < num_planes; ++i) xd->plane[i].pre[0] = ori_pre[i];
 }
 
+// The most luma SSE an 8x8 intra block may add over the palette. 1024 is a
+// squared error of 16 for each of the 64 pixels, or about 4 of 255 gray levels.
+// Above that text gets blurry, and later frames inherit the blur.
+#define PALETTE_TO_INTRA_MAX_SSE_INCREASE 1024
+
+// Returns whether palette_vs_intra_nonrd() can price the block.
+static bool intra_txb_rdcost_allowed(const AV1_COMP *cpi, const MACROBLOCK *x,
+                                     BLOCK_SIZE bsize) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const int seg_id = xd->mi[0]->segment_id;
+  const int qindex =
+      cm->seg.enabled ? xd->qindex[seg_id] : cm->quant_params.base_qindex;
+  return cpi->sf.rt_sf.check_palette_vs_intra_nonrd && !xd->lossless[seg_id] &&
+         qindex > 0 && bsize == BLOCK_8X8 && xd->mi[0]->tx_size == TX_8X8 &&
+         !segfeature_active(&cm->seg, seg_id, SEG_LVL_SKIP);
+}
+
+// Writes to rd and sse the RD cost and SSE of the 8x8 luma prediction in dst
+// with each of the n transform types, using the transform, quantizer and
+// coefficient costs of the final encode.
+static void intra_txb_rdcosts(const AV1_COMP *cpi, MACROBLOCK *x,
+                              const TX_TYPE *tx_types, int n, int64_t *rd,
+                              int64_t *sse) {
+  const AV1_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  struct macroblock_plane *const p = &x->plane[AOM_PLANE_Y];
+  const struct macroblockd_plane *const pd = &xd->plane[AOM_PLANE_Y];
+  const int reduced_tx_set = cm->features.reduced_tx_set_used;
+  DECLARE_ALIGNED(32, int16_t, src_diff[8 * 8]);
+  DECLARE_ALIGNED(32, uint16_t, recon16[8 * 8]);
+  uint8_t *recon = (uint8_t *)recon16;
+#if CONFIG_AV1_HIGHBITDEPTH
+  const bool is_hbd = is_cur_buf_hbd(xd);
+  if (is_hbd) {
+    recon = CONVERT_TO_BYTEPTR(recon16);
+    aom_highbd_subtract_block(8, 8, src_diff, 8, p->src.buf, p->src.stride,
+                              pd->dst.buf, pd->dst.stride);
+  } else {
+    aom_subtract_block(8, 8, src_diff, 8, p->src.buf, p->src.stride,
+                       pd->dst.buf, pd->dst.stride);
+  }
+#else
+  aom_subtract_block(8, 8, src_diff, 8, p->src.buf, p->src.stride, pd->dst.buf,
+                     pd->dst.stride);
+#endif
+  TXB_CTX txb_ctx;
+  get_txb_ctx(BLOCK_8X8, TX_8X8, AOM_PLANE_Y, pd->above_entropy_context,
+              pd->left_entropy_context, &txb_ctx);
+  QUANT_PARAM quant_param;
+  av1_setup_quant(TX_8X8, 0, AV1_XFORM_QUANT_B, cpi->oxcf.q_cfg.quant_b_adapt,
+                  &quant_param);
+  int visible_cols;
+  int visible_rows;
+  get_visible_dimensions(x, AOM_PLANE_Y, BLOCK_8X8, 0, 0, 8, 8,
+                         /*clip_dims=*/true, &visible_cols, &visible_rows);
+  for (int i = 0; i < n; ++i) {
+    const TX_TYPE tx_type = tx_types[i];
+    TxfmParam txfm_param;
+    av1_setup_xform(cm, x, TX_8X8, tx_type, &txfm_param);
+    av1_setup_qmatrix(&cm->quant_params, xd, AOM_PLANE_Y, TX_8X8, tx_type,
+                      &quant_param);
+    av1_fwd_txfm(src_diff, p->coeff, 8, &txfm_param);
+    av1_quant_coeffs(x, AOM_PLANE_Y, 0, &txfm_param, &quant_param);
+    const int rate = av1_cost_coeffs_txb(x, AOM_PLANE_Y, 0, TX_8X8, tx_type,
+                                         &txb_ctx, reduced_tx_set);
+    const uint8_t *out = pd->dst.buf;
+    int out_stride = pd->dst.stride;
+    if (p->eobs[0]) {
+#if CONFIG_AV1_HIGHBITDEPTH
+      if (is_hbd) {
+        aom_highbd_convolve_copy(CONVERT_TO_SHORTPTR(pd->dst.buf),
+                                 pd->dst.stride, recon16, 8, 8, 8);
+      } else {
+        aom_convolve_copy(pd->dst.buf, pd->dst.stride, recon, 8, 8, 8);
+      }
+#else
+      aom_convolve_copy(pd->dst.buf, pd->dst.stride, recon, 8, 8, 8);
+#endif
+      av1_inverse_transform_block(xd, p->dqcoeff, AOM_PLANE_Y, tx_type, TX_8X8,
+                                  recon, 8, p->eobs[0], reduced_tx_set);
+      out = recon;
+      out_stride = 8;
+    }
+    sse[i] = pixel_dist_visible_only(cpi, x, p->src.buf, p->src.stride, out,
+                                     out_stride, BLOCK_8X8, 8, 8, visible_rows,
+                                     visible_cols);
+    rd[i] = RDCOST(x->rdmult, rate, sse[i] * 16);
+  }
+}
+
+// Prices an 8x8 palette winner and the best plain intra mode with the
+// coefficient and mode info costs of the final encode. Returns the transform
+// type of the intra mode when it wins, or -1 when the palette stays.
+static int palette_vs_intra_nonrd(const AV1_COMP *cpi, MACROBLOCK *x,
+                                  BLOCK_SIZE bsize, PREDICTION_MODE intra_mode,
+                                  TX_TYPE palette_tx_type,
+                                  const int *bmode_costs) {
+  const AV1_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mi = xd->mi[0];
+  assert(frame_is_intra_only(cm));
+  const PALETTE_MODE_INFO pmi = mi->palette_mode_info;
+  av1_predict_intra_block_facade(cm, xd, AOM_PLANE_Y, 0, 0, TX_8X8);
+  const int palette_mode_rate =
+      intra_mode_info_cost_y(cpi, x, mi, bsize, bmode_costs[DC_PRED], 0);
+  int64_t palette_rd;
+  int64_t palette_sse;
+  intra_txb_rdcosts(cpi, x, &palette_tx_type, 1, &palette_rd, &palette_sse);
+  palette_rd += RDCOST(x->rdmult, palette_mode_rate, 0);
+
+  mi->mode = intra_mode;
+  mi->palette_mode_info.palette_size[0] = 0;
+  av1_predict_intra_block_facade(cm, xd, AOM_PLANE_Y, 0, 0, TX_8X8);
+  const TxSetType set_type =
+      av1_get_ext_tx_set_type(TX_8X8, 0, cm->features.reduced_tx_set_used);
+  const TxfmSizeTypeCfg *const txfm_cfg = &cpi->oxcf.txfm_cfg;
+  const bool try_idtx = av1_ext_tx_used[set_type][IDTX] &&
+                        txfm_cfg->enable_flip_idtx &&
+                        !txfm_cfg->use_intra_dct_only;
+  static const TX_TYPE kTxTypes[2] = { DCT_DCT, IDTX };
+  int64_t rd[2];
+  int64_t sse[2];
+  intra_txb_rdcosts(cpi, x, kTxTypes, 1 + try_idtx, rd, sse);
+  const int best = try_idtx && rd[1] < rd[0];
+  const int intra_mode_rate =
+      intra_mode_info_cost_y(cpi, x, mi, bsize, bmode_costs[intra_mode], 0);
+  const int64_t intra_rd = rd[best] + RDCOST(x->rdmult, intra_mode_rate, 0);
+  if (intra_rd < palette_rd - palette_rd / 16 &&
+      sse[best] <= palette_sse + PALETTE_TO_INTRA_MAX_SSE_INCREASE) {
+    return kTxTypes[best];
+  }
+  mi->mode = DC_PRED;
+  mi->palette_mode_info = pmi;
+  return -1;
+}
+
 void av1_nonrd_pick_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_cost,
                                BLOCK_SIZE bsize, PICK_MODE_CONTEXT *ctx) {
   AV1_COMMON *const cm = &cpi->common;
@@ -1894,6 +2037,10 @@ void av1_nonrd_pick_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_cost,
 
   int *bmode_costs;
   PREDICTION_MODE best_mode = DC_PRED;
+  PREDICTION_MODE best_intra_mode = DC_PRED;
+  RD_STATS best_intra_rdc;
+  TX_TYPE palette_tx_type = DCT_DCT;
+  bool palette_duel = false;
   const MB_MODE_INFO *above_mi = xd->above_mbmi;
   const MB_MODE_INFO *left_mi = xd->left_mbmi;
   const PREDICTION_MODE A = av1_above_block_mode(above_mi);
@@ -1912,6 +2059,7 @@ void av1_nonrd_pick_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_cost,
       bsize >= BLOCK_32X32;
   av1_invalid_rd_stats(&best_rdc);
   av1_invalid_rd_stats(&this_rdc);
+  av1_invalid_rd_stats(&best_intra_rdc);
 
   init_mbmi_nonrd(mi, DC_PRED, INTRA_FRAME, NONE_FRAME, cm);
   mi->mv[0].as_int = mi->mv[1].as_int = INVALID_MV;
@@ -2010,6 +2158,12 @@ void av1_nonrd_pick_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_cost,
     // Update best mode data.
     if (this_rdc.rdcost < best_rdc.rdcost) {
       palette_selected = true;
+      best_intra_mode = best_mode;
+      best_intra_rdc = best_rdc;
+      // The intra estimate runs about four times over the real cost, so a
+      // palette below an eighth of it keeps winning the duel.
+      palette_duel = this_rdc.rdcost >= best_rdc.rdcost / 8;
+      palette_tx_type = xd->tx_type_map[0];
       best_mode = DC_PRED;
       mi->mv[0].as_int = INVALID_MV;
       mi->mv[1].as_int = INVALID_MV;
@@ -2045,6 +2199,18 @@ void av1_nonrd_pick_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_cost,
       memset(mi->inter_tx_size, mi->tx_size, sizeof(mi->inter_tx_size));
     } else {
       mi->use_intrabc = 0;
+    }
+  }
+
+  if (palette_selected && palette_duel && !mi->use_intrabc &&
+      intra_txb_rdcost_allowed(cpi, x, bsize)) {
+    const int tx_type = palette_vs_intra_nonrd(cpi, x, bsize, best_intra_mode,
+                                               palette_tx_type, bmode_costs);
+    if (tx_type >= 0) {
+      best_mode = best_intra_mode;
+      best_rdc = best_intra_rdc;
+      av1_zero(mi->palette_mode_info);
+      memset(ctx->tx_type_map, tx_type, ctx->num_4x4_blk);
     }
   }
 
