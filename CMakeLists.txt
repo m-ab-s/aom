@@ -720,12 +720,18 @@ if(CONFIG_AV1_ENCODER)
     if(PKG_CONFIG_FOUND)
       pkg_check_modules(VMAF REQUIRED libvmaf)
       if(BUILD_SHARED_LIBS)
-        target_link_libraries(aom_static PRIVATE ${VMAF_LDFLAGS})
+        target_link_libraries(aom_static
+                              PRIVATE ${VMAF_LINK_LIBRARIES}
+                                      ${VMAF_LDFLAGS_OTHER})
       endif()
-      target_link_libraries(aom PRIVATE ${VMAF_LDFLAGS})
-      target_include_directories(aom_dsp_encoder PRIVATE ${VMAF_INCLUDE_DIRS})
-      if(VMAF_CFLAGS)
-        foreach(flag "${VMAF_CFLAGS}")
+      target_link_libraries(
+        aom
+        PRIVATE ${VMAF_LINK_LIBRARIES} ${VMAF_LDFLAGS_OTHER})
+      if(VMAF_INCLUDE_DIRS)
+        include_directories(${VMAF_INCLUDE_DIRS})
+      endif()
+      if(VMAF_CFLAGS_OTHER)
+        foreach(flag ${VMAF_CFLAGS_OTHER})
           append_compiler_flag("${flag}")
         endforeach()
       endif()
