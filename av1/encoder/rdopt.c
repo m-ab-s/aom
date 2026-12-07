@@ -2082,6 +2082,8 @@ static int64_t skip_mode_rd(RD_STATS *rd_stats, const AV1_COMP *const cpi,
   const AV1_COMMON *cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
   MACROBLOCKD *const xd = &x->e_mbd;
+  const MB_MODE_INFO *const mbmi = xd->mi[0];
+  const bool is_lossless = xd->lossless[mbmi->segment_id];
   const int mi_row = xd->mi_row;
   const int mi_col = xd->mi_col;
   int64_t total_sse = 0;
@@ -2101,6 +2103,14 @@ static int64_t skip_mode_rd(RD_STATS *rd_stats, const AV1_COMP *const cpi,
 
     int64_t sse =
         av1_pixel_diff_dist(x, plane, 0, 0, plane_bsize, plane_bsize, NULL);
+    if (is_lossless && sse > 0) {
+      // Skip mode cannot be lossless if any plane has a non-zero residual,
+      // even when HBD scaling would round sse down to 0. Keep dist (raw sse)
+      // non-zero so rd_pick_skip_mode() rejects it.
+      total_sse += sse;
+      this_rd = INT64_MAX;
+      break;
+    }
     if (is_cur_buf_hbd(xd)) sse = ROUND_POWER_OF_TWO(sse, (xd->bd - 8) * 2);
     sse <<= 4;
     total_sse += sse;
