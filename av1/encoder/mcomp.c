@@ -1316,6 +1316,16 @@ static inline void update_best_site(unsigned int sad, const FULLPEL_MV *best_mv,
   }
 }
 
+// Disable GCC's basic-block SLP vectorizer for this function. With SLP enabled
+// (observed in GCC 13-15 at -O3), GCC vectorizes the four strided
+// `site[idx + k].offset + best_address` pointer additions into an SSE2
+// gather/sign-extend sequence and two 16-byte stores to `block_offset`, which
+// causes store-to-load forwarding stalls on the four 8-byte scalar pointer
+// loads in `ms_params->sdx4df()` (~0.7-1.6% end-to-end slowdown in --good
+// mode). Disabling SLP emits straightforward scalar pointer setup (matching
+// Clang) and prevents GCC from keeping `tmp_second_best_mv` (packed alongside
+// the 2x16-bit `best_mv` update in `UPDATE_SEARCH_STEP`) in a caller-saved XMM
+// register spilled across `get_mvpred_compound_sad()` calls.
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-slp-vectorize")))
 #endif
@@ -3549,46 +3559,55 @@ static inline unsigned int compute_motion_cost(
 static const warp_search_config warp_search_info[WARP_SEARCH_METHODS] = {
   // WARP_SEARCH_DIAMOND
   {
-    .num_neighbors = 4,
-    .neighbors = { {  0, -1 }, {  1,  0 }, {  0,  1 }, { -1,  0 } },
-    .neighbor_mask = {
-      // If we stepped left last time, consider all points except right
-      NEIGHBOR_MASK_DIA(1, 1, 0, 1),
-      // If we stepped down last time, consider all points except up
-      NEIGHBOR_MASK_DIA(1, 1, 1, 0),
-      // Stepped right last time
-      NEIGHBOR_MASK_DIA(0, 1, 1, 1),
-      // Stepped up last time
-      NEIGHBOR_MASK_DIA(1, 0, 1, 1),
-    },
+      .num_neighbors = 4,
+      .neighbors = { { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 } },
+      .neighbor_mask = {
+          // If we stepped left last time, consider all points except right
+          NEIGHBOR_MASK_DIA(1, 1, 0, 1),
+          // If we stepped down last time, consider all points except up
+          NEIGHBOR_MASK_DIA(1, 1, 1, 0),
+          // Stepped right last time
+          NEIGHBOR_MASK_DIA(0, 1, 1, 1),
+          // Stepped up last time
+          NEIGHBOR_MASK_DIA(1, 0, 1, 1),
+      },
   },
   // WARP_SEARCH_SQUARE
   {
-    .num_neighbors = 8,
-    .neighbors = { {  0, -1 }, {  1,  0 }, {  0,  1 }, { -1,  0 },
-                   {  1, -1 }, {  1,  1 }, { -1, -1 }, { -1,  1 } },
-    .neighbor_mask = {
-      // If we stepped left last time, then we only need to consider 3 points:
-      // left, down+left, up+left
-      NEIGHBOR_MASK_SQR(1, 0, 0, 0, 1, 0, 1, 0),
-      // If we stepped down last time, then we only need to consider 3 points:
-      // down, down+left, down+right
-      NEIGHBOR_MASK_SQR(0, 1, 0, 0, 1, 1, 0, 0),
-      // Stepped right last time
-      NEIGHBOR_MASK_SQR(0, 0, 1, 0, 0, 1, 0, 1),
-      // Stepped up last time
-      NEIGHBOR_MASK_SQR(0, 0, 0, 1, 0, 0, 1, 1),
+      .num_neighbors = 8,
+      .neighbors = { { 0, -1 },
+                     { 1, 0 },
+                     { 0, 1 },
+                     { -1, 0 },
+                     { 1, -1 },
+                     { 1, 1 },
+                     { -1, -1 },
+                     { -1, 1 } },
+      .neighbor_mask = {
+          // If we stepped left last time, then we only need to consider 3
+          // points:
+          // left, down+left, up+left
+          NEIGHBOR_MASK_SQR(1, 0, 0, 0, 1, 0, 1, 0),
+          // If we stepped down last time, then we only need to consider 3
+          // points:
+          // down, down+left, down+right
+          NEIGHBOR_MASK_SQR(0, 1, 0, 0, 1, 1, 0, 0),
+          // Stepped right last time
+          NEIGHBOR_MASK_SQR(0, 0, 1, 0, 0, 1, 0, 1),
+          // Stepped up last time
+          NEIGHBOR_MASK_SQR(0, 0, 0, 1, 0, 0, 1, 1),
 
-      // If we stepped down+left last time, then we need to consider 5 points:
-      // left, down, down+left, down+right, up+left
-      NEIGHBOR_MASK_SQR(1, 1, 0, 0, 1, 1, 1, 0),
-      // Stepped down+right last time
-      NEIGHBOR_MASK_SQR(0, 1, 1, 0, 1, 1, 0, 1),
-      // Stepped up+left last time
-      NEIGHBOR_MASK_SQR(1, 0, 0, 1, 1, 0, 1, 1),
-      // Stepped up+right last time
-      NEIGHBOR_MASK_SQR(0, 0, 1, 1, 0, 1, 1, 1),
-    },
+          // If we stepped down+left last time, then we need to consider 5
+          // points:
+          // left, down, down+left, down+right, up+left
+          NEIGHBOR_MASK_SQR(1, 1, 0, 0, 1, 1, 1, 0),
+          // Stepped down+right last time
+          NEIGHBOR_MASK_SQR(0, 1, 1, 0, 1, 1, 0, 1),
+          // Stepped up+left last time
+          NEIGHBOR_MASK_SQR(1, 0, 0, 1, 1, 0, 1, 1),
+          // Stepped up+right last time
+          NEIGHBOR_MASK_SQR(0, 0, 1, 1, 0, 1, 1, 1),
+      },
   },
 };
 
