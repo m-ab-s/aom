@@ -135,11 +135,13 @@ static AOM_NOINLINE uint64_t search_one_dual(int *lev0, int *lev1,
                                              uint64_t (**mse)[TOTAL_STRENGTHS],
                                              int sb_count,
                                              CDEF_PICK_METHOD pick_method) {
+  const uint64_t max_tot_mse = (uint64_t)1 << 63;
   int i, j;
-  uint64_t best_tot_mse = (uint64_t)1 << 63;
+  uint64_t best_tot_mse = max_tot_mse;
   int best_id0 = 0;
   int best_id1 = 0;
   const int total_strengths = nb_cdef_strengths[pick_method];
+  assert(total_strengths > 0);
   if (nb_strengths == 0) {
     uint64_t tot_mse0[TOTAL_STRENGTHS] = { 0 };
     uint64_t tot_mse1[TOTAL_STRENGTHS] = { 0 };
@@ -149,8 +151,9 @@ static AOM_NOINLINE uint64_t search_one_dual(int *lev0, int *lev1,
         tot_mse1[j] += mse[1][i][j];
       }
     }
-    uint64_t best0 = (uint64_t)1 << 63, best1 = (uint64_t)1 << 63;
-    for (j = 0; j < total_strengths; j++) {
+    uint64_t best0 = tot_mse0[0];
+    uint64_t best1 = tot_mse1[0];
+    for (j = 1; j < total_strengths; j++) {
       if (tot_mse0[j] < best0) {
         best0 = tot_mse0[j];
         best_id0 = j;
@@ -169,7 +172,7 @@ static AOM_NOINLINE uint64_t search_one_dual(int *lev0, int *lev1,
   memset(tot_mse, 0, sizeof(tot_mse));
   for (i = 0; i < sb_count; i++) {
     int gi;
-    uint64_t best_mse = (uint64_t)1 << 63;
+    uint64_t best_mse = max_tot_mse;
     /* Find best mse among already selected options. */
     for (gi = 0; gi < nb_strengths; gi++) {
       uint64_t curr = mse[0][i][lev0[gi]];
@@ -1201,7 +1204,10 @@ void av1_cdef_search(AV1_COMP *cpi) {
     const int total_bits = sb_count * i + nb_strengths * CDEF_STRENGTH_BITS *
                                               (num_planes > 1 ? 2 : 1);
     const int rate_cost = av1_cost_literal(total_bits);
-    const uint64_t dist = tot_mse * 16;
+    // Clamp tot_mse so neither tot_mse * 16 nor (dist << RDDIV_BITS) inside
+    // RDCOST() wraps uint64_t if search_*() returns the 1ULL << 63 sentinel.
+    const uint64_t max_rd_mse = (uint64_t)1 << (62 - RDDIV_BITS - 4);
+    const uint64_t dist = AOMMIN(tot_mse, max_rd_mse) * 16;
     const uint64_t rd = RDCOST(rdmult, rate_cost, dist);
     if (rd < best_rd) {
       best_rd = rd;
