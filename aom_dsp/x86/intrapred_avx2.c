@@ -4416,10 +4416,10 @@ static AOM_NOINLINE void dr_prediction_z2_HxW_avx2(
       _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
   // Across an 8-col lane (span <= 7*dy/64), off_max exceeds 14, 30, 46 only
   // when H > 16 && dy > 130, H > 32 && dy > 280, or H > 32 && dy > 424.
-  // In build_directional_and_filter_intra_predictors() (reconintra.c),
-  // left[-16..-1] and left[H..max(H+W+tail_zero, MAX_TX_SIZE)-1] are
-  // zero-padded (>= 16B tail past H-1); since min_v <= H-18/-37/-55 for
-  // ld_mode=1/2/3, p0 + 16*(ld_mode+1) - 1 stays within left[-1..H+15].
+  // In build_directional_intra_predictors() (reconintra.c), left[-16..-1] and
+  // left[H..H+31] are zero-padded (>= 16B tail past H-1); since min_v <=
+  // H-18/-37/-55 for ld_mode=1/2/3, p0 + 16*(ld_mode+1) - 1 stays within
+  // left[-1..H+15].
   const int ld_mode =
       (H > 16 && dy > 130) + (H > 32 && dy > 280) + (H > 32 && dy > 424);
 
