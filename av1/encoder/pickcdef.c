@@ -556,7 +556,7 @@ void av1_cdef_mse_calc_block_lvl4_c(
       const uint16_t *const in_row = in_blk + r * CDEF_BSTRIDE;
       const uint8_t *const ref_row = ref_blk + (ptrdiff_t)r * ref_stride;
       for (int c = 0; c < blk_size; ++c) {
-        const int diff = (int)in_row[c] - (int)ref_row[c];
+        const int64_t diff = (int)in_row[c] - (int)ref_row[c];
         sse0 += (uint64_t)(diff * diff);
       }
     }
