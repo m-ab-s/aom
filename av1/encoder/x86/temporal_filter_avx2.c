@@ -31,10 +31,14 @@
 double av1_estimate_noise_from_single_plane_avx2(const uint8_t *src, int height,
                                                  int width, int stride,
                                                  int edge_thresh) {
+  // When width < 3 || height < 3, there is no interior pixel; return -1.0 early
+  // to avoid negative w32 values and out-of-bounds row loads on tiny planes
+  // (matching the Highway implementation in temporal_filter_hwy.h).
+  if (width < 3 || height < 3) return -1.0;
   int count = 0;
   int64_t accum = 0;
-  // w32 stores width multiple of 32.
-  const int w32 = (width - 1) & ~0x1f;
+  // w32 stores interior width (width - 2) rounded down to a multiple of 32.
+  const int w32 = (width - 2) & ~0x1f;
   const __m256i zero = _mm256_setzero_si256();
   const __m256i edge_threshold = _mm256_set1_epi16(edge_thresh);
   __m256i num_accumulator = zero;

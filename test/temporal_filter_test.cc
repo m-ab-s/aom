@@ -445,6 +445,31 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(av1_estimate_noise_from_single_plane_c),
         ::testing::Values(av1_estimate_noise_from_single_plane_avx2),
         ::testing::ValuesIn(kWidths), ::testing::ValuesIn(kHeights)));
+
+TEST(AVX2, EstimateNoiseBoundaryWidths) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  // Include 32*k + 1 widths (e.g., 33, 65, 321) and tiny dimensions (< 3) with
+  // low-amplitude noise so border columns fall under
+  // NOISE_ESTIMATION_EDGE_THRESHOLD.
+  for (int width : { 1, 2, 3, 17, 32, 33, 34, 65, 320, 321, 322, 642 }) {
+    for (int height : { 1, 2, 3, 18, 64 }) {
+      for (int stride : { width, (width + 7) & ~7, (width + 31) & ~31 }) {
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow)
+                                           uint8_t[stride * height]);
+        ASSERT_NE(buf, nullptr);
+        for (int i = 0; i < stride * height; ++i) {
+          buf[i] = static_cast<uint8_t>(120 + (rnd.Rand8() & 0x07));
+        }
+        const double ref = av1_estimate_noise_from_single_plane_c(
+            buf.get(), height, width, stride, NOISE_ESTIMATION_EDGE_THRESHOLD);
+        const double tst = av1_estimate_noise_from_single_plane_avx2(
+            buf.get(), height, width, stride, NOISE_ESTIMATION_EDGE_THRESHOLD);
+        EXPECT_EQ(ref, tst) << "width=" << width << " height=" << height
+                            << " stride=" << stride;
+      }
+    }
+  }
+}
 #endif  // HAVE_AVX2
 
 #if CONFIG_HIGHWAY && HAVE_AVX512
