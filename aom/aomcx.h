@@ -182,6 +182,18 @@ enum aome_enc_control_id {
 
   /*!\brief Codec control function to pass an ROI map to encoder, aom_roi_map_t*
    * parameter.
+   *
+   * Passing a non-null aom_roi_map_t with \c roi_map == NULL disables ROI
+   * segmentation, ignoring \c rows, \c cols, and the segment feature arrays
+   * (all-inactive feature arrays also disable ROI after range validation,
+   * ignoring \c rows and \c cols). Otherwise \c rows and \c cols must be
+   * positive even 4x4 MI counts within AV1's frame limits (at most 65536 pixels
+   * per axis and 2^30 pixels total area), and \c roi_map must contain at least
+   * \c rows * \c cols segment IDs in [0, #AOM_MAX_SEGMENTS - 1]. Exact matching
+   * against the encoded frame dimensions is deferred to encode time (so maps
+   * may be set ahead of a resize or spatial-layer switch); a map whose
+   * dimensions do not match the encoded frame overwrites any prior ROI,
+   * disables ROI, and skips cyclic refresh setup on that frame.
    */
   AOME_SET_ROI_MAP = 8,
 

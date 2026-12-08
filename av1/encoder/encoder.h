@@ -3810,6 +3810,11 @@ typedef struct AV1_COMP {
   aom_roi_map_t roi;
 
   /*!
+   * Allocated capacity in bytes of roi.roi_map.
+   */
+  size_t roi_map_size;
+
+  /*!
    * External rate control.
    */
   AOM_EXT_RATECTRL ext_ratectrl;

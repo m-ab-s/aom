@@ -168,20 +168,34 @@ static int check_seg_range(int seg_data[8], int range) {
   return 1;
 }
 
+static void disable_roi(AV1_COMP *cpi) {
+  aom_roi_map_t *const roi = &cpi->roi;
+  if (roi->enabled && (!cpi->active_map.enabled || cpi->active_map.update ||
+                       cpi->rc.percent_blocks_inactive == 0)) {
+    // Clear segmentation state and features unless an active_map is currently
+    // applied and remains active (not pending re-application or cancelled via
+    // NULL, which clears percent_blocks_inactive to 0 while leaving
+    // active_map.enabled set until av1_apply_active_map() runs).
+    av1_disable_segmentation(&cpi->common.seg);
+    av1_clearall_segfeatures(&cpi->common.seg);
+  }
+  roi->enabled = 0;
+  roi->delta_qp_enabled = 0;
+  roi->reference_enabled = 0;
+}
+
 int av1_set_roi_map(AV1_COMP *cpi, unsigned char *map, unsigned int rows,
                     unsigned int cols, int delta_q[8], int delta_lf[8],
                     int skip[8], int ref_frame[8]) {
-  AV1_COMMON *cm = &cpi->common;
   aom_roi_map_t *roi = &cpi->roi;
   const int range = 63;
   const int ref_frame_range = REF_FRAMES;
   const int skip_range = 1;
-  const int frame_rows = cpi->common.mi_params.mi_rows;
-  const int frame_cols = cpi->common.mi_params.mi_cols;
 
-  // Check number of rows and columns match
-  if (frame_rows != (int)rows || frame_cols != (int)cols) {
-    return AOM_CODEC_INVALID_PARAM;
+  // Disable ROI segmentation when no map is provided, regardless of rows/cols.
+  if (!map) {
+    disable_roi(cpi);
+    return AOM_CODEC_OK;
   }
 
   if (!check_seg_range(delta_q, range) || !check_seg_range(delta_lf, range) ||
@@ -189,30 +203,50 @@ int av1_set_roi_map(AV1_COMP *cpi, unsigned char *map, unsigned int rows,
       !check_seg_range(skip, skip_range))
     return AOM_CODEC_INVALID_PARAM;
 
-  // Also disable segmentation if no deltas are specified.
-  if (!map ||
-      (!(delta_q[0] | delta_q[1] | delta_q[2] | delta_q[3] | delta_q[4] |
-         delta_q[5] | delta_q[6] | delta_q[7] | delta_lf[0] | delta_lf[1] |
-         delta_lf[2] | delta_lf[3] | delta_lf[4] | delta_lf[5] | delta_lf[6] |
-         delta_lf[7] | skip[0] | skip[1] | skip[2] | skip[3] | skip[4] |
-         skip[5] | skip[6] | skip[7]) &&
-       (ref_frame[0] == -1 && ref_frame[1] == -1 && ref_frame[2] == -1 &&
-        ref_frame[3] == -1 && ref_frame[4] == -1 && ref_frame[5] == -1 &&
-        ref_frame[6] == -1 && ref_frame[7] == -1))) {
-    av1_disable_segmentation(&cm->seg);
-    cpi->roi.enabled = 0;
+  // Also disable segmentation if no features are specified.
+  if (!(delta_q[0] | delta_q[1] | delta_q[2] | delta_q[3] | delta_q[4] |
+        delta_q[5] | delta_q[6] | delta_q[7] | delta_lf[0] | delta_lf[1] |
+        delta_lf[2] | delta_lf[3] | delta_lf[4] | delta_lf[5] | delta_lf[6] |
+        delta_lf[7] | skip[0] | skip[1] | skip[2] | skip[3] | skip[4] |
+        skip[5] | skip[6] | skip[7]) &&
+      (ref_frame[0] == -1 && ref_frame[1] == -1 && ref_frame[2] == -1 &&
+       ref_frame[3] == -1 && ref_frame[4] == -1 && ref_frame[5] == -1 &&
+       ref_frame[6] == -1 && ref_frame[7] == -1)) {
+    disable_roi(cpi);
     return AOM_CODEC_OK;
   }
 
-  if (roi->roi_map) {
-    aom_free(roi->roi_map);
-    roi->roi_map = NULL;
+  // Defer exact frame dimension matching to av1_apply_roi_map() so callers can
+  // configure ROI maps ahead of spatial-layer switches or frame resizes.
+  // AV1 frame dimensions are at most 65536 pixels (65536 / MI_SIZE 4x4 units),
+  // aligned to 8-pixel multiples so mi_rows/mi_cols are even, and
+  // validate_config() caps total frame area at 2^30 pixels.
+  const unsigned int max_mi_dim = 65536 / MI_SIZE;
+  if (rows == 0 || cols == 0 || (rows & 1) || (cols & 1) || rows > max_mi_dim ||
+      cols > max_mi_dim) {
+    return AOM_CODEC_INVALID_PARAM;
   }
-  roi->roi_map = aom_malloc(rows * cols);
-  if (!roi->roi_map) return AOM_CODEC_MEM_ERROR;
+  const uint64_t min_height = (uint64_t)rows * MI_SIZE - 7;
+  const uint64_t min_width = (uint64_t)cols * MI_SIZE - 7;
+  if (min_height * min_width > (1ULL << 30)) {
+    return AOM_CODEC_INVALID_PARAM;
+  }
+
+  const size_t map_size = (size_t)rows * cols;
+  for (size_t i = 0; i < map_size; ++i) {
+    if (map[i] >= MAX_SEGMENTS) return AOM_CODEC_INVALID_PARAM;
+  }
+
+  if (map_size > cpi->roi_map_size) {
+    unsigned char *const new_map = aom_malloc(map_size);
+    if (!new_map) return AOM_CODEC_MEM_ERROR;
+    aom_free(roi->roi_map);
+    roi->roi_map = new_map;
+    cpi->roi_map_size = map_size;
+  }
 
   // Copy to ROI structure in the compressor.
-  memcpy(roi->roi_map, map, rows * cols);
+  memcpy(roi->roi_map, map, map_size);
   memcpy(&roi->delta_q, delta_q, MAX_SEGMENTS * sizeof(delta_q[0]));
   memcpy(&roi->delta_lf, delta_lf, MAX_SEGMENTS * sizeof(delta_lf[0]));
   memcpy(&roi->skip, skip, MAX_SEGMENTS * sizeof(skip[0]));
