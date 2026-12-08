@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_COMMON_CFL_H_
 #define AOM_AV1_COMMON_CFL_H_
 
+#include <assert.h>
+
 #include "av1/common/av1_common_int.h"
 #include "av1/common/blockd.h"
 
@@ -72,6 +74,17 @@ static inline void clear_cfl_dc_pred_cache_flags(CFL_CTX *cfl) {
   cfl->dc_pred_is_cached[CFL_PRED_V] = false;
 }
 
+// Q3 AC threshold at or below which |alpha_q3| = 1 rounds scaled luma to 0 per
+// pixel: ROUND_POWER_OF_TWO_SIGNED(31 * 1, 6) = 0 (vs. 32 -> 1), so both
+// hill-climb directions tie alpha = 0.
+#define CFL_FLAT_AC_THRESHOLD 31
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void cfl_pad(CFL_CTX *cfl, int width, int height);
+
 void av1_cfl_predict_block(MACROBLOCKD *const xd, uint8_t *dst, int dst_stride,
                            TX_SIZE tx_size, int plane);
 
@@ -85,6 +98,10 @@ void cfl_store_dc_pred(MACROBLOCKD *const xd, const uint8_t *input,
 
 void cfl_load_dc_pred(MACROBLOCKD *const xd, uint8_t *dst, int dst_stride,
                       TX_SIZE tx_size, CFL_PRED_TYPE pred_plane);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 // Allows the CFL_SUBSAMPLE function to switch types depending on the bitdepth.
 #define CFL_lbd_TYPE uint8_t *cfl_type

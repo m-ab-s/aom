@@ -29,6 +29,7 @@ print <<EOF
 struct macroblockd;
 
 /* Encoder forward decls */
+struct cfl_ctx;
 struct macroblock;
 struct txfm_param;
 struct aom_variance_vtable;
@@ -591,6 +592,13 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
     specialize qw/av1_cnn_convolve_no_maxpool_padding_valid neon/;
     add_proto qw/void av1_cnn_deconvolve/, "const float **input, int in_width, int in_height, int in_stride, const CNN_LAYER_CONFIG *layer_config, float **output, int out_stride";
     add_proto qw/void av1_cnn_batchnorm/, "float **image, int channels, int width, int height, int stride, const float *gamma, const float *beta, const float *mean, const float *std";
+  }
+
+  # CfL LBD encoder functions
+  if (aom_config("CONFIG_REALTIME_ONLY") ne "yes") {
+    add_proto qw/int av1_cfl_prepare_ac_lbd/, "struct cfl_ctx *cfl, TX_SIZE tx_size";
+
+    add_proto qw/int av1_cfl_pick_plane_parameter_lbd/, "const int16_t *ac_buf_q3, const uint8_t *src, int src_stride, uint8_t dc_val, TX_SIZE tx_size";
   }
 
   # Temporal Denoiser

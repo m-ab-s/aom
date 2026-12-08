@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "config/aom_config.h"
+
 #include "aom/aom_integer.h"
 #include "av1/common/av1_common_int.h"
 #include "av1/common/blockd.h"
@@ -261,6 +263,12 @@ static AOM_FORCE_INLINE uint8_t av1_dc_val_from_sums_lbd(
   }
   return 128;
 }
+
+#if CONFIG_AV1_ENCODER && !CONFIG_REALTIME_ONLY
+uint8_t av1_compute_dc_val_cfl_lbd(const MACROBLOCKD *xd, int plane,
+                                   TX_SIZE tx_size);
+#endif  // CONFIG_AV1_ENCODER && !CONFIG_REALTIME_ONLY
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

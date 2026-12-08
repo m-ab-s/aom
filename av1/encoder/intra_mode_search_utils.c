@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
@@ -20,9 +21,14 @@
 
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_ports/mem.h"
+#include "av1/common/enums.h"
+
+#if !CONFIG_REALTIME_ONLY
+#include "aom_dsp/txfm_common.h"
+#include "av1/common/cfl.h"
+#endif
 
 #if HAVE_NEON
-#include "av1/common/enums.h"
 #include "av1/common/reconintra.h"
 #include "av1/encoder/encodemb.h"
 #include "av1/encoder/hybrid_fwd_txfm.h"
@@ -129,3 +135,113 @@ int64_t av1_intra_model_rd_slow(const AV1_COMMON *cm, MACROBLOCK *const x,
   return satd_cost;
 }
 #endif  // HAVE_NEON
+
+#if !CONFIG_REALTIME_ONLY
+int av1_cfl_prepare_ac_lbd_c(CFL_CTX *cfl, TX_SIZE tx_size) {
+  assert(cfl != NULL);
+  assert(cfl->are_parameters_computed == 0);
+  assert((unsigned)tx_size < TX_SIZES_ALL);
+  const int w = tx_size_wide[tx_size];
+  const int h = tx_size_high[tx_size];
+  assert((w == 4 || w == 8 || w == 16 || w == 32) && h >= 4 &&
+         h <= CFL_BUF_LINE);
+  assert(cfl->buf_width > 0 && cfl->buf_height > 0);
+  if (UNLIKELY(w > cfl->buf_width || h > cfl->buf_height)) {
+    cfl_pad(cfl, w, h);
+  }
+  const cfl_subtract_average_fn sub_avg = cfl_get_subtract_average_fn(tx_size);
+  assert(sub_avg != NULL);
+  sub_avg(cfl->recon_buf_q3, cfl->ac_buf_q3);
+  cfl->are_parameters_computed = 1;
+
+  for (int y = 0; y < h; ++y) {
+    const int16_t *const row = cfl->ac_buf_q3 + y * CFL_BUF_LINE;
+    for (int x = 0; x < w; ++x) {
+      if ((unsigned)(row[x] + CFL_FLAT_AC_THRESHOLD) >
+          2u * CFL_FLAT_AC_THRESHOLD) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static AOM_FORCE_INLINE int cfl_pick_plane_lbd_with_bufs(
+    const int16_t *ac_buf_q3, const uint8_t *src, int src_stride,
+    uint8_t dc_val, TX_SIZE tx_size, int w, int h, int n_coeffs,
+    cfl_predict_lbd_fn predict_lbd, uint8_t *dst, int16_t *src_diff,
+    tran_low_t *coeff) {
+  TxfmParam txfm_param = {
+    .tx_type = DCT_DCT,
+    .tx_size = tx_size,
+    .bd = 8,
+    .tx_set_type = EXT_TX_SET_ALL16,
+  };
+
+  memset(dst, dc_val, CFL_BUF_LINE);
+  aom_subtract_block(h, w, src_diff, w, src, src_stride, dst, 0);
+  av1_lowbd_fwd_txfm(src_diff, coeff, w, &txfm_param);
+  int64_t best_cfl_cost = aom_satd(coeff, n_coeffs);
+  int est_best_cfl_idx = CFL_INDEX_ZERO;
+
+  for (int si = 0; si < 2; ++si) {
+    const int dir = si ? -1 : 1;
+    for (int i = 1; i <= CFL_INDEX_ZERO; ++i) {
+      const int alpha_q3 = dir * i;
+      // Contract: all cfl_predict_lbd implementations broadcast *dst.
+      dst[0] = dc_val;
+      predict_lbd(ac_buf_q3, dst, w, alpha_q3);
+      aom_subtract_block(h, w, src_diff, w, src, src_stride, dst, w);
+      av1_lowbd_fwd_txfm(src_diff, coeff, w, &txfm_param);
+      const int64_t cfl_cost = aom_satd(coeff, n_coeffs);
+      if (cfl_cost < best_cfl_cost) {
+        best_cfl_cost = cfl_cost;
+        est_best_cfl_idx = CFL_INDEX_ZERO + alpha_q3;
+      } else {
+        break;
+      }
+    }
+  }
+  return est_best_cfl_idx;
+}
+
+// Keep out-of-line so the common <= 256-coeff path stays under 2 KiB stack.
+static AOM_NOINLINE int cfl_pick_plane_lbd_large(
+    const int16_t *ac_buf_q3, const uint8_t *src, int src_stride,
+    uint8_t dc_val, TX_SIZE tx_size, int w, int h, int n_coeffs,
+    cfl_predict_lbd_fn predict_lbd) {
+  DECLARE_ALIGNED(32, uint8_t, dst[CFL_BUF_SQUARE]);
+  DECLARE_ALIGNED(32, int16_t, src_diff[CFL_BUF_SQUARE]);
+  DECLARE_ALIGNED(32, tran_low_t, coeff[CFL_BUF_SQUARE]);
+  return cfl_pick_plane_lbd_with_bufs(ac_buf_q3, src, src_stride, dc_val,
+                                      tx_size, w, h, n_coeffs, predict_lbd, dst,
+                                      src_diff, coeff);
+}
+
+int av1_cfl_pick_plane_parameter_lbd_c(const int16_t *ac_buf_q3,
+                                       const uint8_t *src, int src_stride,
+                                       uint8_t dc_val, TX_SIZE tx_size) {
+  assert(ac_buf_q3 != NULL && src != NULL);
+  assert((unsigned)tx_size < TX_SIZES_ALL);
+  const int w = tx_size_wide[tx_size];
+  const int h = tx_size_high[tx_size];
+  const int n_coeffs = tx_size_2d[tx_size];
+  assert((w == 4 || w == 8 || w == 16 || w == 32) && h >= 4 &&
+         h <= CFL_BUF_LINE);
+  assert(src_stride >= w);
+  assert(w < 16 || (((uintptr_t)src | (uintptr_t)src_stride) & 15) == 0);
+  const cfl_predict_lbd_fn predict_lbd = cfl_get_predict_lbd_fn(tx_size);
+  assert(predict_lbd != NULL);
+
+  if (n_coeffs <= 256) {
+    DECLARE_ALIGNED(32, uint8_t, dst[256]);
+    DECLARE_ALIGNED(32, int16_t, src_diff[256]);
+    DECLARE_ALIGNED(32, tran_low_t, coeff[256]);
+    return cfl_pick_plane_lbd_with_bufs(ac_buf_q3, src, src_stride, dc_val,
+                                        tx_size, w, h, n_coeffs, predict_lbd,
+                                        dst, src_diff, coeff);
+  }
+  return cfl_pick_plane_lbd_large(ac_buf_q3, src, src_stride, dc_val, tx_size,
+                                  w, h, n_coeffs, predict_lbd);
+}
+#endif  // !CONFIG_REALTIME_ONLY

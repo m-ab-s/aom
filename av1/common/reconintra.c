@@ -1690,14 +1690,13 @@ static AOM_FORCE_INLINE uint32_t sum_above_row_lbd(const uint8_t *above_ref,
   return sum;
 }
 
-// Computes 8-bit DC_PRED directly from the reference boundary pixels without
-// staging above_row and left_col buffers on the stack.
-void av1_predict_dc_block_lbd_c(const uint8_t *ref, int ref_stride,
-                                uint8_t *dst, int dst_stride, TX_SIZE tx_size,
-                                int txwpx, int txhpx, int n_top_px,
-                                int n_left_px) {
+// Computes 8-bit DC_PRED scalar value directly from reference boundary pixels.
+static uint8_t compute_dc_val_from_ref_lbd(const uint8_t *ref, int ref_stride,
+                                           TX_SIZE tx_size, int n_top_px,
+                                           int n_left_px) {
   assert((unsigned int)tx_size < TX_SIZES_ALL);
-  assert(txwpx == tx_size_wide[tx_size] && txhpx == tx_size_high[tx_size]);
+  const int txwpx = tx_size_wide[tx_size];
+  const int txhpx = tx_size_high[tx_size];
   assert(n_top_px >= 0 && n_top_px <= txwpx);
   assert(n_left_px >= 0 && n_left_px <= txhpx);
   uint32_t sum_top = 0;
@@ -1727,10 +1726,55 @@ void av1_predict_dc_block_lbd_c(const uint8_t *ref, int ref_stride,
     }
   }
 
-  const uint8_t dc_val = av1_dc_val_from_sums_lbd(
-      tx_size, txwpx, txhpx, sum_top, sum_left, n_top_px, n_left_px);
+  return av1_dc_val_from_sums_lbd(tx_size, txwpx, txhpx, sum_top, sum_left,
+                                  n_top_px, n_left_px);
+}
+
+// Computes 8-bit DC_PRED directly from the reference boundary pixels without
+// staging above_row and left_col buffers on the stack.
+void av1_predict_dc_block_lbd_c(const uint8_t *ref, int ref_stride,
+                                uint8_t *dst, int dst_stride, TX_SIZE tx_size,
+                                int txwpx, int txhpx, int n_top_px,
+                                int n_left_px) {
+  assert(txwpx == tx_size_wide[tx_size] && txhpx == tx_size_high[tx_size]);
+  const uint8_t dc_val = compute_dc_val_from_ref_lbd(ref, ref_stride, tx_size,
+                                                     n_top_px, n_left_px);
   av1_fill_block_lbd(dst, dst_stride, dc_val, txwpx, txhpx);
 }
+
+#if CONFIG_AV1_ENCODER && !CONFIG_REALTIME_ONLY
+uint8_t av1_compute_dc_val_cfl_lbd(const MACROBLOCKD *xd, int plane,
+                                   TX_SIZE tx_size) {
+  assert(xd != NULL);
+  assert(!is_cur_buf_hbd(xd));
+  assert(plane == AOM_PLANE_U || plane == AOM_PLANE_V);
+  assert((unsigned)tx_size < TX_SIZES_ALL);
+  const struct macroblockd_plane *const pd = &xd->plane[plane];
+  const int dst_stride = pd->dst.stride;
+  const uint8_t *const dst = pd->dst.buf;
+  assert(dst != NULL);
+  const int txwpx = tx_size_wide[tx_size];
+  const int txhpx = tx_size_high[tx_size];
+  assert(pd->width == txwpx && pd->height == txhpx);
+  const int ss_x = pd->subsampling_x;
+  const int ss_y = pd->subsampling_y;
+  const bool have_top = ss_y ? xd->chroma_up_available : xd->up_available;
+  const bool have_left = ss_x ? xd->chroma_left_available : xd->left_available;
+  int n_top_px;
+  int n_left_px;
+  if (LIKELY(xd->mb_to_right_edge >= 0 && xd->mb_to_bottom_edge >= 0)) {
+    n_top_px = have_top ? txwpx : 0;
+    n_left_px = have_left ? txhpx : 0;
+  } else {
+    const int right_px = (xd->mb_to_right_edge >> (3 + ss_x)) + pd->width;
+    const int bottom_px = (xd->mb_to_bottom_edge >> (3 + ss_y)) + pd->height;
+    n_top_px = have_top ? clamp(right_px, 0, txwpx) : 0;
+    n_left_px = have_left ? clamp(bottom_px, 0, txhpx) : 0;
+  }
+  return compute_dc_val_from_ref_lbd(dst, dst_stride, tx_size, n_top_px,
+                                     n_left_px);
+}
+#endif  // CONFIG_AV1_ENCODER && !CONFIG_REALTIME_ONLY
 
 // Directly broadcasts the top reference row or left reference column into dst
 // for pure 90-degree (V_PRED) and 180-degree (H_PRED) blocks with width < 32
