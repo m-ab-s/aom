@@ -3427,6 +3427,12 @@ void av1_set_speed_features_qindex_dependent(AV1_COMP *cpi, int speed) {
         sf->mv_sf.search_method != CLAMPED_DIAMOND) {
       sf->mv_sf.search_method = DIAMOND;
     }
+    if (!is_480p_or_lesser) {
+      const int qindex_thresh = boosted ? 36 : (is_arf2_bwd_type ? 65 : 80);
+      sf->inter_sf.prune_comp_ref_frames =
+          (is_lf_frame || cm->quant_params.base_qindex <= qindex_thresh) ? 1
+                                                                         : 0;
+    }
   }
 
   if (speed == 3) {
