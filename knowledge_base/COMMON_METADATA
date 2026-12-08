@@ -260,4 +260,49 @@ agentic_review {
     path_expression_exclusion: "third_party/.*"
     rules: "knowledge_base/rules/general/use-neon-lane-intrinsics-not-vector-subscript.md"
   }
+  capability_groups {
+    path_expression: "aom_dsp/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h|hpp|mm)"
+    path_expression: "av1/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h|hpp|mm)"
+    path_expression: "common/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h|hpp|mm)"
+    path_expression_exclusion: "third_party/.*"
+    rules: "knowledge_base/rules/aom_dsp/document-simd-sublane-partitioning.md"
+  }
+  capability_groups {
+    path_expression: "apps/aomenc\\.c"
+    rules: "knowledge_base/rules/apps/place-key-val-args-in-av1-key-val-args.md"
+  }
+  capability_groups {
+    path_expression: "av1/encoder/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h|hpp|mm)"
+    rules: "knowledge_base/rules/av1/document-search-pruning-rationale.md"
+  }
+  capability_groups {
+    path_expression: "av1/.*"
+    rules: "knowledge_base/rules/av1/order-pointer-arguments-before-block-coordinates-and-flags.md"
+  }
+  capability_groups {
+    path_expression: "(?:.*/)?[^/]*\\.(?:c|cc|cpp|h)"
+    path_expression: "CMakeLists\\.txt"
+    path_expression: "cmake/(?:.*/)?[^/]*\\.cmake"
+    rules: "knowledge_base/rules/cmake/define-feature-flags-in-cmake-config.md"
+  }
+  capability_groups {
+    path_expression: "test/.*"
+    rules: "knowledge_base/rules/test/assert-error-status-in-negative-api-tests.md"
+    rules: "knowledge_base/rules/test/document-non-obvious-test-configuration-rationale.md"
+    rules: "knowledge_base/rules/test/initialize-allocated-test-image-buffers.md"
+  }
+  capability_groups {
+    path_expression: "examples/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h|hpp|mm)"
+    path_expression: "test/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm|sh)"
+    rules: "knowledge_base/rules/test/keep-realtime-tests-outside-not-realtime-only-guards.md"
+  }
+  capability_groups {
+    path_expression: "(?:.*/)?[^/]*_test\\.(?:cc|cpp)"
+    path_expression: "test/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm)"
+    rules: "knowledge_base/rules/test/pascal-case-for-cpp-test-functions.md"
+  }
+  capability_groups {
+    path_expression: "test/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm)"
+    rules: "knowledge_base/rules/test/size-test-buffers-tightly-or-poison-padding-for-asan.md"
+  }
 }
