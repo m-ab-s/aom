@@ -523,6 +523,31 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(av1_estimate_noise_from_single_plane_c),
         ::testing::Values(av1_estimate_noise_from_single_plane_neon),
         ::testing::ValuesIn(kWidths), ::testing::ValuesIn(kHeights)));
+
+TEST(NEON, EstimateNoiseTinyDimensions) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  // Exercise tiny dimensions (< 3) and NEON tail widths (4, 8, 16) with tight
+  // (stride == width) and padded buffers. Low-amplitude values keep pixels
+  // under NOISE_ESTIMATION_EDGE_THRESHOLD.
+  for (int width : { 1, 2, 3, 5, 6, 9, 10, 17, 18, 19, 33, 64 }) {
+    for (int height : { 1, 2, 3, 5, 18, 64 }) {
+      for (int stride : { width, (width + 7) & ~7, (width + 15) & ~15 }) {
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow)
+                                           uint8_t[stride * height]);
+        ASSERT_NE(buf, nullptr);
+        for (int i = 0; i < stride * height; ++i) {
+          buf[i] = static_cast<uint8_t>(120 + (rnd.Rand8() & 0x07));
+        }
+        const double ref = av1_estimate_noise_from_single_plane_c(
+            buf.get(), height, width, stride, NOISE_ESTIMATION_EDGE_THRESHOLD);
+        const double tst = av1_estimate_noise_from_single_plane_neon(
+            buf.get(), height, width, stride, NOISE_ESTIMATION_EDGE_THRESHOLD);
+        EXPECT_EQ(ref, tst) << "width=" << width << " height=" << height
+                            << " stride=" << stride;
+      }
+    }
+  }
+}
 #endif  // HAVE_NEON
 
 #if CONFIG_AV1_HIGHBITDEPTH
@@ -969,6 +994,34 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(av1_highbd_estimate_noise_from_single_plane_neon),
         ::testing::ValuesIn(kWidths), ::testing::ValuesIn(kHeights),
         ::testing::ValuesIn({ 8, 10, 12 })));
+
+TEST(NEON, HBDEstimateNoiseTinyDimensions) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  for (int bd : { 8, 10, 12 }) {
+    const int base = 120 << (bd - 8);
+    const int noise_mask = (1 << (bd - 5)) - 1;
+    for (int width : { 1, 2, 3, 5, 6, 9, 10, 17, 18, 33, 64 }) {
+      for (int height : { 1, 2, 3, 5, 18, 64 }) {
+        for (int stride : { width, (width + 7) & ~7, (width + 15) & ~15 }) {
+          std::unique_ptr<uint16_t[]> buf(new (std::nothrow)
+                                              uint16_t[stride * height]);
+          ASSERT_NE(buf, nullptr);
+          for (int i = 0; i < stride * height; ++i) {
+            buf[i] = static_cast<uint16_t>(base + (rnd.Rand16() & noise_mask));
+          }
+          const double ref = av1_highbd_estimate_noise_from_single_plane_c(
+              buf.get(), height, width, stride, bd,
+              NOISE_ESTIMATION_EDGE_THRESHOLD);
+          const double tst = av1_highbd_estimate_noise_from_single_plane_neon(
+              buf.get(), height, width, stride, bd,
+              NOISE_ESTIMATION_EDGE_THRESHOLD);
+          EXPECT_EQ(ref, tst) << "bd=" << bd << " width=" << width
+                              << " height=" << height << " stride=" << stride;
+        }
+      }
+    }
+  }
+}
 #endif  // HAVE_NEON
 #endif  // CONFIG_AV1_HIGHBITDEPTH
 }  // namespace

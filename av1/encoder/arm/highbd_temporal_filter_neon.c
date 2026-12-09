@@ -431,6 +431,9 @@ double av1_highbd_estimate_noise_from_single_plane_neon(const uint16_t *src,
                                                         int stride,
                                                         int bitdepth,
                                                         int edge_thresh) {
+  // When width < 3 || height < 3, there is no interior pixel; return -1.0 early
+  // to avoid entering the do-while loop and reading past the last row.
+  if (width < 3 || height < 3) return -1.0;
   uint16x8_t thresh = vdupq_n_u16(edge_thresh);
   uint64x2_t acc = vdupq_n_u64(0);
   // Count is in theory positive as it counts the number of times we're under
