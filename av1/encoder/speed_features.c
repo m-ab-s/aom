@@ -1332,6 +1332,10 @@ static void set_good_speed_features_framesize_independent(
     sf->mv_sf.exhaustive_searches_thresh <<= 1;
     sf->mv_sf.obmc_full_pixel_search_level = 1;
     sf->mv_sf.use_accurate_subpel_search = USE_4_TAPS;
+    if (cm->current_frame.pyramid_level > 3) {
+      sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SINGLE] = SUBPEL_TREE_PRUNED;
+    }
+    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SMS] = SUBPEL_TREE_PRUNED;
 
     sf->inter_sf.prune_comp_search_by_single_result = boosted ? 2 : 1;
     sf->inter_sf.prune_comp_type_by_comp_avg = 1;
@@ -1395,10 +1399,6 @@ static void set_good_speed_features_framesize_independent(
     sf->mv_sf.simple_motion_subpel_force_stop = QUARTER_PEL;
     sf->mv_sf.subpel_iters_per_step = 1;
     sf->mv_sf.reduce_search_range = 1;
-    if (cm->current_frame.pyramid_level > 3) {
-      sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SINGLE] = SUBPEL_TREE_PRUNED;
-    }
-    sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SMS] = SUBPEL_TREE_PRUNED;
 
     // TODO(chiyotsai@google.com): We can get 10% speed up if we move
     // adaptive_rd_thresh to speed 1. But currently it performs poorly on some
