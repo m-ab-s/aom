@@ -634,8 +634,6 @@ static void set_good_speed_features_lc_dec_framesize_dependent(
   const AV1_COMMON *const cm = &cpi->common;
   const bool is_between_608p_and_1080p = AOMMIN(cm->width, cm->height) >= 608 &&
                                          AOMMIN(cm->width, cm->height) <= 1080;
-  const bool is_between_720p_and_1080p = AOMMIN(cm->width, cm->height) >= 720 &&
-                                         AOMMIN(cm->width, cm->height) <= 1080;
   const bool is_vertical_video = cm->width < cm->height;
 
   const FRAME_UPDATE_TYPE update_type =
@@ -677,7 +675,7 @@ static void set_good_speed_features_lc_dec_framesize_dependent(
   }
 
   // Speed features for regular videos
-  if (!is_vertical_video && is_between_720p_and_1080p) {
+  if (!is_vertical_video && is_between_608p_and_1080p) {
     sf->gm_sf.gm_erroradv_tr_level = 2;
 
     sf->hl_sf.ref_frame_mvs_lvl = 1;
