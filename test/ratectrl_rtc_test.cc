@@ -92,7 +92,7 @@ class RcInterfaceTest : public ::libaom_test::EncoderTest,
     }
     frame_params_.frame_type =
         layer_frame_cnt_ % key_int == 0 ? aom::kKeyFrame : aom::kInterFrame;
-    encoder_exit_ = video->frame() == kNumFrames;
+    encoder_exit_ = video->img() == nullptr;
     frame_flags_ = 0;
 
     if (dynamic_temporal_layers_) {
