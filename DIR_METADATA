@@ -13,3 +13,27 @@
 # https://source.chromium.org/chromium/infra/infra/+/main:go/src/infra/tools/dirmd/proto/dir_metadata.proto
 
 mixins: "//knowledge_base/COMMON_METADATA"
+
+agentic_review {
+  capability_groups {
+    path_expression: "aom_dsp/(?:.*/)?(?:simd|x86|arm|ppc|riscv)/.*"
+    path_expression: "av1/(?:.*/)?(?:x86|arm|ppc|riscv)/.*"
+    path_expression: "(?:.*/)?[^/]*_hwy[^/]*\\.(?:h|cc)"
+    path_expression: "aom_dsp/aom_simd(?:_inline)?\\.h"
+    path_expression: "av1/common/cdef_block_simd\\.h"
+    path_expression: ".*_rtcd(?:_defs)?\\.pl"
+    path_expression: "cmake/rtcd\\.pl"
+    path_expression: "aom_ports/.*\\.(?:h|c|asm)"
+    path_expression: "aom_dsp/aom_dsp\\.cmake"
+    path_expression: "av1/av1\\.cmake"
+    path_expression: "test/simd_.*"
+    path_expression: "test/av1_c_vs_simd_encode\\.sh"
+    path_expression_exclusion: "third_party/.*"
+    review_capability_skills: "agents/skills/simd_review/SKILL.md"
+  }
+  capability_groups {
+    path_expression: "test/.*\\.(?:cc|h|inc)"
+    content_patterns: "HAVE_(?:S?SSE|AVX|NEON|SVE|ARM_CRC32|VSX|RVV)|CONFIG_HIGHWAY|(?:x86|ppc|riscv)_simd_caps|aom_arm_cpu_caps"
+    review_capability_skills: "agents/skills/simd_review/SKILL.md"
+  }
+}
