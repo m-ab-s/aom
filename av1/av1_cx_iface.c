@@ -249,6 +249,8 @@ struct av1_extracfg {
   aom_screen_detection_mode screen_detection_mode;
   unsigned int validate_hbd_input;
   unsigned int force_max_q;
+  unsigned int cq_qindex;
+  bool use_cq_qindex;
 };
 
 #if !CONFIG_REALTIME_ONLY
@@ -406,8 +408,10 @@ static const struct av1_extracfg default_extra_cfg = {
   -1,              // kf_max_pyr_height
   0,               // sb_qp_sweep
   AOM_SCREEN_DETECTION_STANDARD,
-  1,  // validate_hbd_input
-  0,  // force_max_q
+  1,      // validate_hbd_input
+  0,      // force_max_q
+  0,      // cq_qindex
+  false,  // use_cq_qindex
 };
 #else
 // Some settings are changed for realtime only build.
@@ -565,8 +569,10 @@ static const struct av1_extracfg default_extra_cfg = {
   -1,              // kf_max_pyr_height
   0,               // sb_qp_sweep
   AOM_SCREEN_DETECTION_STANDARD,
-  1,  // validate_hbd_input
-  0,  // force_max_q
+  1,      // validate_hbd_input
+  0,      // force_max_q
+  0,      // cq_qindex
+  false,  // use_cq_qindex
 };
 #endif
 
@@ -806,6 +812,7 @@ static aom_codec_err_t validate_config(aom_codec_alg_priv_t *ctx,
   RANGE_CHECK_HI(extra_cfg, arnr_max_frames, 15);
   RANGE_CHECK_HI(extra_cfg, arnr_strength, 6);
   RANGE_CHECK_HI(extra_cfg, cq_level, 63);
+  RANGE_CHECK_HI(extra_cfg, cq_qindex, 255);
   RANGE_CHECK(cfg, g_bit_depth, AOM_BITS_8, AOM_BITS_12);
   RANGE_CHECK(cfg, g_input_bit_depth, 8, 12);
   if (cfg->g_input_bit_depth > (unsigned int)cfg->g_bit_depth)
@@ -1275,7 +1282,9 @@ static void set_encoder_config(AV1EncoderConfig *oxcf,
       extra_cfg->lossless ? 0 : av1_quantizer_to_qindex(cfg->rc_min_quantizer);
   rc_cfg->worst_allowed_q =
       extra_cfg->lossless ? 0 : av1_quantizer_to_qindex(cfg->rc_max_quantizer);
-  rc_cfg->cq_level = av1_quantizer_to_qindex(extra_cfg->cq_level);
+  rc_cfg->cq_level = extra_cfg->use_cq_qindex
+                         ? (int)extra_cfg->cq_qindex
+                         : av1_quantizer_to_qindex(extra_cfg->cq_level);
   rc_cfg->under_shoot_pct = cfg->rc_undershoot_pct;
   rc_cfg->over_shoot_pct = cfg->rc_overshoot_pct;
   rc_cfg->maximum_buffer_size_ms = cfg->rc_buf_sz;
@@ -2043,7 +2052,28 @@ static aom_codec_err_t ctrl_set_cq_level(aom_codec_alg_priv_t *ctx,
                                          va_list args) {
   struct av1_extracfg extra_cfg = ctx->extra_cfg;
   extra_cfg.cq_level = CAST(AOME_SET_CQ_LEVEL, args);
+  extra_cfg.use_cq_qindex = false;
   return update_extra_cfg(ctx, &extra_cfg);
+}
+
+static aom_codec_err_t ctrl_set_cq_qindex(aom_codec_alg_priv_t *ctx,
+                                          va_list args) {
+  const unsigned int cq_qindex = CAST(AV1E_SET_CQ_QINDEX, args);
+  if (cq_qindex > 255) {
+    ERROR("cq_qindex out of range [..255]");
+  }
+  ctx->extra_cfg.cq_qindex = cq_qindex;
+  ctx->extra_cfg.use_cq_qindex = true;
+  const int qindex = (int)cq_qindex;
+  ctx->oxcf.rc_cfg.cq_level = qindex;
+  AV1_PRIMARY *const ppi = ctx->ppi;
+  for (int i = 0; i < ppi->num_fp_contexts; ++i) {
+    ppi->parallel_cpi[i]->oxcf.rc_cfg.cq_level = qindex;
+  }
+  if (ppi->cpi_lap != NULL) {
+    ppi->cpi_lap->oxcf.rc_cfg.cq_level = qindex;
+  }
+  return AOM_CODEC_OK;
 }
 
 static aom_codec_err_t ctrl_set_rc_max_intra_bitrate_pct(
@@ -4435,7 +4465,10 @@ static aom_codec_err_t ctrl_set_external_rate_control(aom_codec_alg_priv_t *ctx,
     ratectrl_config.undershoot_percent = oxcf->rc_cfg.under_shoot_pct;
     ratectrl_config.min_base_q_index = oxcf->rc_cfg.best_allowed_q;
     ratectrl_config.max_base_q_index = oxcf->rc_cfg.worst_allowed_q;
-    ratectrl_config.base_qp = ctx->extra_cfg.cq_level;
+    ratectrl_config.base_qp =
+        ctx->extra_cfg.use_cq_qindex
+            ? av1_qindex_to_quantizer((int)ctx->extra_cfg.cq_qindex)
+            : (int)ctx->extra_cfg.cq_level;
 
     const BLOCK_SIZE sb_size = av1_select_sb_size(
         oxcf, frame_info->frame_width, frame_info->frame_height,
@@ -4582,6 +4615,7 @@ static aom_codec_err_t encoder_set_option(aom_codec_alg_priv_t *ctx,
   } else if (arg_match_helper(&arg, &g_av1_codec_arg_defs.cq_level, argv,
                               err_string)) {
     extra_cfg.cq_level = arg_parse_uint_helper(&arg, err_string);
+    extra_cfg.use_cq_qindex = false;
   } else if (arg_match_helper(&arg, &g_av1_codec_arg_defs.max_intra_rate_pct,
                               argv, err_string)) {
     extra_cfg.rc_max_intra_bitrate_pct =
@@ -5031,6 +5065,7 @@ static aom_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
   { AOME_SET_ARNR_STRENGTH, ctrl_set_arnr_strength },
   { AOME_SET_TUNING, ctrl_set_tuning },
   { AOME_SET_CQ_LEVEL, ctrl_set_cq_level },
+  { AV1E_SET_CQ_QINDEX, ctrl_set_cq_qindex },
   { AOME_SET_MAX_INTRA_BITRATE_PCT, ctrl_set_rc_max_intra_bitrate_pct },
   { AOME_SET_NUMBER_SPATIAL_LAYERS, ctrl_set_number_spatial_layers },
   { AV1E_SET_MAX_INTER_BITRATE_PCT, ctrl_set_rc_max_inter_bitrate_pct },

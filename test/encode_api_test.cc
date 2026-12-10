@@ -8947,4 +8947,338 @@ TEST(EncodeAPI, NoRefLastOnSlideChange) {
   }
 }
 
+static void InitRealtimeAomQCqQindexEncoder(
+    unsigned int width, unsigned int height, unsigned int aq_mode,
+    aom_codec_ctx_t *enc, aom_codec_enc_cfg_t *cfg_out = nullptr) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = width;
+  cfg.g_h = height;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_threads = 1;
+  cfg.rc_end_usage = AOM_Q;
+  cfg.rc_min_quantizer = 0;
+  cfg.rc_max_quantizer = 63;
+  cfg.use_fixed_qp_offsets = 2;
+  if (cfg_out != nullptr) *cfg_out = cfg;
+  ASSERT_EQ(aom_codec_enc_init(enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AV1E_SET_ENABLE_ORDER_HINT, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(enc, AV1E_SET_AQ_MODE, aq_mode), AOM_CODEC_OK);
+}
+
+static void FillMovingPatternImage(aom_image_t *img, unsigned int frame) {
+  for (int p = 0; p < 3; ++p) {
+    uint8_t *buf = img->planes[p];
+    const unsigned int h = p == 0 ? img->d_h : (img->d_h + 1) / 2;
+    const unsigned int w = p == 0 ? img->d_w : (img->d_w + 1) / 2;
+    for (unsigned int r = 0; r < h; ++r) {
+      for (unsigned int c = 0; c < w; ++c) {
+        buf[c] = static_cast<uint8_t>(((c + frame * 7u) * 3u + r * 5u) & 0xffu);
+      }
+      buf += img->stride[p];
+    }
+  }
+}
+
+static EncodedFrame EncodeSpatialLayerFrame(aom_codec_ctx_t *enc,
+                                            aom_image_t *img, int sl,
+                                            unsigned int frame_idx,
+                                            aom_codec_pts_t pts) {
+  aom_svc_layer_id_t layer_id = {};
+  layer_id.spatial_layer_id = sl;
+  layer_id.temporal_layer_id = 0;
+  EXPECT_EQ(aom_codec_control(enc, AV1E_SET_SVC_LAYER_ID, &layer_id),
+            AOM_CODEC_OK);
+
+  aom_svc_ref_frame_config_t ref_cfg = {};
+  if (frame_idx == 0) {
+    if (sl == 0) {
+      ref_cfg.refresh[0] = 1;
+    } else {
+      ref_cfg.reference[0] = 1;
+      ref_cfg.ref_idx[0] = 0;
+      ref_cfg.refresh[1] = 1;
+    }
+  } else {
+    ref_cfg.reference[0] = 1;
+    ref_cfg.ref_idx[0] = sl;
+    if (sl == 1) {
+      ref_cfg.reference[1] = 1;
+      ref_cfg.ref_idx[1] = 0;
+    }
+    ref_cfg.refresh[sl] = 1;
+  }
+  EXPECT_EQ(aom_codec_control(enc, AV1E_SET_SVC_REF_FRAME_CONFIG, &ref_cfg),
+            AOM_CODEC_OK);
+  return EncodeFrame(enc, img, pts);
+}
+
+TEST(EncodeAPI, SetCqQindexValidatesRange) {
+  aom_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(InitRealtimeAomQCqQindexEncoder(64, 64, 0, &enc));
+
+  for (unsigned int qindex : { 0u, 1u, 129u, 255u }) {
+    SCOPED_TRACE(qindex);
+    EXPECT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, qindex),
+              AOM_CODEC_OK);
+  }
+  for (unsigned int bad_qindex : { 256u, UINT_MAX }) {
+    SCOPED_TRACE(bad_qindex);
+    EXPECT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, bad_qindex),
+              AOM_CODEC_INVALID_PARAM);
+    EXPECT_NE(aom_codec_error_detail(&enc), nullptr);
+  }
+
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, SetCqQindexAppliesExactBitstreamQindex) {
+  constexpr unsigned int kWidth = 128;
+  constexpr unsigned int kHeight = 128;
+  aom_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeAomQCqQindexEncoder(kWidth, kHeight, 0, &enc));
+
+  std::unique_ptr<aom_image_t, decltype(&aom_img_free)> img(
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1),
+      &aom_img_free);
+  ASSERT_NE(img.get(), nullptr);
+  FillImageRandom(img.get());
+
+  size_t size_q1 = 0;
+  size_t size_q130 = 0;
+  size_t size_q255 = 0;
+  aom_codec_pts_t pts = 0;
+  for (unsigned int qindex : { 0u, 1u, 129u, 130u, 131u, 254u, 255u }) {
+    SCOPED_TRACE(qindex);
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, qindex),
+              AOM_CODEC_OK);
+    const EncodedFrame pkt =
+        EncodeFrame(&enc, img.get(), pts++, AOM_EFLAG_FORCE_KF);
+    ASSERT_FALSE(pkt.bytes.empty());
+    int last_q = -1;
+    ASSERT_EQ(aom_codec_control(&enc, AOME_GET_LAST_QUANTIZER, &last_q),
+              AOM_CODEC_OK);
+    EXPECT_EQ(last_q, static_cast<int>(qindex));
+    if (qindex == 1u) size_q1 = pkt.bytes.size();
+    if (qindex == 130u) size_q130 = pkt.bytes.size();
+    if (qindex == 255u) size_q255 = pkt.bytes.size();
+  }
+  EXPECT_GT(size_q1, size_q130);
+  EXPECT_GT(size_q130, size_q255);
+
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, SetCqQindexLastCallWinsWithCqLevel) {
+  constexpr unsigned int kWidth = 128;
+  constexpr unsigned int kHeight = 128;
+  aom_codec_ctx_t enc;
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeAomQCqQindexEncoder(kWidth, kHeight, 0, &enc, &cfg));
+
+  std::unique_ptr<aom_image_t, decltype(&aom_img_free)> img(
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1),
+      &aom_img_free);
+  ASSERT_NE(img.get(), nullptr);
+  FillImageRandom(img.get());
+
+  auto encode_and_get_q = [&](aom_codec_pts_t pts) {
+    const EncodedFrame pkt = EncodeFrame(&enc, img.get(), pts);
+    EXPECT_FALSE(pkt.bytes.empty());
+    int last_q = -1;
+    EXPECT_EQ(aom_codec_control(&enc, AOME_GET_LAST_QUANTIZER, &last_q),
+              AOM_CODEC_OK);
+    return last_q;
+  };
+
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, 131u), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(0), 131);
+
+  EXPECT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, 256u),
+            AOM_CODEC_INVALID_PARAM);
+  EXPECT_EQ(aom_codec_control(&enc, AOME_SET_CQ_LEVEL, 64u),
+            AOM_CODEC_INVALID_PARAM);
+  EXPECT_EQ(encode_and_get_q(1), 131);
+
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CQ_LEVEL, 20u), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(2), 80);
+
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, 81u), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(3), 81);
+
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(4), 81);
+
+  ASSERT_EQ(aom_codec_set_option(&enc, "cq-level", "15"), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(5), 60);
+
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, SetCqQindexAppliesPerSpatialLayerInSvc) {
+  constexpr unsigned int kWidth = 640;
+  constexpr unsigned int kHeight = 360;
+  constexpr int kNumSl = 2;
+  const int num[kNumSl] = { 1, 1 };
+  const int den[kNumSl] = { 2, 1 };
+  const int bitrates[kNumSl] = { 0, 0 };
+
+  aom_codec_ctx_t enc_a;
+  aom_codec_ctx_t enc_b;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeAomQCqQindexEncoder(kWidth, kHeight, 3, &enc_a));
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeAomQCqQindexEncoder(kWidth, kHeight, 3, &enc_b));
+  ASSERT_NO_FATAL_FAILURE(SetSvc(&enc_a, kNumSl, num, den, bitrates));
+  ASSERT_NO_FATAL_FAILURE(SetSvc(&enc_b, kNumSl, num, den, bitrates));
+
+  std::unique_ptr<aom_image_t, decltype(&aom_img_free)> img(
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1),
+      &aom_img_free);
+  ASSERT_NE(img.get(), nullptr);
+
+  aom_codec_pts_t pts = 0;
+  for (unsigned int frame = 0; frame < 4; ++frame) {
+    FillMovingPatternImage(img.get(), frame);
+    for (int sl = 0; sl < kNumSl; ++sl) {
+      const unsigned int q_a = (sl == 0) ? 129u : 173u;
+      const unsigned int q_b = (sl == 0) ? 173u : 129u;
+      ASSERT_EQ(aom_codec_control(&enc_a, AV1E_SET_CQ_QINDEX, q_a),
+                AOM_CODEC_OK);
+      ASSERT_EQ(aom_codec_control(&enc_b, AV1E_SET_CQ_QINDEX, q_b),
+                AOM_CODEC_OK);
+      const EncodedFrame pkt_a =
+          EncodeSpatialLayerFrame(&enc_a, img.get(), sl, frame, pts);
+      const EncodedFrame pkt_b =
+          EncodeSpatialLayerFrame(&enc_b, img.get(), sl, frame, pts);
+      ++pts;
+      ASSERT_FALSE(pkt_a.bytes.empty());
+      ASSERT_FALSE(pkt_b.bytes.empty());
+      int last_qa = -1;
+      int last_qb = -1;
+      ASSERT_EQ(aom_codec_control(&enc_a, AOME_GET_LAST_QUANTIZER, &last_qa),
+                AOM_CODEC_OK);
+      ASSERT_EQ(aom_codec_control(&enc_b, AOME_GET_LAST_QUANTIZER, &last_qb),
+                AOM_CODEC_OK);
+      EXPECT_EQ(last_qa, static_cast<int>(q_a));
+      EXPECT_EQ(last_qb, static_cast<int>(q_b));
+    }
+  }
+
+  ASSERT_EQ(aom_codec_destroy(&enc_a), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc_b), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, SetCqQindexBetweenSpatialLayersMatchesUnchanged) {
+  constexpr unsigned int kWidth = 640;
+  constexpr unsigned int kHeight = 360;
+  constexpr int kNumSl = 2;
+  constexpr unsigned int kCqQindex = 160u;
+  const int num[kNumSl] = { 1, 1 };
+  const int den[kNumSl] = { 2, 1 };
+  const int bitrates[kNumSl] = { 0, 0 };
+
+  aom_codec_ctx_t enc_baseline;
+  aom_codec_ctx_t enc_reapplied;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeAomQCqQindexEncoder(kWidth, kHeight, 3, &enc_baseline));
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeAomQCqQindexEncoder(kWidth, kHeight, 3, &enc_reapplied));
+  ASSERT_NO_FATAL_FAILURE(SetSvc(&enc_baseline, kNumSl, num, den, bitrates));
+  ASSERT_NO_FATAL_FAILURE(SetSvc(&enc_reapplied, kNumSl, num, den, bitrates));
+  ASSERT_EQ(aom_codec_control(&enc_baseline, AV1E_SET_CQ_QINDEX, kCqQindex),
+            AOM_CODEC_OK);
+
+  std::unique_ptr<aom_image_t, decltype(&aom_img_free)> img(
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1),
+      &aom_img_free);
+  ASSERT_NE(img.get(), nullptr);
+
+  aom_codec_pts_t pts = 0;
+  for (unsigned int frame = 0; frame < 8; ++frame) {
+    FillMovingPatternImage(img.get(), frame);
+    for (int sl = 0; sl < kNumSl; ++sl) {
+      SCOPED_TRACE(::testing::Message() << "frame=" << frame << " sl=" << sl);
+      ASSERT_EQ(
+          aom_codec_control(&enc_reapplied, AV1E_SET_CQ_QINDEX, kCqQindex),
+          AOM_CODEC_OK);
+      const EncodedFrame base_pkt =
+          EncodeSpatialLayerFrame(&enc_baseline, img.get(), sl, frame, pts);
+      const EncodedFrame reapplied_pkt =
+          EncodeSpatialLayerFrame(&enc_reapplied, img.get(), sl, frame, pts);
+      ++pts;
+      ASSERT_FALSE(base_pkt.bytes.empty());
+      EXPECT_EQ(reapplied_pkt.bytes, base_pkt.bytes);
+    }
+  }
+
+  ASSERT_EQ(aom_codec_destroy(&enc_baseline), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_destroy(&enc_reapplied), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, SetCqQindexDefaultFixedQpOffsets) {
+  constexpr unsigned int kWidth = 128;
+  constexpr unsigned int kHeight = 128;
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_threads = 1;
+  cfg.rc_end_usage = AOM_Q;
+  cfg.rc_min_quantizer = 10;
+  cfg.rc_max_quantizer = 50;
+  cfg.use_fixed_qp_offsets = 0;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_ORDER_HINT, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 0), AOM_CODEC_OK);
+
+  std::unique_ptr<aom_image_t, decltype(&aom_img_free)> img(
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1),
+      &aom_img_free);
+  ASSERT_NE(img.get(), nullptr);
+
+  auto encode_and_get_q = [&](unsigned int frame) {
+    FillMovingPatternImage(img.get(), frame);
+    const EncodedFrame pkt = EncodeFrame(&enc, img.get(), frame);
+    EXPECT_FALSE(pkt.bytes.empty());
+    int last_q = -1;
+    EXPECT_EQ(aom_codec_control(&enc, AOME_GET_LAST_QUANTIZER, &last_q),
+              AOM_CODEC_OK);
+    return last_q;
+  };
+
+  // With use_fixed_qp_offsets == 0 in AOM_Q, av1_rc_pick_q_and_bounds() runs
+  // rc_pick_q_and_bounds_q_mode(): keyframes and golden/altref frames may be
+  // boosted lower than cq_qindex, while leaf inter frames use the exact qindex,
+  // clamped to the qindex range mapped from [rc_min_quantizer,
+  // rc_max_quantizer].
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, 131u), AOM_CODEC_OK);
+  const int q_kf = encode_and_get_q(0);
+  EXPECT_GE(q_kf, 40);
+  EXPECT_LT(q_kf, 131);
+  EXPECT_EQ(encode_and_get_q(1), 131);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, 133u), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(2), 133);
+
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, 250u), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(3), 200);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_CQ_QINDEX, 10u), AOM_CODEC_OK);
+  EXPECT_EQ(encode_and_get_q(4), 40);
+
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
 }  // namespace

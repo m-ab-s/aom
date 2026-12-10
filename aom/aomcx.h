@@ -1673,6 +1673,25 @@ enum aome_enc_control_id {
    */
   AV1E_SET_MODE_REF_DELTA_ENABLED = 176,
 
+  /*!\brief Codec control function to set constant / constrained quality index
+   * directly, unsigned int parameter.
+   *
+   * Valid range: 0..255
+   *
+   * Differences from #AOME_SET_CQ_LEVEL (kept for ABI compatibility):
+   * - Uses the internal 0..255 AV1 qindex instead of a mapped 0..63 quantizer.
+   * - Updates in place without reconfiguring or resetting encoder state.
+   *
+   * Last call wins with #AOME_SET_CQ_LEVEL and "cq-level". In #AOM_Q mode, set
+   * use_fixed_qp_offsets to 2 to apply this qindex verbatim without clamping;
+   * otherwise rate control may adjust and clamp it to the mapped
+   * [rc_min_quantizer, rc_max_quantizer] range.
+   *
+   * \attention For this value to be used aom_codec_enc_cfg_t::rc_end_usage
+   *            must be set to #AOM_CQ or #AOM_Q.
+   */
+  AV1E_SET_CQ_QINDEX = 177,
+
   // Any new encoder control IDs should be added above.
   // Maximum allowed encoder control ID is 229.
   // No encoder control ID should be added below.
@@ -2478,6 +2497,9 @@ AOM_CTRL_USE_TYPE(AV1E_GET_GOP_INFO, aom_gop_info_t *)
 
 AOM_CTRL_USE_TYPE(AV1E_SET_MODE_REF_DELTA_ENABLED, int)
 #define AOM_CTRL_AV1E_SET_MODE_REF_DELTA_ENABLED
+
+AOM_CTRL_USE_TYPE(AV1E_SET_CQ_QINDEX, unsigned int)
+#define AOM_CTRL_AV1E_SET_CQ_QINDEX
 
 /*!\endcond */
 /*! @} - end defgroup aom_encoder */
