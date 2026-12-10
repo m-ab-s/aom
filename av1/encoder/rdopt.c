@@ -10,6 +10,7 @@
  */
 
 #include <assert.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
@@ -364,12 +365,12 @@ void av1_inter_mode_data_init(TileDataEnc *tile_data) {
   }
 }
 
-static int get_est_rate_dist(const TileDataEnc *tile_data, BLOCK_SIZE bsize,
-                             int64_t sse, int *est_residue_cost,
-                             int64_t *est_dist) {
+int av1_get_est_rate_dist(const TileDataEnc *tile_data, BLOCK_SIZE bsize,
+                          int64_t sse, int *est_residue_cost,
+                          int64_t *est_dist) {
   const InterModeRdModel *md = &tile_data->inter_mode_rd_models[bsize];
   if (md->ready) {
-    if (sse < md->dist_mean) {
+    if (!(md->dist_mean >= 0.0 && sse >= md->dist_mean)) {
       *est_residue_cost = 0;
       *est_dist = sse;
     } else {
@@ -377,15 +378,16 @@ static int get_est_rate_dist(const TileDataEnc *tile_data, BLOCK_SIZE bsize,
       const double est_ld = md->a * sse + md->b;
       // Clamp estimated rate cost by INT_MAX / 2.
       // TODO(angiebird@google.com): find better solution than clamping.
-      if (fabs(est_ld) < 1e-2) {
+      if (!(fabs(est_ld) >= 1e-2)) {
         *est_residue_cost = INT_MAX / 2;
       } else {
         double est_residue_cost_dbl = ((sse - md->dist_mean) / est_ld);
-        if (est_residue_cost_dbl < 0) {
+        if (est_residue_cost_dbl <= 0.0) {
           *est_residue_cost = 0;
+        } else if (!(est_residue_cost_dbl < INT_MAX / 2)) {
+          *est_residue_cost = INT_MAX / 2;
         } else {
-          *est_residue_cost =
-              (int)AOMMIN((int64_t)round(est_residue_cost_dbl), INT_MAX / 2);
+          *est_residue_cost = (int)round(est_residue_cost_dbl);
         }
       }
       if (*est_residue_cost <= 0) {
@@ -432,9 +434,19 @@ void av1_inter_mode_data_fit(TileDataEnc *tile_data, int rdmult) {
       const double mx = md->sse_mean;
       const double dx = sqrt(md->sse_sse_mean);
       const double dxy = md->sse_ld_mean;
+      const double denom = dx * dx - mx * mx;
 
-      md->a = (dxy - mx * my) / (dx * dx - mx * mx);
-      md->b = my - md->a * mx;
+      if (denom > 1e-6) {
+        md->a = (dxy - mx * my) / denom;
+        md->b = my - md->a * mx;
+        if (!(fabs(md->a) <= DBL_MAX && fabs(md->b) <= DBL_MAX)) {
+          md->a = 0.0;
+          md->b = my;
+        }
+      } else {
+        md->a = 0.0;
+        md->b = my;
+      }
       md->ready = 1;
 
       md->num = 0;
@@ -1912,8 +1924,8 @@ static int64_t motion_mode_rd(
       int64_t est_rd = 0;
       if (cpi->sf.inter_sf.inter_mode_rd_model_estimation == 1) {
         curr_sse = get_sse(cpi, x, &sse_y);
-        const int has_est_rd = get_est_rate_dist(tile_data, bsize, curr_sse,
-                                                 &est_residue_cost, &est_dist);
+        const int has_est_rd = av1_get_est_rate_dist(
+            tile_data, bsize, curr_sse, &est_residue_cost, &est_dist);
         (void)has_est_rd;
         assert(has_est_rd);
       } else if (cpi->sf.inter_sf.inter_mode_rd_model_estimation == 2 ||

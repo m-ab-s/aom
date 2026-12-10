@@ -196,6 +196,9 @@ void av1_rd_pick_inter_mode_sb_seg_skip(
 
 void av1_inter_mode_data_init(struct TileDataEnc *tile_data);
 void av1_inter_mode_data_fit(TileDataEnc *tile_data, int rdmult);
+int av1_get_est_rate_dist(const TileDataEnc *tile_data, BLOCK_SIZE bsize,
+                          int64_t sse, int *est_residue_cost,
+                          int64_t *est_dist);
 
 static inline int coded_to_superres_mi(int mi_col, int denom) {
   return (mi_col * denom + SCALE_NUMERATOR / 2) / SCALE_NUMERATOR;

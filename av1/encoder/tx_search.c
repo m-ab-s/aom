@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -33,6 +34,7 @@
 #include "av1/common/idct.h"
 #include "av1/encoder/model_rd.h"
 #include "av1/encoder/random.h"
+#include "av1/encoder/rdopt.h"
 #include "av1/encoder/rdopt_utils.h"
 #include "av1/encoder/sorting_network.h"
 #include "av1/encoder/tx_prune_model_weights.h"
@@ -897,40 +899,6 @@ static int64_t get_sse(const AV1_COMP *cpi, const MACROBLOCK *x) {
   return total_sse;
 }
 
-static int get_est_rate_dist(const TileDataEnc *tile_data, BLOCK_SIZE bsize,
-                             int64_t sse, int *est_residue_cost,
-                             int64_t *est_dist) {
-  const InterModeRdModel *md = &tile_data->inter_mode_rd_models[bsize];
-  if (md->ready) {
-    if (sse < md->dist_mean) {
-      *est_residue_cost = 0;
-      *est_dist = sse;
-    } else {
-      *est_dist = (int64_t)round(md->dist_mean);
-      const double est_ld = md->a * sse + md->b;
-      // Clamp estimated rate cost by INT_MAX / 2.
-      // TODO(angiebird@google.com): find better solution than clamping.
-      if (fabs(est_ld) < 1e-2) {
-        *est_residue_cost = INT_MAX / 2;
-      } else {
-        double est_residue_cost_dbl = ((sse - md->dist_mean) / est_ld);
-        if (est_residue_cost_dbl < 0) {
-          *est_residue_cost = 0;
-        } else {
-          *est_residue_cost =
-              (int)AOMMIN((int64_t)round(est_residue_cost_dbl), INT_MAX / 2);
-        }
-      }
-      if (*est_residue_cost <= 0) {
-        *est_residue_cost = 0;
-        *est_dist = sse;
-      }
-    }
-    return 1;
-  }
-  return 0;
-}
-
 static double get_highbd_diff_mean(const uint8_t *src8, int src_stride,
                                    const uint8_t *dst8, int dst_stride, int w,
                                    int h) {
@@ -1072,8 +1040,8 @@ static inline void PrintPredictionUnitStats(const AV1_COMP *const cpi,
     const int64_t overall_sse = get_sse(cpi, x);
     int est_residue_cost = 0;
     int64_t est_dist = 0;
-    get_est_rate_dist(tile_data, plane_bsize, overall_sse, &est_residue_cost,
-                      &est_dist);
+    av1_get_est_rate_dist(tile_data, plane_bsize, overall_sse,
+                          &est_residue_cost, &est_dist);
     const double est_residue_cost_norm = (double)est_residue_cost / num_samples;
     const double est_dist_norm = (double)est_dist / num_samples;
     const double est_rdcost_norm =
