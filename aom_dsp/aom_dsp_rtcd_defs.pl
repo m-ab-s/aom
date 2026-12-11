@@ -1200,6 +1200,9 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   specialize qw/aom_sad_skip_8x16x4d neon/, "$sse2_asm";
   specialize qw/aom_sad_skip_4x16x4d neon/, "$sse2_asm";
 
+  add_proto qw/int aom_sad_x4d_thresh/, "const uint8_t *src_ptr, int src_stride, const uint8_t * const ref_ptr[4], int ref_stride, int width, int height, unsigned int thresh, uint32_t sad_array[4]";
+  specialize qw/aom_sad_x4d_thresh avx2/;
+
   specialize qw/aom_sad128x128x3d avx2 neon neon_dotprod/;
   specialize qw/aom_sad128x64x3d  avx2 neon neon_dotprod/;
   specialize qw/aom_sad64x128x3d  avx2 neon neon_dotprod/;

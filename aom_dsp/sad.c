@@ -410,3 +410,43 @@ HIGHBD_SAD_MXNX3D(16, 64)
 HIGHBD_SAD_MXNX3D(64, 16)
 #endif  // !CONFIG_REALTIME_ONLY
 #endif  // CONFIG_AV1_HIGHBITDEPTH
+
+// Computes the SAD of a width x height block against four references and
+// returns a 4-bit mask with bit k set iff SAD_k < thresh. Returns 0 as soon as
+// all four partial SADs reach thresh, since partial sums never decrease.
+// sad_array is only written when the returned mask is non-zero, in which case
+// it holds the full SADs of all four references.
+int aom_sad_x4d_thresh_c(const uint8_t *src_ptr, int src_stride,
+                         const uint8_t *const ref_ptr[4], int ref_stride,
+                         int width, int height, unsigned int thresh,
+                         uint32_t sad_array[4]) {
+  if (thresh == 0) return 0;
+  uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  const uint8_t *r0 = ref_ptr[0], *r1 = ref_ptr[1];
+  const uint8_t *r2 = ref_ptr[2], *r3 = ref_ptr[3];
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int sv = src_ptr[x];
+      s0 += (uint32_t)abs(sv - r0[x]);
+      s1 += (uint32_t)abs(sv - r1[x]);
+      s2 += (uint32_t)abs(sv - r2[x]);
+      s3 += (uint32_t)abs(sv - r3[x]);
+    }
+    if ((s0 >= thresh) & (s1 >= thresh) & (s2 >= thresh) & (s3 >= thresh))
+      return 0;
+    src_ptr += src_stride;
+    r0 += ref_stride;
+    r1 += ref_stride;
+    r2 += ref_stride;
+    r3 += ref_stride;
+  }
+  const int mask = (s0 < thresh) | ((s1 < thresh) << 1) | ((s2 < thresh) << 2) |
+                   ((s3 < thresh) << 3);
+  if (mask) {
+    sad_array[0] = s0;
+    sad_array[1] = s1;
+    sad_array[2] = s2;
+    sad_array[3] = s3;
+  }
+  return mask;
+}

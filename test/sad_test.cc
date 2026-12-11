@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -3058,5 +3059,212 @@ const SadSkipMxNx4Param skip_x4d_avx512_tests[] = {
 INSTANTIATE_TEST_SUITE_P(AVX512, SADSkipx4Test,
                          ::testing::ValuesIn(skip_x4d_avx512_tests));
 #endif  // CONFIG_HIGHWAY && HAVE_AVX512
+
+//------------------------------------------------------------------------------
+// Thresholded 4-way SAD (aom_sad_x4d_thresh)
+
+using SadX4dThreshFunc = int (*)(const uint8_t *src_ptr, int src_stride,
+                                 const uint8_t *const ref_ptr[4],
+                                 int ref_stride, int width, int height,
+                                 unsigned int thresh, uint32_t sad_array[4]);
+// <width, height, function>
+using SadX4dThreshParam = std::tuple<int, int, SadX4dThreshFunc>;
+
+class SADx4dThreshTest : public ::testing::TestWithParam<SadX4dThreshParam> {
+ protected:
+  static constexpr int kSrcStride = 144;
+  static constexpr int kRefStride = 176;
+  static constexpr int kMaxBlockSize = 128;
+  static constexpr int kRefRows = kMaxBlockSize + 8;
+  static constexpr uint32_t kSentinel = 0xdeadbeef;
+
+  void SetUp() override {
+    width_ = GET_PARAM(0);
+    height_ = GET_PARAM(1);
+    func_ = GET_PARAM(2);
+    src_ = static_cast<uint8_t *>(
+        aom_memalign(32, kSrcStride * kMaxBlockSize * sizeof(*src_)));
+    ASSERT_NE(src_, nullptr);
+    for (int k = 0; k < 4; ++k) {
+      ref_buf_[k] = static_cast<uint8_t *>(
+          aom_memalign(32, kRefStride * kRefRows * sizeof(*ref_buf_[k])));
+      ASSERT_NE(ref_buf_[k], nullptr);
+    }
+  }
+
+  void TearDown() override {
+    aom_free(src_);
+    for (int k = 0; k < 4; ++k) aom_free(ref_buf_[k]);
+  }
+
+  void FillRandom() {
+    for (int i = 0; i < kSrcStride * kMaxBlockSize; ++i) src_[i] = rnd_.Rand8();
+    for (int k = 0; k < 4; ++k) {
+      for (int i = 0; i < kRefStride * kRefRows; ++i) {
+        ref_buf_[k][i] = rnd_.Rand8();
+      }
+    }
+  }
+
+  void SetRefOffsets(int row, int col) {
+    for (int k = 0; k < 4; ++k) {
+      ref_[k] = ref_buf_[k] + (row + k) * kRefStride + col + 3 * k;
+    }
+  }
+
+  uint32_t ReferenceSad(const uint8_t *ref) const {
+    uint32_t sad = 0;
+    for (int y = 0; y < height_; ++y) {
+      for (int x = 0; x < width_; ++x) {
+        sad += abs(src_[y * kSrcStride + x] - ref[y * kRefStride + x]);
+      }
+    }
+    return sad;
+  }
+
+  void CheckOne(unsigned int thresh, const uint32_t expected_sad[4]) {
+    int expected_mask = 0;
+    for (int k = 0; k < 4; ++k) {
+      if (expected_sad[k] < thresh) expected_mask |= 1 << k;
+    }
+    uint32_t sad[4] = { kSentinel, kSentinel, kSentinel, kSentinel };
+    int mask;
+    API_REGISTER_STATE_CHECK(mask = func_(src_, kSrcStride, ref_, kRefStride,
+                                          width_, height_, thresh, sad));
+    ASSERT_EQ(expected_mask, mask)
+        << "thresh " << thresh << " block " << width_ << "x" << height_;
+    for (int k = 0; k < 4; ++k) {
+      // sad_array is only written when at least one SAD is below thresh, and
+      // then holds the full SADs of all four references.
+      ASSERT_EQ(mask ? expected_sad[k] : kSentinel, sad[k])
+          << "ref " << k << " thresh " << thresh << " block " << width_ << "x"
+          << height_;
+    }
+  }
+
+  void CheckThresholds() {
+    uint32_t expected_sad[4];
+    uint32_t max_sad = 0;
+    for (int k = 0; k < 4; ++k) {
+      expected_sad[k] = ReferenceSad(ref_[k]);
+      if (expected_sad[k] > max_sad) max_sad = expected_sad[k];
+    }
+    std::vector<unsigned int> thresholds = { 0,
+                                             1,
+                                             2,
+                                             max_sad / 2,
+                                             max_sad + 1,
+                                             (unsigned int)INT_MAX,
+                                             (unsigned int)INT_MAX + 1u,
+                                             UINT_MAX };
+    for (int k = 0; k < 4; ++k) {
+      if (expected_sad[k] > 0) thresholds.push_back(expected_sad[k] - 1);
+      thresholds.push_back(expected_sad[k]);
+      thresholds.push_back(expected_sad[k] + 1);
+    }
+    for (int i = 0; i < 8; ++i) {
+      thresholds.push_back(rnd_.PseudoUniform(static_cast<int>(max_sad) + 2));
+    }
+    for (unsigned int thresh : thresholds) {
+      CheckOne(thresh, expected_sad);
+      if (HasFatalFailure()) return;
+    }
+  }
+
+  // Sets ref_[k] equal to the source, then adds |delta| to the rows in
+  // [row_start, row_end), so that the SAD only accumulates in those rows.
+  void SetRowBand(int k, int row_start, int row_end, int delta) {
+    uint8_t *ref = const_cast<uint8_t *>(ref_[k]);
+    for (int y = 0; y < height_; ++y) {
+      for (int x = 0; x < width_; ++x) {
+        const int s = src_[y * kSrcStride + x];
+        int r = s;
+        if (y >= row_start && y < row_end) r = s >= 128 ? s - delta : s + delta;
+        ref[y * kRefStride + x] = static_cast<uint8_t>(r);
+      }
+    }
+  }
+
+  int width_;
+  int height_;
+  SadX4dThreshFunc func_;
+  uint8_t *src_;
+  uint8_t *ref_buf_[4];
+  const uint8_t *ref_[4];
+  ACMRandom rnd_{ ACMRandom::DeterministicSeed() };
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(SADx4dThreshTest);
+
+TEST_P(SADx4dThreshTest, Random) {
+  static const int kOffsets[][2] = { { 0, 0 }, { 1, 1 }, { 3, 7 }, { 2, 32 } };
+  for (const auto &offset : kOffsets) {
+    FillRandom();
+    SetRefOffsets(offset[0], offset[1]);
+    CheckThresholds();
+    if (HasFatalFailure()) return;
+  }
+}
+
+TEST_P(SADx4dThreshTest, Extremes) {
+  static const uint8_t kRefValues[4] = { 0, 64, 255, 128 };
+  SetRefOffsets(0, 0);
+  for (int src_value : { 0, 255 }) {
+    memset(src_, src_value, kSrcStride * kMaxBlockSize);
+    for (int k = 0; k < 4; ++k) {
+      memset(ref_buf_[k], kRefValues[k], kRefStride * kRefRows);
+    }
+    CheckThresholds();
+    if (HasFatalFailure()) return;
+  }
+}
+
+// Places the SAD in different row bands so that the partial sums cross the
+// threshold at different points, exercising early termination.
+TEST_P(SADx4dThreshTest, EarlyTermination) {
+  const int h = height_;
+  const int bands[][4][2] = {
+    // All SAD in the top rows: early exit is possible.
+    { { 0, h / 4 }, { 0, h / 2 }, { 0, h / 4 }, { 0, 1 } },
+    // One reference only accumulates SAD in the last rows.
+    { { 0, h / 2 }, { 0, h / 4 }, { 0, h }, { h - 1, h } },
+    // All references accumulate SAD only in the bottom rows.
+    { { h / 2, h }, { h - 4, h }, { 3 * h / 4, h }, { h / 4, h } },
+  };
+  for (const auto &band : bands) {
+    for (int delta : { 1, 50, 125 }) {
+      FillRandom();
+      SetRefOffsets(1, 5);
+      for (int k = 0; k < 4; ++k) {
+        SetRowBand(k, band[k][0], band[k][1], delta + k);
+      }
+      CheckThresholds();
+      if (HasFatalFailure()) return;
+    }
+  }
+}
+
+std::vector<SadX4dThreshParam> BuildSadX4dThreshParams(SadX4dThreshFunc func) {
+  static const int kBlockSizes[][2] = {
+    { 128, 128 }, { 128, 64 }, { 64, 128 }, { 64, 64 }, { 64, 32 }, { 32, 64 },
+    { 32, 32 },   { 32, 16 },  { 16, 32 },  { 16, 16 }, { 16, 8 },  { 8, 16 },
+    { 8, 8 },     { 8, 4 },    { 4, 8 },    { 4, 4 },   { 4, 16 },  { 16, 4 },
+    { 8, 32 },    { 32, 8 },   { 16, 64 },  { 64, 16 },
+  };
+  std::vector<SadX4dThreshParam> params;
+  for (const auto &size : kBlockSizes) {
+    params.emplace_back(size[0], size[1], func);
+  }
+  return params;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    C, SADx4dThreshTest,
+    ::testing::ValuesIn(BuildSadX4dThreshParams(&aom_sad_x4d_thresh_c)));
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, SADx4dThreshTest,
+    ::testing::ValuesIn(BuildSadX4dThreshParams(&aom_sad_x4d_thresh_avx2)));
+#endif  // HAVE_AVX2
 
 }  // namespace
