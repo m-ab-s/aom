@@ -925,10 +925,17 @@ HWY_ATTR HWY_INLINE void StoreVerticalFilterOutput(
       pointers[3] = base_ptr + 3 * dst_stride;
     }
 
-    res_lo = hn::ShiftRightSame(res_lo, reduce_bits_vert);
+    // In the compound case reduce_bits_vert is normally
+    // COMPOUND_ROUND1_BITS (7) and round_bits is normally 4; use immediate
+    // shifts for those values.
+    res_lo = (reduce_bits_vert == 7)
+                 ? hn::ShiftRight<7>(res_lo)
+                 : hn::ShiftRightSame(res_lo, reduce_bits_vert);
 
     if (p_width > 4) {
-      res_hi = hn::ShiftRightSame(res_hi, reduce_bits_vert);
+      res_hi = (reduce_bits_vert == 7)
+                   ? hn::ShiftRight<7>(res_hi)
+                   : hn::ShiftRightSame(res_hi, reduce_bits_vert);
       const auto temp_16 = hn::ReorderDemote2To(uint16xN_tag, res_lo, res_hi);
       if (conv_params->do_average) {
         auto p_16 = hn::ResizeBitCast(uint16xN_tag,
@@ -967,8 +974,9 @@ HWY_ATTR HWY_INLINE void StoreVerticalFilterOutput(
           res_16 = hn::ShiftRight<1>(
               hn::BitCast(int16xN_tag, hn::Add(p_16, temp_16)));
         }
-        res_16 = hn::ShiftRightSame(hn::Add(res_16, res_sub_round_const),
-                                    round_bits);
+        const auto sum_16 = hn::Add(res_16, res_sub_round_const);
+        res_16 = (round_bits == 4) ? hn::ShiftRight<4>(sum_16)
+                                   : hn::ShiftRightSame(sum_16, round_bits);
         const auto res_8 = hn::ReorderDemote2To(uint8xN_tag, res_16, res_16);
         StoreRows(uint8x8_tag, uint8xN_tag, res_8, p_stride, i + k, j, pred);
       } else {
