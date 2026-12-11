@@ -11,74 +11,91 @@
 
 #include <assert.h>
 #include <immintrin.h>
-#include <smmintrin.h>
 
 #include "aom_dsp/x86/synonyms.h"
-#include "aom_dsp/x86/synonyms_avx2.h"
 #include "aom/aom_integer.h"
 
 #include "av1/common/reconinter.h"
 
 #define MAX_MASK_VALUE (1 << WEDGE_WEIGHT_BITS)
 
+// Returns the sum of the four 64-bit lanes of acc.
+static inline uint64_t wedge_hsum_u64_avx2(__m256i acc) {
+  const __m128i lo = _mm256_castsi256_si128(acc);
+  const __m128i hi = _mm256_extracti128_si256(acc, 1);
+  const __m128i s = _mm_add_epi64(lo, hi);
+  const __m128i total = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
+#if AOM_ARCH_X86_64
+  return (uint64_t)_mm_cvtsi128_si64(total);
+#else
+  uint64_t tmp;
+  xx_storel_64(&tmp, total);
+  return tmp;
+#endif
+}
+
+// Zero-extends the eight u32 lanes of acc32 and adds them pairwise into the
+// four u64 lanes of acc64. zext_q must have 0xffffffff in each 64-bit lane.
+static inline __m256i wedge_accum_u32_to_u64(__m256i acc64, __m256i acc32,
+                                             __m256i zext_q) {
+  const __m256i even = _mm256_and_si256(acc32, zext_q);
+  const __m256i odd = _mm256_srli_epi64(acc32, 32);
+  return _mm256_add_epi64(acc64, _mm256_add_epi64(even, odd));
+}
+
 /**
  * See av1_wedge_sse_from_residuals_c
  */
 uint64_t av1_wedge_sse_from_residuals_avx2(const int16_t *r1, const int16_t *d,
                                            const uint8_t *m, int N) {
-  int n = -N;
-
-  uint64_t csse;
-
   const __m256i v_mask_max_w = _mm256_set1_epi16(MAX_MASK_VALUE);
-  const __m256i v_zext_q = _mm256_set1_epi64x(~0u);
-
+  const __m256i v_zext_q = _mm256_set1_epi64x(0xffffffff);
   __m256i v_acc0_q = _mm256_setzero_si256();
 
   assert(N % 64 == 0);
 
-  r1 += N;
-  d += N;
-  m += N;
-
+  int n = 0;
   do {
-    const __m256i v_r0_w = _mm256_lddqu_si256((__m256i *)(r1 + n));
-    const __m256i v_d0_w = _mm256_lddqu_si256((__m256i *)(d + n));
-    const __m128i v_m01_b = _mm_lddqu_si128((__m128i *)(m + n));
+    // Process two independent 16-sample vectors per iteration. Each madd of
+    // the saturated int16 values yields a u32 lane of at most 2 * 32768^2,
+    // which is widened to u64 before being accumulated.
+    const __m256i v_r0_w = _mm256_loadu_si256((const __m256i *)(r1 + n));
+    const __m256i v_r1_w = _mm256_loadu_si256((const __m256i *)(r1 + n + 16));
+    const __m256i v_d0_w = _mm256_loadu_si256((const __m256i *)(d + n));
+    const __m256i v_d1_w = _mm256_loadu_si256((const __m256i *)(d + n + 16));
+    const __m128i v_m0_b = _mm_loadu_si128((const __m128i *)(m + n));
+    const __m128i v_m1_b = _mm_loadu_si128((const __m128i *)(m + n + 16));
 
-    const __m256i v_rd0l_w = _mm256_unpacklo_epi16(v_d0_w, v_r0_w);
-    const __m256i v_rd0h_w = _mm256_unpackhi_epi16(v_d0_w, v_r0_w);
-    const __m256i v_m0_w = _mm256_cvtepu8_epi16(v_m01_b);
+    const __m256i v_m0_w = _mm256_cvtepu8_epi16(v_m0_b);
+    const __m256i v_m1_w = _mm256_cvtepu8_epi16(v_m1_b);
 
-    const __m256i v_m0l_w = _mm256_unpacklo_epi16(v_m0_w, v_mask_max_w);
-    const __m256i v_m0h_w = _mm256_unpackhi_epi16(v_m0_w, v_mask_max_w);
-
-    const __m256i v_t0l_d = _mm256_madd_epi16(v_rd0l_w, v_m0l_w);
-    const __m256i v_t0h_d = _mm256_madd_epi16(v_rd0h_w, v_m0h_w);
+    const __m256i v_t0l_d =
+        _mm256_madd_epi16(_mm256_unpacklo_epi16(v_d0_w, v_r0_w),
+                          _mm256_unpacklo_epi16(v_m0_w, v_mask_max_w));
+    const __m256i v_t0h_d =
+        _mm256_madd_epi16(_mm256_unpackhi_epi16(v_d0_w, v_r0_w),
+                          _mm256_unpackhi_epi16(v_m0_w, v_mask_max_w));
+    const __m256i v_t1l_d =
+        _mm256_madd_epi16(_mm256_unpacklo_epi16(v_d1_w, v_r1_w),
+                          _mm256_unpacklo_epi16(v_m1_w, v_mask_max_w));
+    const __m256i v_t1h_d =
+        _mm256_madd_epi16(_mm256_unpackhi_epi16(v_d1_w, v_r1_w),
+                          _mm256_unpackhi_epi16(v_m1_w, v_mask_max_w));
 
     const __m256i v_t0_w = _mm256_packs_epi32(v_t0l_d, v_t0h_d);
+    const __m256i v_t1_w = _mm256_packs_epi32(v_t1l_d, v_t1h_d);
 
     const __m256i v_sq0_d = _mm256_madd_epi16(v_t0_w, v_t0_w);
+    const __m256i v_sq1_d = _mm256_madd_epi16(v_t1_w, v_t1_w);
 
-    const __m256i v_sum0_q = _mm256_add_epi64(
-        _mm256_and_si256(v_sq0_d, v_zext_q), _mm256_srli_epi64(v_sq0_d, 32));
+    v_acc0_q = wedge_accum_u32_to_u64(v_acc0_q, v_sq0_d, v_zext_q);
+    v_acc0_q = wedge_accum_u32_to_u64(v_acc0_q, v_sq1_d, v_zext_q);
 
-    v_acc0_q = _mm256_add_epi64(v_acc0_q, v_sum0_q);
+    n += 32;
+  } while (n < N);
 
-    n += 16;
-  } while (n);
-
-  v_acc0_q = _mm256_add_epi64(v_acc0_q, _mm256_srli_si256(v_acc0_q, 8));
-  __m128i v_acc_q_0 = _mm256_castsi256_si128(v_acc0_q);
-  __m128i v_acc_q_1 = _mm256_extracti128_si256(v_acc0_q, 1);
-  v_acc_q_0 = _mm_add_epi64(v_acc_q_0, v_acc_q_1);
-#if AOM_ARCH_X86_64
-  csse = (uint64_t)_mm_extract_epi64(v_acc_q_0, 0);
-#else
-  xx_storel_64(&csse, v_acc_q_0);
-#endif
-
-  return ROUND_POWER_OF_TWO(csse, 2 * WEDGE_WEIGHT_BITS);
+  return ROUND_POWER_OF_TWO(wedge_hsum_u64_avx2(v_acc0_q),
+                            2 * WEDGE_WEIGHT_BITS);
 }
 
 /**
@@ -86,8 +103,8 @@ uint64_t av1_wedge_sse_from_residuals_avx2(const int16_t *r1, const int16_t *d,
  */
 int8_t av1_wedge_sign_from_residuals_avx2(const int16_t *ds, const uint8_t *m,
                                           int N, int64_t limit) {
-  int64_t acc;
   __m256i v_acc0_d = _mm256_setzero_si256();
+  __m256i v_acc1_d = _mm256_setzero_si256();
 
   // Input size limited to 8192 by the use of 32 bit accumulators and m
   // being between [0, 64]. Overflow might happen at larger sizes,
@@ -95,57 +112,38 @@ int8_t av1_wedge_sign_from_residuals_avx2(const int16_t *ds, const uint8_t *m,
   assert(N < 8192);
   assert(N % 64 == 0);
 
+  int n = 0;
   do {
-    const __m256i v_m01_b = _mm256_lddqu_si256((__m256i *)(m));
-    const __m256i v_m23_b = _mm256_lddqu_si256((__m256i *)(m + 32));
-
-    const __m256i v_d0_w = _mm256_lddqu_si256((__m256i *)(ds));
-    const __m256i v_d1_w = _mm256_lddqu_si256((__m256i *)(ds + 16));
-    const __m256i v_d2_w = _mm256_lddqu_si256((__m256i *)(ds + 32));
-    const __m256i v_d3_w = _mm256_lddqu_si256((__m256i *)(ds + 48));
-
+    const __m256i v_d0_w = _mm256_loadu_si256((const __m256i *)(ds + n));
+    const __m256i v_d1_w = _mm256_loadu_si256((const __m256i *)(ds + n + 16));
+    const __m256i v_d2_w = _mm256_loadu_si256((const __m256i *)(ds + n + 32));
+    const __m256i v_d3_w = _mm256_loadu_si256((const __m256i *)(ds + n + 48));
     const __m256i v_m0_w =
-        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v_m01_b));
+        _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(m + n)));
     const __m256i v_m1_w =
-        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v_m01_b, 1));
+        _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(m + n + 16)));
     const __m256i v_m2_w =
-        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v_m23_b));
+        _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(m + n + 32)));
     const __m256i v_m3_w =
-        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v_m23_b, 1));
+        _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(m + n + 48)));
 
-    const __m256i v_p0_d = _mm256_madd_epi16(v_d0_w, v_m0_w);
-    const __m256i v_p1_d = _mm256_madd_epi16(v_d1_w, v_m1_w);
-    const __m256i v_p2_d = _mm256_madd_epi16(v_d2_w, v_m2_w);
-    const __m256i v_p3_d = _mm256_madd_epi16(v_d3_w, v_m3_w);
+    // Two independent accumulator chains. The 32-bit lane sums wrap exactly
+    // as a single accumulator would, since addition is associative mod 2^32.
+    v_acc0_d = _mm256_add_epi32(v_acc0_d, _mm256_madd_epi16(v_d0_w, v_m0_w));
+    v_acc1_d = _mm256_add_epi32(v_acc1_d, _mm256_madd_epi16(v_d1_w, v_m1_w));
+    v_acc0_d = _mm256_add_epi32(v_acc0_d, _mm256_madd_epi16(v_d2_w, v_m2_w));
+    v_acc1_d = _mm256_add_epi32(v_acc1_d, _mm256_madd_epi16(v_d3_w, v_m3_w));
 
-    const __m256i v_p01_d = _mm256_add_epi32(v_p0_d, v_p1_d);
-    const __m256i v_p23_d = _mm256_add_epi32(v_p2_d, v_p3_d);
+    n += 64;
+  } while (n < N);
 
-    const __m256i v_p0123_d = _mm256_add_epi32(v_p01_d, v_p23_d);
-
-    v_acc0_d = _mm256_add_epi32(v_acc0_d, v_p0123_d);
-
-    ds += 64;
-    m += 64;
-
-    N -= 64;
-  } while (N);
-
-  __m256i v_sign_d = _mm256_srai_epi32(v_acc0_d, 31);
-  v_acc0_d = _mm256_add_epi64(_mm256_unpacklo_epi32(v_acc0_d, v_sign_d),
-                              _mm256_unpackhi_epi32(v_acc0_d, v_sign_d));
-
-  __m256i v_acc_q = _mm256_add_epi64(v_acc0_d, _mm256_srli_si256(v_acc0_d, 8));
-
-  __m128i v_acc_q_0 = _mm256_castsi256_si128(v_acc_q);
-  __m128i v_acc_q_1 = _mm256_extracti128_si256(v_acc_q, 1);
-  v_acc_q_0 = _mm_add_epi64(v_acc_q_0, v_acc_q_1);
-
-#if AOM_ARCH_X86_64
-  acc = _mm_extract_epi64(v_acc_q_0, 0);
-#else
-  xx_storel_64(&acc, v_acc_q_0);
-#endif
+  // Sign-extend the 32-bit lane sums to 64 bits before the final reduction.
+  const __m256i v_acc_d = _mm256_add_epi32(v_acc0_d, v_acc1_d);
+  const __m256i v_lo_q = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v_acc_d));
+  const __m256i v_hi_q =
+      _mm256_cvtepi32_epi64(_mm256_extracti128_si256(v_acc_d, 1));
+  const int64_t acc =
+      (int64_t)wedge_hsum_u64_avx2(_mm256_add_epi64(v_lo_q, v_hi_q));
 
   return acc > limit;
 }
