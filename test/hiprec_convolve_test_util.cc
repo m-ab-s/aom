@@ -21,6 +21,27 @@ using std::tuple;
 
 namespace libaom_test {
 
+// Number of kernel types supported by generate_kernels(). Types from
+// kFirstMixedKernelType onwards mix 7-tap, 5-tap and identity kernels and are
+// run with fewer iterations to bound the test time.
+static const int kNumKernelTypes = 13;
+static const int kFirstMixedKernelType = 6;
+
+static int num_iters_for_kernel_type(int num_iters, int kernel_type) {
+  return kernel_type < kFirstMixedKernelType ? num_iters : num_iters / 10;
+}
+
+// Turns a 7-tap Wiener kernel into a 5-tap one by zeroing the outer taps.
+static void make_5tap_kernel(InterpKernel kernel) {
+  kernel[0] = kernel[6] = 0;
+  kernel[3] = -2 * (kernel[1] + kernel[2]);
+}
+
+// Sets all taps to zero, so that only the implicit centre tap remains.
+static void make_identity_kernel(InterpKernel kernel) {
+  for (int i = 0; i < SUBPEL_TAPS; ++i) kernel[i] = 0;
+}
+
 // Generate a random pair of filter kernels, using the ranges
 // of possible values from the loop-restoration experiment
 static void generate_kernels(ACMRandom *rnd, InterpKernel hkernel,
@@ -78,7 +99,7 @@ static void generate_kernels(ACMRandom *rnd, InterpKernel hkernel,
     hkernel[2] = hkernel[4] = vkernel[2] = vkernel[4] = WIENER_FILT_TAP2_MAXV;
     hkernel[3] = vkernel[3] = -2 * (hkernel[0] + hkernel[1] + hkernel[2]);
     hkernel[7] = vkernel[7] = 0;
-  } else {
+  } else if (kernel_type == 5) {
     // Randomly generated values for filter coefficients, 5-tap kernel
     hkernel[0] = hkernel[6] = 0;
     hkernel[1] = hkernel[5] =
@@ -99,6 +120,28 @@ static void generate_kernels(ACMRandom *rnd, InterpKernel hkernel,
         rnd->PseudoUniform(WIENER_FILT_TAP2_MAXV + 2 - WIENER_FILT_TAP2_MINV);
     vkernel[3] = -2 * (vkernel[0] + vkernel[1] + vkernel[2]);
     vkernel[7] = 0;
+  } else {
+    // Mixed kernel types: start from random 7-tap kernels and replace the
+    // horizontal and/or vertical kernel with a 5-tap or identity kernel.
+    generate_kernels(rnd, hkernel, vkernel, 2);
+    switch (kernel_type) {
+      case 6:
+        make_identity_kernel(hkernel);
+        make_identity_kernel(vkernel);
+        break;
+      case 7: make_identity_kernel(hkernel); break;
+      case 8: make_identity_kernel(vkernel); break;
+      case 9:
+        make_5tap_kernel(hkernel);
+        make_identity_kernel(vkernel);
+        break;
+      case 10:
+        make_identity_kernel(hkernel);
+        make_5tap_kernel(vkernel);
+        break;
+      case 11: make_5tap_kernel(hkernel); break;
+      default: make_5tap_kernel(vkernel); break;
+    }
   }
 }
 
@@ -147,9 +190,10 @@ void AV1HiprecConvolveTest::RunCheckOutput(hiprec_convolve_func test_impl) {
   DECLARE_ALIGNED(16, InterpKernel, hkernel);
   DECLARE_ALIGNED(16, InterpKernel, vkernel);
 
-  for (int kernel_type = 0; kernel_type < 6; kernel_type++) {
+  for (int kernel_type = 0; kernel_type < kNumKernelTypes; kernel_type++) {
     generate_kernels(&rnd_, hkernel, vkernel, kernel_type);
-    for (i = 0; i < num_iters; ++i) {
+    const int iters = num_iters_for_kernel_type(num_iters, kernel_type);
+    for (i = 0; i < iters; ++i) {
       for (k = 0; k < h; ++k)
         for (m = 0; m < w; ++m) input[k * w + m] = rnd_.Rand8();
       // Choose random locations within the source block
@@ -286,9 +330,10 @@ void AV1HighbdHiprecConvolveTest::RunCheckOutput(
   uint8_t *input_ptr = CONVERT_TO_BYTEPTR(input.get());
   uint8_t *output_ptr = CONVERT_TO_BYTEPTR(output.get());
   uint8_t *output2_ptr = CONVERT_TO_BYTEPTR(output2.get());
-  for (int kernel_type = 0; kernel_type < 6; kernel_type++) {
+  for (int kernel_type = 0; kernel_type < kNumKernelTypes; kernel_type++) {
     generate_kernels(&rnd_, hkernel, vkernel, kernel_type);
-    for (i = 0; i < num_iters; ++i) {
+    const int iters = num_iters_for_kernel_type(num_iters, kernel_type);
+    for (i = 0; i < iters; ++i) {
       // Choose random locations within the source block
       int offset_r = 3 + rnd_.PseudoUniform(h - out_h - 7);
       int offset_c = 3 + rnd_.PseudoUniform(w - out_w - 7);
