@@ -1037,56 +1037,6 @@ static inline void fill_lower_triag_elements_avx2(const int32_t wiener_win2,
   }                                                           \
   const __m256i df_reg = _mm256_set1_epi16(downsample_factor);
 
-#define CALCULATE_REMAINING_H_WIN5                                             \
-  while (j < wiener_win) {                                                     \
-    d_window = d;                                                              \
-    d_current_row = d + (i / wiener_win) + ((i % wiener_win) * d_stride);      \
-    const __m256i zero = _mm256_setzero_si256();                               \
-    sum_h[0] = zero;                                                           \
-    sum_h[1] = zero;                                                           \
-    sum_h[2] = zero;                                                           \
-    sum_h[3] = zero;                                                           \
-    sum_h[4] = zero;                                                           \
-                                                                               \
-    proc_ht = v_start;                                                         \
-    downsample_factor =                                                        \
-        use_downsampled_wiener_stats ? WIENER_STATS_DOWNSAMPLE_FACTOR : 1;     \
-    do {                                                                       \
-      UPDATE_DOWNSAMPLE_FACTOR;                                                \
-                                                                               \
-      /* Process the amount of width multiple of 16.*/                         \
-      while (proc_wd < wd_mul16) {                                             \
-        const __m256i dgd =                                                    \
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));          \
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd, df_reg);            \
-        INIT_H_VALUES(d_window + j + proc_wd, 5)                               \
-                                                                               \
-        proc_wd += 16;                                                         \
-      };                                                                       \
-                                                                               \
-      /* Process the remaining width here. */                                  \
-      if (wd_beyond_mul16) {                                                   \
-        const __m256i dgd =                                                    \
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));          \
-        const __m256i dgd_mask = _mm256_and_si256(dgd, mask);                  \
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd_mask, df_reg);       \
-        INIT_H_VALUES(d_window + j + proc_wd, 5)                               \
-      }                                                                        \
-      proc_ht += downsample_factor;                                            \
-      d_window += downsample_factor * d_stride;                                \
-      d_current_row += downsample_factor * d_stride;                           \
-    } while (proc_ht < v_end);                                                 \
-    const __m256i s_h0 =                                                       \
-        hadd_four_32_to_64_avx2(sum_h[0], sum_h[1], &sum_h[2], &sum_h[3]);     \
-    _mm256_storeu_si256((__m256i *)(H + (i * wiener_win2) + (wiener_win * j)), \
-                        s_h0);                                                 \
-    const __m256i s_m_h = convert_and_add_avx2(sum_h[4]);                      \
-    const __m128i s_m_h0 = add_64bit_lvl_avx2(s_m_h, s_m_h);                   \
-    _mm_storel_epi64(                                                          \
-        (__m128i *)(H + (i * wiener_win2) + (wiener_win * j) + 4), s_m_h0);    \
-    j++;                                                                       \
-  }
-
 #define CALCULATE_REMAINING_H_WIN7                                             \
   while (j < wiener_win) {                                                     \
     d_window = d;                                                              \
@@ -1139,337 +1089,273 @@ static inline void fill_lower_triag_elements_avx2(const int32_t wiener_win2,
     j++;                                                                       \
   }
 
-// The buffers H(auto-covariance) and M(cross-correlation) are used to estimate
-// the filter tap values required for wiener filtering. Here, the buffer H is of
-// size ((wiener_window_size^2)*(wiener_window_size^2)) and M is of size
-// (wiener_window_size*wiener_window_size). H is a symmetric matrix where the
-// value above the diagonal (upper triangle) are equal to the values below the
-// diagonal (lower triangle). The calculation of elements/stats of H(upper
-// triangle) and M is done in steps as described below where each step fills
-// specific values of H and M.
-// Once the upper triangular elements of H matrix are derived, the same will be
-// copied to lower triangular using the function
-// fill_lower_triag_elements_avx2().
-// Example: Wiener window size =
-// WIENER_WIN_CHROMA (5) M buffer = [M0 M1 M2 ---- M23 M24] H buffer = Hxy
-// (x-row, y-column) [H00 H01 H02 ---- H023 H024] [H10 H11 H12 ---- H123 H124]
-// [H30 H31 H32 ---- H323 H324]
-// [H40 H41 H42 ---- H423 H424]
-// [H50 H51 H52 ---- H523 H524]
-// [H60 H61 H62 ---- H623 H624]
-//            ||
-//            ||
-// [H230 H231 H232 ---- H2323 H2324]
-// [H240 H241 H242 ---- H2423 H2424]
-// In Step 1, whole M buffers (i.e., M0 to M24) and the first row of H (i.e.,
-// H00 to H024) is filled. The remaining rows of H buffer are filled through
-// steps 2 to 6.
+// Widen the 8 int32_t lanes of v to int64_t and return their sum.
+static inline int64_t wiener_hsum_s32_to_s64(__m256i v) {
+  const __m256i s = convert_and_add_avx2(v);
+  const __m128i s128 =
+      _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+  const __m128i sum = _mm_add_epi64(s128, _mm_srli_si128(s128, 8));
+  int64_t out;
+  _mm_storel_epi64((__m128i *)&out, sum);
+  return out;
+}
+
+// Row geometry shared by the 5x5 lowbd Wiener stats helpers.
+typedef struct {
+  // Lane mask that keeps the first (width % 16) int16_t values.
+  __m256i tail_mask;
+  // Width rounded down to a multiple of 16, and the remainder.
+  int32_t wd_mul16;
+  int32_t wd_rem;
+  // Number of rows that can be accumulated in int32_t lanes before they must
+  // be widened to int64_t.
+  int32_t flush_rows;
+} WienerRowParams;
+
+// Add the horizontal sums of the 5 int32_t accumulators in acc[] to dst[] and
+// clear the accumulators. Each accumulator is widened to int64_t before the
+// reduction so the sum is exact.
+static inline void wiener_flush5_to_s64(int64_t dst[5], __m256i acc[5]) {
+  for (int g = 0; g < 5; ++g) {
+    dst[g] += wiener_hsum_s32_to_s64(acc[g]);
+    acc[g] = _mm256_setzero_si256();
+  }
+}
+
+// Return the dot product of the first width int16_t values of a and b.
+static inline int64_t wiener_row_dot_avx2(const int16_t *a, const int16_t *b,
+                                          const WienerRowParams *p) {
+  __m256i acc = _mm256_setzero_si256();
+  int32_t x = 0;
+  for (; x < p->wd_mul16; x += 16) {
+    const __m256i va = _mm256_loadu_si256((const __m256i *)(a + x));
+    const __m256i vb = _mm256_loadu_si256((const __m256i *)(b + x));
+    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va, vb));
+  }
+  if (p->wd_rem) {
+    const __m256i va = _mm256_and_si256(
+        _mm256_loadu_si256((const __m256i *)(a + x)), p->tail_mask);
+    const __m256i vb = _mm256_loadu_si256((const __m256i *)(b + x));
+    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va, vb));
+  }
+  return wiener_hsum_s32_to_s64(acc);
+}
+
+// Multiply-accumulate one 16-wide column block of a0 and a1 against the 5
+// vertically adjacent rows of b starting at bx.
+static AOM_FORCE_INLINE void wiener_madd_2x5_avx2(
+    const __m256i *u0, const __m256i *u1, const int16_t *bx, int32_t b_stride,
+    __m256i ac0[5], __m256i ac1[5]) {
+  for (int g = 0; g < 5; ++g) {
+    const __m256i v = _mm256_loadu_si256((const __m256i *)(bx + g * b_stride));
+    ac0[g] = _mm256_add_epi32(ac0[g], _mm256_madd_epi16(*u0, v));
+    ac1[g] = _mm256_add_epi32(ac1[g], _mm256_madd_epi16(*u1, v));
+  }
+}
+
+// Compute out0[g] = sum_r w(r) * dot(a0 row r, b row r + g) and
+// out1[g] = sum_r w(r) * dot(a1 row r, b row r + g) for g = 0..4, sharing the
+// b loads between a0 and a1. Rows of a0, a1 and b advance by a0_step, a1_step
+// and b_step respectively. The first 'rows' rows have weight row_weight, and
+// an optional extra row after them has weight tail_weight.
+static inline void wiener_accum_2x5_avx2(
+    const int16_t *a0, int32_t a0_step, const int16_t *a1, int32_t a1_step,
+    const int16_t *b, int32_t b_stride, int32_t b_step, int32_t rows,
+    int32_t row_weight, int32_t tail_weight, const WienerRowParams *p,
+    int64_t out0[5], int64_t out1[5]) {
+  int64_t sum0[5] = { 0, 0, 0, 0, 0 };
+  int64_t sum1[5] = { 0, 0, 0, 0, 0 };
+  __m256i ac0[5], ac1[5];
+  for (int g = 0; g < 5; ++g) {
+    ac0[g] = _mm256_setzero_si256();
+    ac1[g] = _mm256_setzero_si256();
+  }
+  int32_t r = 0;
+  while (r < rows) {
+    const int32_t end = AOMMIN(r + p->flush_rows, rows);
+    for (; r < end; ++r, a0 += a0_step, a1 += a1_step, b += b_step) {
+      int32_t x = 0;
+      for (; x < p->wd_mul16; x += 16) {
+        const __m256i u0 = _mm256_loadu_si256((const __m256i *)(a0 + x));
+        const __m256i u1 = _mm256_loadu_si256((const __m256i *)(a1 + x));
+        wiener_madd_2x5_avx2(&u0, &u1, b + x, b_stride, ac0, ac1);
+      }
+      if (p->wd_rem) {
+        const __m256i u0 = _mm256_and_si256(
+            _mm256_loadu_si256((const __m256i *)(a0 + x)), p->tail_mask);
+        const __m256i u1 = _mm256_and_si256(
+            _mm256_loadu_si256((const __m256i *)(a1 + x)), p->tail_mask);
+        wiener_madd_2x5_avx2(&u0, &u1, b + x, b_stride, ac0, ac1);
+      }
+    }
+    wiener_flush5_to_s64(sum0, ac0);
+    wiener_flush5_to_s64(sum1, ac1);
+  }
+  for (int g = 0; g < 5; ++g) {
+    out0[g] = sum0[g] * row_weight;
+    out1[g] = sum1[g] * row_weight;
+    if (tail_weight) {
+      out0[g] += tail_weight * wiener_row_dot_avx2(a0, b + g * b_stride, p);
+      out1[g] += tail_weight * wiener_row_dot_avx2(a1, b + g * b_stride, p);
+    }
+  }
+}
+
+// Accumulate into col_delta[xa][xb][ya][yb] (xa <= xb) the weighted difference
+// between the products of the right border columns (width + xa, width + xb)
+// and the left border columns (xa, xb) of the 5 rows starting at dr.
+static inline void wiener_accum_border_cols_win5(
+    const int16_t *dr, int32_t d_stride, int32_t width, int32_t weight,
+    int64_t col_delta[WIENER_WIN_CHROMA - 1][WIENER_WIN_CHROMA - 1]
+                     [WIENER_WIN_CHROMA][WIENER_WIN_CHROMA]) {
+  enum { W = WIENER_WIN_CHROMA };
+  int16_t lv[W][W - 1], rv[W][W - 1];
+  for (int y = 0; y < W; ++y) {
+    const int16_t *row = dr + y * d_stride;
+    for (int c = 0; c < W - 1; ++c) {
+      lv[y][c] = row[c];
+      rv[y][c] = row[width + c];
+    }
+  }
+  for (int xa = 0; xa < W - 1; ++xa) {
+    for (int xb = xa; xb < W - 1; ++xb) {
+      for (int ya = 0; ya < W; ++ya) {
+        const int32_t la = lv[ya][xa];
+        const int32_t ra = rv[ya][xa];
+        for (int yb = 0; yb < W; ++yb) {
+          col_delta[xa][xb][ya][yb] +=
+              (int64_t)weight * (ra * rv[yb][xb] - la * lv[yb][xb]);
+        }
+      }
+    }
+  }
+}
+
+// Compute the M (cross-correlation) and H (auto-covariance) buffers for the
+// 5x5 (WIENER_WIN_CHROMA) Wiener filter. Tap k = x * 5 + y refers to the
+// (dgd - avg) sample at column offset x and row offset y of the window.
+//
+// Only a few lags are computed directly. The rest of H is derived exactly
+// from already computed entries using the shift invariance of the sums:
+// moving both taps down by one row (or right by one column) changes the sum
+// only by the products of the top and bottom rows (or the left and right
+// border columns) that leave and enter the region. All arithmetic is integer
+// and the int32_t lane accumulators are widened to int64_t every flush_rows
+// rows, so the result matches the C code exactly.
+//
+// When use_downsampled_wiener_stats is set, only every
+// WIENER_STATS_DOWNSAMPLE_FACTOR-th row is used. The rows are accumulated
+// without weights and the sums are scaled by the downsample factor (and by
+// the remaining row count for the last row) in int64_t.
 static void compute_stats_win5_avx2(const int16_t *const d, int32_t d_stride,
                                     const int16_t *const s, int32_t s_stride,
                                     int32_t width, int v_start, int v_end,
                                     int64_t *const M, int64_t *const H,
                                     int use_downsampled_wiener_stats) {
-  const int32_t wiener_win = WIENER_WIN_CHROMA;
-  const int32_t wiener_win2 = wiener_win * wiener_win;
-  // Amount of width which is beyond multiple of 16. This case is handled
-  // appropriately to process only the required width towards the end.
-  const int32_t wd_mul16 = width & ~15;
-  const int32_t wd_beyond_mul16 = width - wd_mul16;
-  const __m256i mask =
-      _mm256_loadu_si256((__m256i *)(&mask_16bit[16 - wd_beyond_mul16]));
-  int downsample_factor;
+  enum { W = WIENER_WIN_CHROMA, W2 = W * W };
+  const int32_t height = v_end - v_start;
+  WienerRowParams p;
+  p.wd_mul16 = width & ~15;
+  p.wd_rem = width - p.wd_mul16;
+  p.tail_mask = _mm256_loadu_si256((const __m256i *)&mask_16bit[16 - p.wd_rem]);
+  // Each row adds at most ceil(width / 16) * 2 * 255^2 to an int32_t lane.
+  const int32_t vecs_per_row = (width + 15) >> 4;
+  p.flush_rows = AOMMAX(16000 / vecs_per_row, 1);
 
-  // Step 1: Full M (i.e., M0 to M24) and first row H (i.e., H00 to H024)
-  // values are filled here. Here, the loop over 'j' is executed for values 0
-  // to 4 (wiener_win-1). When the loop executed for a specific 'j', 5 values of
-  // M and H are filled as shown below.
-  // j=0: M0-M4 and H00-H04, j=1: M5-M9 and H05-H09 are filled etc,.
-  int j = 0;
-  do {
-    const int16_t *s_t = s;
-    const int16_t *d_t = d;
-    __m256i sum_m[WIENER_WIN_CHROMA] = { _mm256_setzero_si256() };
-    __m256i sum_h[WIENER_WIN_CHROMA] = { _mm256_setzero_si256() };
-    downsample_factor =
-        use_downsampled_wiener_stats ? WIENER_STATS_DOWNSAMPLE_FACTOR : 1;
-    int proc_ht = v_start;
-    do {
-      UPDATE_DOWNSAMPLE_FACTOR
+  const int32_t step =
+      use_downsampled_wiener_stats ? WIENER_STATS_DOWNSAMPLE_FACTOR : 1;
+  const int32_t full_rows = height / step;
+  const int32_t tail_weight = height - full_rows * step;
+  const int32_t s_step = step * s_stride;
+  const int32_t d_step = step * d_stride;
 
-      // Process the amount of width multiple of 16.
-      while (proc_wd < wd_mul16) {
-        const __m256i src = _mm256_loadu_si256((__m256i *)(s_t + proc_wd));
-        const __m256i dgd = _mm256_loadu_si256((__m256i *)(d_t + proc_wd));
-        const __m256i src_mul_df = _mm256_mullo_epi16(src, df_reg);
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd, df_reg);
-        INIT_MH_VALUES(d_t + j + proc_wd)
-
-        proc_wd += 16;
-      }
-
-      // Process the remaining width here.
-      if (wd_beyond_mul16) {
-        const __m256i src = _mm256_loadu_si256((__m256i *)(s_t + proc_wd));
-        const __m256i dgd = _mm256_loadu_si256((__m256i *)(d_t + proc_wd));
-        const __m256i src_mask = _mm256_and_si256(src, mask);
-        const __m256i dgd_mask = _mm256_and_si256(dgd, mask);
-        const __m256i src_mul_df = _mm256_mullo_epi16(src_mask, df_reg);
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd_mask, df_reg);
-        INIT_MH_VALUES(d_t + j + proc_wd)
-      }
-      proc_ht += downsample_factor;
-      s_t += downsample_factor * s_stride;
-      d_t += downsample_factor * d_stride;
-    } while (proc_ht < v_end);
-
-    const __m256i s_m =
-        hadd_four_32_to_64_avx2(sum_m[0], sum_m[1], &sum_m[2], &sum_m[3]);
-    const __m128i s_m_h = convert_32_to_64_add_avx2(sum_m[4], sum_h[4]);
-    _mm256_storeu_si256((__m256i *)(M + wiener_win * j), s_m);
-    _mm_storel_epi64((__m128i *)&M[wiener_win * j + 4], s_m_h);
-
-    const __m256i s_h =
-        hadd_four_32_to_64_avx2(sum_h[0], sum_h[1], &sum_h[2], &sum_h[3]);
-    _mm256_storeu_si256((__m256i *)(H + wiener_win * j), s_h);
-    _mm_storeh_epi64((__m128i *)&H[wiener_win * j + 4], s_m_h);
-  } while (++j < wiener_win);
-
-  // The below steps are designed to fill remaining rows of H buffer. Here, aim
-  // is to fill only upper triangle elements correspond to each row and lower
-  // triangle elements are copied from upper-triangle elements. Also, as
-  // mentioned in Step 1, the core function is designed to fill 5
-  // elements/stats/values of H buffer.
-  //
-  // Step 2: Here, the rows 1, 6, 11, 16 and 21 are filled. As we need to fill
-  // only upper-triangle elements, H10 from row1, H60-H64 and H65 from row6,etc,
-  // are need not be filled. As the core function process 5 values, in first
-  // iteration of 'j' only 4 values to be filled i.e., H11-H14 from row1,H66-H69
-  // from row6, etc.
-  for (int i = 1; i < wiener_win2; i += wiener_win) {
-    // Update the dgd pointers appropriately and also derive the 'j'th iteration
-    // from where the H buffer filling needs to be started.
-    INITIALIZATION(WIENER_WIN_CHROMA)
-
-    do {
-      UPDATE_DOWNSAMPLE_FACTOR
-
-      // Process the amount of width multiple of 16.
-      while (proc_wd < wd_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (1 * d_stride), 4)
-
-        proc_wd += 16;
-      }
-
-      // Process the remaining width here.
-      if (wd_beyond_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mask = _mm256_and_si256(dgd, mask);
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd_mask, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (1 * d_stride), 4)
-      }
-      proc_ht += downsample_factor;
-      d_window += downsample_factor * d_stride;
-      d_current_row += downsample_factor * d_stride;
-    } while (proc_ht < v_end);
-    const __m256i s_h =
-        hadd_four_32_to_64_avx2(sum_h[0], sum_h[1], &sum_h[2], &sum_h[3]);
-    _mm256_storeu_si256((__m256i *)(H + (i * wiener_win2) + i), s_h);
-
-    // process the remaining 'j' iterations.
-    j++;
-    CALCULATE_REMAINING_H_WIN5
+  // Step 1: M[dx * 5 + y] and H[0][dx * 5 + y] for all dx and y.
+  for (int dx = 0; dx < W; ++dx) {
+    wiener_accum_2x5_avx2(s, s_step, d, d_step, d + dx, d_stride, d_step,
+                          full_rows, step, tail_weight, &p, M + dx * W,
+                          H + dx * W);
   }
 
-  // Step 3: Here, the rows 2, 7, 12, 17 and 22 are filled. As we need to fill
-  // only upper-triangle elements, H20-H21 from row2, H70-H74 and H75-H76 from
-  // row7, etc, are need not be filled. As the core function process 5 values,
-  // in first iteration of 'j' only 3 values to be filled i.e., H22-H24 from
-  // row2, H77-H79 from row7, etc.
-  for (int i = 2; i < wiener_win2; i += wiener_win) {
-    // Update the dgd pointers appropriately and also derive the 'j'th iteration
-    // from where the H buffer filling needs to be started.
-    INITIALIZATION(WIENER_WIN_CHROMA)
-
-    do {
-      UPDATE_DOWNSAMPLE_FACTOR
-
-      // Process the amount of width multiple of 16.
-      while (proc_wd < wd_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (2 * d_stride), 3)
-
-        proc_wd += 16;
+  // Step 2: H[y1][dx * 5 + y2] for y1 = 1..4 (tap at column 0).
+  if (!use_downsampled_wiener_stats) {
+    // Compute H[y1][dx * 5] for y1 = 1..4 and dx = 1..4 directly, two dx
+    // values per pass. Entry g = 0 of each pass duplicates step 1.
+    for (int dx = 1; dx < W; dx += 2) {
+      int64_t col0[5], col1[5];
+      wiener_accum_2x5_avx2(d + dx, d_stride, d + dx + 1, d_stride, d, d_stride,
+                            d_stride, height, 1, 0, &p, col0, col1);
+      for (int y1 = 1; y1 < W; ++y1) {
+        H[y1 * W2 + dx * W] = col0[y1];
+        H[y1 * W2 + (dx + 1) * W] = col1[y1];
       }
-
-      // Process the remaining width here.
-      if (wd_beyond_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mask = _mm256_and_si256(dgd, mask);
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd_mask, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (2 * d_stride), 3)
-      }
-      proc_ht += downsample_factor;
-      d_window += downsample_factor * d_stride;
-      d_current_row += downsample_factor * d_stride;
-    } while (proc_ht < v_end);
-    const __m256i s_h =
-        hadd_four_32_to_64_avx2(sum_h[0], sum_h[1], &sum_h[2], &sum_h[3]);
-    _mm256_storeu_si256((__m256i *)(H + (i * wiener_win2) + i), s_h);
-
-    // process the remaining 'j' iterations.
-    j++;
-    CALCULATE_REMAINING_H_WIN5
-  }
-
-  // Step 4: Here, the rows 3, 8, 13, 18 and 23 are filled. As we need to fill
-  // only upper-triangle elements, H30-H32 from row3, H80-H84 and H85-H87 from
-  // row8, etc, are need not be filled. As the core function process 5 values,
-  // in first iteration of 'j' only 2 values to be filled i.e., H33-H34 from
-  // row3, H88-89 from row8, etc.
-  for (int i = 3; i < wiener_win2; i += wiener_win) {
-    // Update the dgd pointers appropriately and also derive the 'j'th iteration
-    // from where the H buffer filling needs to be started.
-    INITIALIZATION(WIENER_WIN_CHROMA)
-
-    do {
-      UPDATE_DOWNSAMPLE_FACTOR
-
-      // Process the amount of width multiple of 16.
-      while (proc_wd < wd_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (3 * d_stride), 2)
-
-        proc_wd += 16;
-      }
-
-      // Process the remaining width here.
-      if (wd_beyond_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mask = _mm256_and_si256(dgd, mask);
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd_mask, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (3 * d_stride), 2)
-      }
-      proc_ht += downsample_factor;
-      d_window += downsample_factor * d_stride;
-      d_current_row += downsample_factor * d_stride;
-    } while (proc_ht < v_end);
-    const __m128i s_h = convert_32_to_64_add_avx2(sum_h[0], sum_h[1]);
-    _mm_storeu_si128((__m128i *)(H + (i * wiener_win2) + i), s_h);
-
-    // process the remaining 'j' iterations.
-    j++;
-    CALCULATE_REMAINING_H_WIN5
-  }
-
-  // Step 5: Here, the rows 4, 9, 14, 19 and 24 are filled. As we need to fill
-  // only upper-triangle elements, H40-H43 from row4, H90-H94 and H95-H98 from
-  // row9, etc, are need not be filled. As the core function process 5 values,
-  // in first iteration of 'j' only 1 values to be filled i.e., H44 from row4,
-  // H99 from row9, etc.
-  for (int i = 4; i < wiener_win2; i += wiener_win) {
-    // Update the dgd pointers appropriately and also derive the 'j'th iteration
-    // from where the H buffer filling needs to be started.
-    INITIALIZATION(WIENER_WIN_CHROMA)
-    do {
-      UPDATE_DOWNSAMPLE_FACTOR
-
-      // Process the amount of width multiple of 16.
-      while (proc_wd < wd_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (4 * d_stride), 1)
-
-        proc_wd += 16;
-      }
-
-      // Process the remaining width here.
-      if (wd_beyond_mul16) {
-        const __m256i dgd =
-            _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-        const __m256i dgd_mask = _mm256_and_si256(dgd, mask);
-        const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd_mask, df_reg);
-        INIT_H_VALUES(d_window + proc_wd + (4 * d_stride), 1)
-      }
-      proc_ht += downsample_factor;
-      d_window += downsample_factor * d_stride;
-      d_current_row += downsample_factor * d_stride;
-    } while (proc_ht < v_end);
-    const __m128i s_h = convert_32_to_64_add_avx2(sum_h[0], sum_h[1]);
-    _mm_storeu_si128((__m128i *)(H + (i * wiener_win2) + i), s_h);
-
-    // process the remaining 'j' iterations.
-    j++;
-    CALCULATE_REMAINING_H_WIN5
-  }
-
-  // Step 6: Here, the rows 5, 10, 15 and 20 are filled. As we need to fill only
-  // upper-triangle elements, H50-H54 from row5, H100-H104 and H105-H109 from
-  // row10,etc, are need not be filled. The first iteration of 'j' fills H55-H59
-  // from row5 and H1010-H1014 from row10, etc.
-  for (int i = 5; i < wiener_win2; i += wiener_win) {
-    // Derive j'th iteration from where the H buffer filling needs to be
-    // started.
-    j = i / wiener_win;
-    int shift = 0;
-    do {
-      // Update the dgd pointers appropriately.
-      int proc_ht = v_start;
-      const int16_t *d_window = d + (i / wiener_win);
-      const int16_t *d_current_row =
-          d + (i / wiener_win) + ((i % wiener_win) * d_stride);
-      downsample_factor =
-          use_downsampled_wiener_stats ? WIENER_STATS_DOWNSAMPLE_FACTOR : 1;
-      __m256i sum_h[WIENER_WIN_CHROMA] = { _mm256_setzero_si256() };
-      do {
-        UPDATE_DOWNSAMPLE_FACTOR
-
-        // Process the amount of width multiple of 16.
-        while (proc_wd < wd_mul16) {
-          const __m256i dgd =
-              _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-          const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd, df_reg);
-          INIT_H_VALUES(d_window + shift + proc_wd, 5)
-
-          proc_wd += 16;
+    }
+    // Derive H[y1][dx * 5 + y2] from H[y1 - 1][dx * 5 + y2 - 1] by removing
+    // the top row products and adding the bottom row products. For dx = 0
+    // only the upper triangle (y2 >= y1) is needed.
+    for (int dx = 0; dx < W; ++dx) {
+      for (int y1 = 1; y1 < W; ++y1) {
+        const int16_t *top = d + (y1 - 1) * d_stride;
+        const int16_t *bot = d + (height - 1 + y1) * d_stride;
+        for (int y2 = (dx == 0) ? y1 : 1; y2 < W; ++y2) {
+          const int64_t sub_top =
+              wiener_row_dot_avx2(top, d + (y2 - 1) * d_stride + dx, &p);
+          const int64_t add_bot = wiener_row_dot_avx2(
+              bot, d + (height - 1 + y2) * d_stride + dx, &p);
+          H[y1 * W2 + dx * W + y2] =
+              H[(y1 - 1) * W2 + dx * W + y2 - 1] - sub_top + add_bot;
         }
-
-        // Process the remaining width here.
-        if (wd_beyond_mul16) {
-          const __m256i dgd =
-              _mm256_loadu_si256((__m256i *)(d_current_row + proc_wd));
-          const __m256i dgd_mask = _mm256_and_si256(dgd, mask);
-          const __m256i dgd_mul_df = _mm256_mullo_epi16(dgd_mask, df_reg);
-          INIT_H_VALUES(d_window + shift + proc_wd, 5)
-        }
-        proc_ht += downsample_factor;
-        d_window += downsample_factor * d_stride;
-        d_current_row += downsample_factor * d_stride;
-      } while (proc_ht < v_end);
-
-      const __m256i s_h =
-          hadd_four_32_to_64_avx2(sum_h[0], sum_h[1], &sum_h[2], &sum_h[3]);
-      _mm256_storeu_si256((__m256i *)(H + (i * wiener_win2) + (wiener_win * j)),
-                          s_h);
-      const __m256i s_m_h = convert_and_add_avx2(sum_h[4]);
-      const __m128i s_m_h0 = add_64bit_lvl_avx2(s_m_h, s_m_h);
-      _mm_storel_epi64(
-          (__m128i *)(H + (i * wiener_win2) + (wiener_win * j) + 4), s_m_h0);
-      shift++;
-    } while (++j < wiener_win);
+      }
+    }
+  } else {
+    // With downsampling, the row shift changes the set of rows used, so
+    // compute these entries directly, two y1 values per pass.
+    for (int dx = 0; dx < W; ++dx) {
+      int64_t r1[5], r2[5], r3[5], r4[5];
+      wiener_accum_2x5_avx2(d + 1 * d_stride, d_step, d + 2 * d_stride, d_step,
+                            d + dx, d_stride, d_step, full_rows, step,
+                            tail_weight, &p, r1, r2);
+      wiener_accum_2x5_avx2(d + 3 * d_stride, d_step, d + 4 * d_stride, d_step,
+                            d + dx, d_stride, d_step, full_rows, step,
+                            tail_weight, &p, r3, r4);
+      for (int y2 = 0; y2 < W; ++y2) {
+        H[1 * W2 + dx * W + y2] = r1[y2];
+        H[2 * W2 + dx * W + y2] = r2[y2];
+        H[3 * W2 + dx * W + y2] = r3[y2];
+        H[4 * W2 + dx * W + y2] = r4[y2];
+      }
+    }
   }
 
-  fill_lower_triag_elements_avx2(wiener_win2, H);
+  // Step 3: Derive the remaining upper triangle entries
+  // H[x1 * 5 + y1][x2 * 5 + y2] (1 <= x1 <= x2) from
+  // H[(x1 - 1) * 5 + y1][(x2 - 1) * 5 + y2] by removing the left border
+  // column products and adding the right border column products.
+  int64_t col_delta[W - 1][W - 1][W][W];
+  memset(col_delta, 0, sizeof(col_delta));
+  const int16_t *dr = d;
+  for (int32_t r = 0; r < full_rows; ++r, dr += d_step) {
+    wiener_accum_border_cols_win5(dr, d_stride, width, step, col_delta);
+  }
+  if (tail_weight) {
+    wiener_accum_border_cols_win5(dr, d_stride, width, tail_weight, col_delta);
+  }
+
+  for (int x1 = 1; x1 < W; ++x1) {
+    for (int x2 = x1; x2 < W; ++x2) {
+      for (int y1 = 0; y1 < W; ++y1) {
+        const int p_idx = x1 * W + y1;
+        const int p_prev = p_idx - W;
+        for (int y2 = (x1 == x2) ? y1 : 0; y2 < W; ++y2) {
+          const int q_idx = x2 * W + y2;
+          const int q_prev = q_idx - W;
+          H[p_idx * W2 + q_idx] =
+              H[p_prev * W2 + q_prev] + col_delta[x1 - 1][x2 - 1][y1][y2];
+        }
+      }
+    }
+  }
+
+  fill_lower_triag_elements_avx2(W2, H);
 }
 
 // The buffers H(auto-covariance) and M(cross-correlation) are used to estimate
