@@ -884,6 +884,61 @@ static inline int update_mvs_and_sad(const unsigned int this_sad,
   return 0;
 }
 
+// Returns true if ms_params->sdx4df is the skip (even rows only) 4-way SAD.
+static inline bool use_skip_sad_x4d(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params) {
+  return ms_params->sdx4df != ms_params->vfp->sdx4df;
+}
+
+// Returns true if aom_sad_x4d_thresh() has a SIMD implementation on this CPU.
+// Only an AVX2 version exists, and the C version is slower than the SIMD
+// versions of ms_params->sdx4df, so it is not used in their place.
+static inline bool have_simd_sad_x4d_thresh(void) {
+#if HAVE_AVX2
+#if CONFIG_RUNTIME_CPU_DETECT
+  return aom_sad_x4d_thresh != aom_sad_x4d_thresh_c;
+#else
+  return true;
+#endif  // CONFIG_RUNTIME_CPU_DETECT
+#else
+  return false;
+#endif  // HAVE_AVX2
+}
+
+// Returns true if aom_sad_x4d_thresh() can be used in place of
+// ms_params->sdx4df. It is only used if it has a SIMD implementation, and only
+// for low bit depth blocks that are large enough for the early exit to pay off.
+// eff_bh is the number of rows the SAD is computed over.
+static inline bool use_thresh_sad_x4d(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int bw, int eff_bh) {
+  return !ms_params->is_hbd && bw >= 32 && bw * eff_bh >= 1024 &&
+         have_simd_sad_x4d_thresh();
+}
+
+// Computes the 4-way SAD with aom_sad_x4d_thresh(). Returns false if no SAD is
+// below th, in which case sads is not set. Otherwise sets sads to the same
+// values ms_params->sdx4df would give and returns true. For the skip SAD, which
+// is 2 * SAD over the even rows, 2 * S < th iff S < ceil(th / 2).
+static inline bool thresh_sad_x4d(const uint8_t *src_buf, int src_stride,
+                                  const uint8_t *const block_offset[4],
+                                  int ref_stride, int bw, int eff_bh,
+                                  bool is_skip, unsigned int th,
+                                  unsigned int sads[4]) {
+  if (!is_skip) {
+    return aom_sad_x4d_thresh(src_buf, src_stride, block_offset, ref_stride, bw,
+                              eff_bh, th, sads) != 0;
+  }
+  if (!aom_sad_x4d_thresh(src_buf, 2 * src_stride, block_offset, 2 * ref_stride,
+                          bw, eff_bh, (th >> 1) + (th & 1), sads)) {
+    return false;
+  }
+  sads[0] <<= 1;
+  sads[1] <<= 1;
+  sads[2] <<= 1;
+  sads[3] <<= 1;
+  return true;
+}
+
 // Calculate sad4 and update the bestmv information
 // in FAST_DIAMOND search method.
 static inline void calc_sad4_update_bestmv(
@@ -910,8 +965,20 @@ static inline void calc_sad4_update_bestmv(
   for (int j = 0; j < 4; j++)
     block_offset[j] = site[cand_start + j].offset + center_address;
 
-  // 4-point sad calculation.
-  ms_params->sdx4df(src_buf, src_stride, block_offset, ref->stride, sads);
+  // 4-point sad calculation. When cost_list is not needed, use the
+  // thresholded SAD, which stops early once no candidate can beat bestsad.
+  const int bw = block_size_wide[ms_params->bsize];
+  const int bh = block_size_high[ms_params->bsize];
+  const bool is_skip = use_skip_sad_x4d(ms_params);
+  const int eff_bh = is_skip ? (bh >> 1) : bh;
+  if (!cost_list && use_thresh_sad_x4d(ms_params, bw, eff_bh)) {
+    if (!thresh_sad_x4d(src_buf, src_stride, block_offset, ref->stride, bw,
+                        eff_bh, is_skip, *bestsad, sads)) {
+      return;
+    }
+  } else {
+    ms_params->sdx4df(src_buf, src_stride, block_offset, ref->stride, sads);
+  }
 
   for (int j = 0; j < 4; j++) {
     const FULLPEL_MV this_mv = { center_mv.row + site[cand_start + j].mv.row,
@@ -1400,6 +1467,12 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
   // bestsad if its SAD is below bestsad - min_mvcost.
   const unsigned int min_mvcost = min_global_mvsad_cost(mv_cost_params);
 
+  const int bw = block_size_wide[ms_params->bsize];
+  const int bh = block_size_high[ms_params->bsize];
+  const bool is_skip = use_skip_sad_x4d(ms_params);
+  const int eff_bh = is_skip ? (bh >> 1) : bh;
+  const bool use_thresh_sad = use_thresh_sad_x4d(ms_params, bw, eff_bh);
+
   int is_off_center = 0;
   int num_center_steps = 0;
   FULLPEL_MV cur_best_mv = start_mv;
@@ -1433,7 +1506,17 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
         block_offset[2] = s[2].offset + best_address;
         block_offset[3] = s[3].offset + best_address;
 
-        sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
+        if (use_thresh_sad) {
+          // Skip the batch early if no SAD can beat bestsad.
+          const unsigned int th =
+              (bestsad > min_mvcost) ? (bestsad - min_mvcost) : 0u;
+          if (!thresh_sad_x4d(src_buf, src_stride, block_offset, ref_stride, bw,
+                              eff_bh, is_skip, th, sads)) {
+            continue;
+          }
+        } else {
+          sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
+        }
 
         if (is_entropy) {
           unsigned int sad_th =
