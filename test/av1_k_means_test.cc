@@ -267,16 +267,20 @@ class AV1KmeansCentroidsTest1
 
   void FillData(DataType data_type);
   void FillIndices(IndexType index_type, int n, int k);
-  void RunCheckOutput(int n, int k);
-  void RunSpeedTest(int n, int k);
+  // dim is 1 or 2; ref_impl must be the matching C function.
+  void RunCheckOutput(av1_calc_centroids_func ref_impl, int dim, int n, int k);
+  void RunSpeedTest(av1_calc_centroids_func ref_impl, int dim, int n, int k);
 
   libaom_test::ACMRandom rnd_;
-  int16_t data_[4096];
+  int16_t data_[2 * 4096];
   uint8_t indices_[4096];
-  int16_t centroids1_[PALETTE_MAX_SIZE];
-  int16_t centroids2_[PALETTE_MAX_SIZE];
+  int16_t centroids1_[2 * PALETTE_MAX_SIZE];
+  int16_t centroids2_[2 * PALETTE_MAX_SIZE];
 };
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(AV1KmeansCentroidsTest1);
+
+class AV1KmeansCentroidsTest2 : public AV1KmeansCentroidsTest1 {};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(AV1KmeansCentroidsTest2);
 
 AV1KmeansCentroidsTest1::~AV1KmeansCentroidsTest1() = default;
 
@@ -285,7 +289,7 @@ void AV1KmeansCentroidsTest1::SetUp() {
 }
 
 void AV1KmeansCentroidsTest1::FillData(DataType data_type) {
-  for (int i = 0; i < 4096; ++i) {
+  for (int i = 0; i < 2 * 4096; ++i) {
     switch (data_type) {
       case kData8Bit: data_[i] = rnd_.Rand8(); break;
       case kData12Bit: data_[i] = rnd_.Rand16() & 0xfff; break;
@@ -313,16 +317,17 @@ void AV1KmeansCentroidsTest1::FillIndices(IndexType index_type, int n, int k) {
   }
 }
 
-void AV1KmeansCentroidsTest1::RunCheckOutput(int n, int k) {
+void AV1KmeansCentroidsTest1::RunCheckOutput(av1_calc_centroids_func ref_impl,
+                                             int dim, int n, int k) {
   const av1_calc_centroids_func test_impl = GetParam();
   for (int data_type = kData8Bit; data_type <= kDataInt16; ++data_type) {
     for (int index_type = kIndexRandom; index_type <= kIndexSame;
          ++index_type) {
       FillData(static_cast<DataType>(data_type));
       FillIndices(static_cast<IndexType>(index_type), n, k);
-      av1_calc_centroids_dim1_c(data_, centroids1_, indices_, n, k);
+      ref_impl(data_, centroids1_, indices_, n, k);
       API_REGISTER_STATE_CHECK(test_impl(data_, centroids2_, indices_, n, k));
-      for (int j = 0; j < k; ++j) {
+      for (int j = 0; j < dim * k; ++j) {
         ASSERT_EQ(centroids1_[j], centroids2_[j])
             << "n " << n << " k " << k << " data " << data_type << " index "
             << index_type << " centroid " << j;
@@ -331,13 +336,14 @@ void AV1KmeansCentroidsTest1::RunCheckOutput(int n, int k) {
   }
 }
 
-void AV1KmeansCentroidsTest1::RunSpeedTest(int n, int k) {
+void AV1KmeansCentroidsTest1::RunSpeedTest(av1_calc_centroids_func ref_impl,
+                                           int dim, int n, int k) {
   const av1_calc_centroids_func test_impl = GetParam();
   const int num_loops = 1000000000 / n;
   FillData(kData8Bit);
   FillIndices(kIndexRuns, n, k);
 
-  av1_calc_centroids_func funcs[2] = { av1_calc_centroids_dim1_c, test_impl };
+  av1_calc_centroids_func funcs[2] = { ref_impl, test_impl };
   double elapsed_time[2] = { 0 };
   for (int i = 0; i < 2; ++i) {
     aom_usec_timer timer;
@@ -349,7 +355,7 @@ void AV1KmeansCentroidsTest1::RunSpeedTest(int n, int k) {
     double time = static_cast<double>(aom_usec_timer_elapsed(&timer));
     elapsed_time[i] = 1000.0 * time / num_loops;
   }
-  printf("av1_calc_centroids_dim1 n=%d centroids=%d: %7.2f/%7.2fns", n, k,
+  printf("av1_calc_centroids_dim%d n=%d centroids=%d: %7.2f/%7.2fns", dim, n, k,
          elapsed_time[0], elapsed_time[1]);
   printf("(%3.2f)\n", elapsed_time[0] / elapsed_time[1]);
 }
@@ -359,7 +365,7 @@ TEST_P(AV1KmeansCentroidsTest1, CheckOutput) {
   const int kSizes[] = { 64, 128, 256, 512, 1024, 2048, 4096, 1, 15, 33, 4095 };
   for (int n : kSizes) {
     for (int k = PALETTE_MIN_SIZE; k <= PALETTE_MAX_SIZE; ++k) {
-      RunCheckOutput(n, k);
+      RunCheckOutput(av1_calc_centroids_dim1_c, 1, n, k);
     }
   }
 }
@@ -367,7 +373,25 @@ TEST_P(AV1KmeansCentroidsTest1, CheckOutput) {
 TEST_P(AV1KmeansCentroidsTest1, DISABLED_Speed) {
   for (int n : { 64, 256, 1024, 4096 }) {
     for (int k = PALETTE_MIN_SIZE; k <= PALETTE_MAX_SIZE; ++k) {
-      RunSpeedTest(n, k);
+      RunSpeedTest(av1_calc_centroids_dim1_c, 1, n, k);
+    }
+  }
+}
+
+TEST_P(AV1KmeansCentroidsTest2, CheckOutput) {
+  // Block sizes 8x8 to 64x64, plus sizes that are not a multiple of 16.
+  const int kSizes[] = { 64, 128, 256, 512, 1024, 2048, 4096, 1, 15, 33, 4095 };
+  for (int n : kSizes) {
+    for (int k = PALETTE_MIN_SIZE; k <= PALETTE_MAX_SIZE; ++k) {
+      RunCheckOutput(av1_calc_centroids_dim2_c, 2, n, k);
+    }
+  }
+}
+
+TEST_P(AV1KmeansCentroidsTest2, DISABLED_Speed) {
+  for (int n : { 64, 256, 1024, 4096 }) {
+    for (int k = PALETTE_MIN_SIZE; k <= PALETTE_MAX_SIZE; ++k) {
+      RunSpeedTest(av1_calc_centroids_dim2_c, 2, n, k);
     }
   }
 }
@@ -404,6 +428,8 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::ValuesIn(kValidBlockSize)));
 INSTANTIATE_TEST_SUITE_P(AVX2, AV1KmeansCentroidsTest1,
                          ::testing::Values(&av1_calc_centroids_dim1_avx2));
+INSTANTIATE_TEST_SUITE_P(AVX2, AV1KmeansCentroidsTest2,
+                         ::testing::Values(&av1_calc_centroids_dim2_avx2));
 #endif
 
 #if HAVE_NEON
