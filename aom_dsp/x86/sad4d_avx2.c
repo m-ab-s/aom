@@ -16,6 +16,7 @@
 
 #include "aom/aom_integer.h"
 #include "aom_dsp/aom_dsp_common.h"
+#include "aom_dsp/blend.h"
 #include "aom_dsp/x86/synonyms_avx2.h"
 
 static AOM_FORCE_INLINE void aggregate_and_store_sum(uint32_t res[4],
@@ -642,3 +643,345 @@ int aom_sad_x4d_thresh_avx2(const uint8_t *src, int src_stride,
   return sad4d_finish_256(s0, s1, s2, s3, vthresh, res);
 }
 #undef SAD4_ROW_32
+
+// Thresholded 4-way compound average SAD: the SAD of src against
+// avg(ref[k], second_pred) for each k. second_pred (sp) has a stride of w.
+// Return value and sad_array match aom_sad_avg_x4d_thresh_c() exactly.
+int aom_sad_avg_x4d_thresh_avx2(const uint8_t *src, int src_stride,
+                                const uint8_t *const ref[4], int ref_stride,
+                                const uint8_t *sp, int w, int h,
+                                unsigned int thresh, uint32_t res[4]) {
+  if (thresh == 0) return 0;
+  const int t_clamped =
+      (thresh > (unsigned int)INT_MAX) ? INT_MAX : (int)thresh;
+  const __m128i vthresh = _mm_set1_epi32(t_clamped);
+  const uint8_t *r0 = ref[0], *r1 = ref[1], *r2 = ref[2], *r3 = ref[3];
+  __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+  __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+
+  if (w >= 32) {
+    const int step = (w >= 64) ? 8 : 16;
+    int y = 0;
+    for (;;) {
+      const int next = y + step;
+      const int lim = next < h ? next : h;
+      for (; y < lim; ++y) {
+        for (int x = 0; x < w; x += 32) {
+          const __m256i sv = _mm256_loadu_si256((const __m256i *)(src + x));
+          const __m256i pv = _mm256_loadu_si256((const __m256i *)(sp + x));
+          s0 = _mm256_add_epi32(
+              s0, _mm256_sad_epu8(
+                      _mm256_avg_epu8(
+                          _mm256_loadu_si256((const __m256i *)(r0 + x)), pv),
+                      sv));
+          s1 = _mm256_add_epi32(
+              s1, _mm256_sad_epu8(
+                      _mm256_avg_epu8(
+                          _mm256_loadu_si256((const __m256i *)(r1 + x)), pv),
+                      sv));
+          s2 = _mm256_add_epi32(
+              s2, _mm256_sad_epu8(
+                      _mm256_avg_epu8(
+                          _mm256_loadu_si256((const __m256i *)(r2 + x)), pv),
+                      sv));
+          s3 = _mm256_add_epi32(
+              s3, _mm256_sad_epu8(
+                      _mm256_avg_epu8(
+                          _mm256_loadu_si256((const __m256i *)(r3 + x)), pv),
+                      sv));
+        }
+        src += src_stride;
+        sp += w;
+        r0 += ref_stride;
+        r1 += ref_stride;
+        r2 += ref_stride;
+        r3 += ref_stride;
+      }
+      if (y >= h) break;
+      if (!sad4d_below_mask(sad4d_reduce_256(s0, s1, s2, s3), vthresh))
+        return 0;
+    }
+    return sad4d_finish_256(s0, s1, s2, s3, vthresh, res);
+  }
+
+  if (w == 16) {
+    const int ss2 = 2 * src_stride, rs2 = 2 * ref_stride;
+    int y = 0;
+    for (;;) {
+      const int lim = (y + 8 < h) ? (y + 8) : h;
+      for (; y < lim; y += 2) {
+        const __m256i sv = load_2x16_sad(src, src_stride);
+        const __m256i pv = _mm256_loadu_si256((const __m256i *)sp);
+        s0 = _mm256_add_epi32(
+            s0, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_2x16_sad(r0, ref_stride), pv), sv));
+        s1 = _mm256_add_epi32(
+            s1, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_2x16_sad(r1, ref_stride), pv), sv));
+        s2 = _mm256_add_epi32(
+            s2, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_2x16_sad(r2, ref_stride), pv), sv));
+        s3 = _mm256_add_epi32(
+            s3, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_2x16_sad(r3, ref_stride), pv), sv));
+        src += ss2;
+        sp += 32;
+        r0 += rs2;
+        r1 += rs2;
+        r2 += rs2;
+        r3 += rs2;
+      }
+      if (y >= h) break;
+      if (!sad4d_below_mask(sad4d_reduce_256(s0, s1, s2, s3), vthresh))
+        return 0;
+    }
+    return sad4d_finish_256(s0, s1, s2, s3, vthresh, res);
+  }
+
+  if (w == 8) {
+    const int ss4 = 4 * src_stride, rs4 = 4 * ref_stride;
+    int y = 0;
+    for (;;) {
+      const int lim = (y + 8 < h) ? (y + 8) : h;
+      for (; y < lim; y += 4) {
+        const __m256i sv = load_4x8_sad(src, src_stride);
+        const __m256i pv = _mm256_loadu_si256((const __m256i *)sp);
+        s0 = _mm256_add_epi32(
+            s0, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_4x8_sad(r0, ref_stride), pv), sv));
+        s1 = _mm256_add_epi32(
+            s1, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_4x8_sad(r1, ref_stride), pv), sv));
+        s2 = _mm256_add_epi32(
+            s2, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_4x8_sad(r2, ref_stride), pv), sv));
+        s3 = _mm256_add_epi32(
+            s3, _mm256_sad_epu8(
+                    _mm256_avg_epu8(load_4x8_sad(r3, ref_stride), pv), sv));
+        src += ss4;
+        sp += 32;
+        r0 += rs4;
+        r1 += rs4;
+        r2 += rs4;
+        r3 += rs4;
+      }
+      if (y >= h) break;
+      if (!sad4d_below_mask(sad4d_reduce_256(s0, s1, s2, s3), vthresh))
+        return 0;
+    }
+    return sad4d_finish_256(s0, s1, s2, s3, vthresh, res);
+  }
+
+  // w == 4
+  __m128i q0 = _mm_setzero_si128(), q1 = _mm_setzero_si128();
+  __m128i q2 = _mm_setzero_si128(), q3 = _mm_setzero_si128();
+  const int ss4 = 4 * src_stride, rs4 = 4 * ref_stride;
+  for (int y = 0; y < h; y += 4) {
+    const __m128i sv = load_4x4_sad(src, src_stride);
+    const __m128i pv = _mm_loadu_si128((const __m128i *)sp);
+    q0 = _mm_add_epi32(
+        q0, _mm_sad_epu8(_mm_avg_epu8(load_4x4_sad(r0, ref_stride), pv), sv));
+    q1 = _mm_add_epi32(
+        q1, _mm_sad_epu8(_mm_avg_epu8(load_4x4_sad(r1, ref_stride), pv), sv));
+    q2 = _mm_add_epi32(
+        q2, _mm_sad_epu8(_mm_avg_epu8(load_4x4_sad(r2, ref_stride), pv), sv));
+    q3 = _mm_add_epi32(
+        q3, _mm_sad_epu8(_mm_avg_epu8(load_4x4_sad(r3, ref_stride), pv), sv));
+    src += ss4;
+    sp += 16;
+    r0 += rs4;
+    r1 += rs4;
+    r2 += rs4;
+    r3 += rs4;
+  }
+  return sad4d_finish_128(q0, q1, q2, q3, vthresh, res);
+}
+
+// Returns the SAD of *sv against the A64 blend of *rv and *pv. *ml and *mh
+// hold the interleaved (ref weight, pred weight) byte pairs for the low and
+// high halves of each 128-bit lane, i.e. (m, 64 - m) when invert_mask is 0 and
+// (64 - m, m) when it is 1. maddubs computes the weighted sum exactly (at most
+// 64 * 255), and mulhrs by *rscale, 1 << (15 - AOM_BLEND_A64_ROUND_BITS), is a
+// rounding shift right by AOM_BLEND_A64_ROUND_BITS, matching AOM_BLEND_A64().
+// The vectors are passed by pointer because some ABIs (e.g. 32-bit x86 MSVC)
+// cannot pass more than three vectors by value.
+static AOM_FORCE_INLINE __m256i
+msad_step_256(const __m256i *rv, const __m256i *pv, const __m256i *ml,
+              const __m256i *mh, const __m256i *rscale, const __m256i *sv) {
+  const __m256i pl = _mm256_mulhrs_epi16(
+      _mm256_maddubs_epi16(_mm256_unpacklo_epi8(*rv, *pv), *ml), *rscale);
+  const __m256i ph = _mm256_mulhrs_epi16(
+      _mm256_maddubs_epi16(_mm256_unpackhi_epi8(*rv, *pv), *mh), *rscale);
+  return _mm256_sad_epu8(_mm256_packus_epi16(pl, ph), *sv);
+}
+
+// Thresholded 4-way compound masked SAD: the SAD of src against the A64 blend
+// of ref[k] and second_pred (sp) for each k. sp has a stride of w. Return value
+// and sad_array match aom_masked_sad_x4d_thresh_c() exactly.
+int aom_masked_sad_x4d_thresh_avx2(const uint8_t *src, int src_stride,
+                                   const uint8_t *const ref[4], int ref_stride,
+                                   const uint8_t *sp, const uint8_t *msk,
+                                   int msk_stride, int invert_mask, int w,
+                                   int h, unsigned int thresh,
+                                   uint32_t res[4]) {
+  if (thresh == 0) return 0;
+  const int t_clamped =
+      (thresh > (unsigned int)INT_MAX) ? INT_MAX : (int)thresh;
+  const __m128i vthresh = _mm_set1_epi32(t_clamped);
+  const __m256i c64 = _mm256_set1_epi8(AOM_BLEND_A64_MAX_ALPHA);
+  const __m256i rscale =
+      _mm256_set1_epi16(1 << (15 - AOM_BLEND_A64_ROUND_BITS));
+  const uint8_t *r0 = ref[0], *r1 = ref[1], *r2 = ref[2], *r3 = ref[3];
+  __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+  __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+
+#define ACC_MSAD4_256(sv, pv, mv, r0v, r1v, r2v, r3v)              \
+  do {                                                             \
+    const __m256i _sv = (sv);                                      \
+    const __m256i _pv = (pv);                                      \
+    const __m256i _mv = (mv);                                      \
+    const __m256i _r0 = (r0v);                                     \
+    const __m256i _r1 = (r1v);                                     \
+    const __m256i _r2 = (r2v);                                     \
+    const __m256i _r3 = (r3v);                                     \
+    const __m256i _im = _mm256_sub_epi8(c64, _mv);                 \
+    const __m256i _m0 = invert_mask ? _im : _mv;                   \
+    const __m256i _m1 = invert_mask ? _mv : _im;                   \
+    const __m256i _ml = _mm256_unpacklo_epi8(_m0, _m1);            \
+    const __m256i _mh = _mm256_unpackhi_epi8(_m0, _m1);            \
+    s0 = _mm256_add_epi32(                                         \
+        s0, msad_step_256(&_r0, &_pv, &_ml, &_mh, &rscale, &_sv)); \
+    s1 = _mm256_add_epi32(                                         \
+        s1, msad_step_256(&_r1, &_pv, &_ml, &_mh, &rscale, &_sv)); \
+    s2 = _mm256_add_epi32(                                         \
+        s2, msad_step_256(&_r2, &_pv, &_ml, &_mh, &rscale, &_sv)); \
+    s3 = _mm256_add_epi32(                                         \
+        s3, msad_step_256(&_r3, &_pv, &_ml, &_mh, &rscale, &_sv)); \
+  } while (0)
+
+  if (w >= 32) {
+    const int step = (w >= 64) ? 8 : 16;
+    int y = 0;
+    for (;;) {
+      const int next = y + step;
+      const int lim = next < h ? next : h;
+      for (; y < lim; ++y) {
+        for (int x = 0; x < w; x += 32) {
+          ACC_MSAD4_256(_mm256_loadu_si256((const __m256i *)(src + x)),
+                        _mm256_loadu_si256((const __m256i *)(sp + x)),
+                        _mm256_loadu_si256((const __m256i *)(msk + x)),
+                        _mm256_loadu_si256((const __m256i *)(r0 + x)),
+                        _mm256_loadu_si256((const __m256i *)(r1 + x)),
+                        _mm256_loadu_si256((const __m256i *)(r2 + x)),
+                        _mm256_loadu_si256((const __m256i *)(r3 + x)));
+        }
+        src += src_stride;
+        sp += w;
+        msk += msk_stride;
+        r0 += ref_stride;
+        r1 += ref_stride;
+        r2 += ref_stride;
+        r3 += ref_stride;
+      }
+      if (y >= h) break;
+      if (!sad4d_below_mask(sad4d_reduce_256(s0, s1, s2, s3), vthresh))
+        return 0;
+    }
+    return sad4d_finish_256(s0, s1, s2, s3, vthresh, res);
+  }
+
+  if (w == 16) {
+    const int ss2 = 2 * src_stride, rs2 = 2 * ref_stride, ms2 = 2 * msk_stride;
+    int y = 0;
+    for (;;) {
+      const int lim = (y + 8 < h) ? (y + 8) : h;
+      for (; y < lim; y += 2) {
+        ACC_MSAD4_256(
+            load_2x16_sad(src, src_stride),
+            _mm256_loadu_si256((const __m256i *)sp),
+            load_2x16_sad(msk, msk_stride), load_2x16_sad(r0, ref_stride),
+            load_2x16_sad(r1, ref_stride), load_2x16_sad(r2, ref_stride),
+            load_2x16_sad(r3, ref_stride));
+        src += ss2;
+        sp += 32;
+        msk += ms2;
+        r0 += rs2;
+        r1 += rs2;
+        r2 += rs2;
+        r3 += rs2;
+      }
+      if (y >= h) break;
+      if (!sad4d_below_mask(sad4d_reduce_256(s0, s1, s2, s3), vthresh))
+        return 0;
+    }
+    return sad4d_finish_256(s0, s1, s2, s3, vthresh, res);
+  }
+
+  if (w == 8) {
+    const int ss4 = 4 * src_stride, rs4 = 4 * ref_stride, ms4 = 4 * msk_stride;
+    int y = 0;
+    for (;;) {
+      const int lim = (y + 8 < h) ? (y + 8) : h;
+      for (; y < lim; y += 4) {
+        ACC_MSAD4_256(
+            load_4x8_sad(src, src_stride),
+            _mm256_loadu_si256((const __m256i *)sp),
+            load_4x8_sad(msk, msk_stride), load_4x8_sad(r0, ref_stride),
+            load_4x8_sad(r1, ref_stride), load_4x8_sad(r2, ref_stride),
+            load_4x8_sad(r3, ref_stride));
+        src += ss4;
+        sp += 32;
+        msk += ms4;
+        r0 += rs4;
+        r1 += rs4;
+        r2 += rs4;
+        r3 += rs4;
+      }
+      if (y >= h) break;
+      if (!sad4d_below_mask(sad4d_reduce_256(s0, s1, s2, s3), vthresh))
+        return 0;
+    }
+    return sad4d_finish_256(s0, s1, s2, s3, vthresh, res);
+  }
+#undef ACC_MSAD4_256
+
+  // w == 4
+  const __m128i c64_s = _mm256_castsi256_si128(c64);
+  const __m128i rs_s = _mm256_castsi256_si128(rscale);
+  __m128i q0 = _mm_setzero_si128(), q1 = _mm_setzero_si128();
+  __m128i q2 = _mm_setzero_si128(), q3 = _mm_setzero_si128();
+  const int ss4 = 4 * src_stride, rs4 = 4 * ref_stride, ms4 = 4 * msk_stride;
+  for (int y = 0; y < h; y += 4) {
+    const __m128i sv = load_4x4_sad(src, src_stride);
+    const __m128i pv = _mm_loadu_si128((const __m128i *)sp);
+    const __m128i mv = load_4x4_sad(msk, msk_stride);
+    const __m128i im = _mm_sub_epi8(c64_s, mv);
+    const __m128i m0 = invert_mask ? im : mv;
+    const __m128i m1 = invert_mask ? mv : im;
+    const __m128i ml = _mm_unpacklo_epi8(m0, m1);
+    const __m128i mh = _mm_unpackhi_epi8(m0, m1);
+#define MSAD128(acc, rptr)                                                  \
+  do {                                                                      \
+    const __m128i _rv = load_4x4_sad((rptr), ref_stride);                   \
+    const __m128i _pl = _mm_mulhrs_epi16(                                   \
+        _mm_maddubs_epi16(_mm_unpacklo_epi8(_rv, pv), ml), rs_s);           \
+    const __m128i _ph = _mm_mulhrs_epi16(                                   \
+        _mm_maddubs_epi16(_mm_unpackhi_epi8(_rv, pv), mh), rs_s);           \
+    (acc) =                                                                 \
+        _mm_add_epi32((acc), _mm_sad_epu8(_mm_packus_epi16(_pl, _ph), sv)); \
+  } while (0)
+    MSAD128(q0, r0);
+    MSAD128(q1, r1);
+    MSAD128(q2, r2);
+    MSAD128(q3, r3);
+#undef MSAD128
+    src += ss4;
+    sp += 16;
+    msk += ms4;
+    r0 += rs4;
+    r1 += rs4;
+    r2 += rs4;
+    r3 += rs4;
+  }
+  return sad4d_finish_128(q0, q1, q2, q3, vthresh, res);
+}

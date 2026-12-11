@@ -450,3 +450,95 @@ int aom_sad_x4d_thresh_c(const uint8_t *src_ptr, int src_stride,
   }
   return mask;
 }
+
+// Same as aom_sad_x4d_thresh_c(), but the SAD is computed against the compound
+// average of ref_ptr[k] and second_pred, rounded as in aom_comp_avg_pred().
+// second_pred has a stride of width.
+int aom_sad_avg_x4d_thresh_c(const uint8_t *src_ptr, int src_stride,
+                             const uint8_t *const ref_ptr[4], int ref_stride,
+                             const uint8_t *second_pred, int width, int height,
+                             unsigned int thresh, uint32_t sad_array[4]) {
+  if (thresh == 0) return 0;
+  uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  const uint8_t *r0 = ref_ptr[0], *r1 = ref_ptr[1];
+  const uint8_t *r2 = ref_ptr[2], *r3 = ref_ptr[3];
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int sv = src_ptr[x];
+      const int pv = second_pred[x];
+      s0 += (uint32_t)abs(sv - ((r0[x] + pv + 1) >> 1));
+      s1 += (uint32_t)abs(sv - ((r1[x] + pv + 1) >> 1));
+      s2 += (uint32_t)abs(sv - ((r2[x] + pv + 1) >> 1));
+      s3 += (uint32_t)abs(sv - ((r3[x] + pv + 1) >> 1));
+    }
+    if ((s0 >= thresh) & (s1 >= thresh) & (s2 >= thresh) & (s3 >= thresh))
+      return 0;
+    src_ptr += src_stride;
+    second_pred += width;
+    r0 += ref_stride;
+    r1 += ref_stride;
+    r2 += ref_stride;
+    r3 += ref_stride;
+  }
+  const int mask = (s0 < thresh) | ((s1 < thresh) << 1) | ((s2 < thresh) << 2) |
+                   ((s3 < thresh) << 3);
+  if (mask) {
+    sad_array[0] = s0;
+    sad_array[1] = s1;
+    sad_array[2] = s2;
+    sad_array[3] = s3;
+  }
+  return mask;
+}
+
+// Same as aom_sad_x4d_thresh_c(), but the SAD is computed against the A64 blend
+// of ref_ptr[k] and second_pred, as in aom_masked_sad(). The mask weights
+// ref_ptr[k] when invert_mask is 0 and second_pred when it is 1. second_pred
+// has a stride of width.
+int aom_masked_sad_x4d_thresh_c(const uint8_t *src_ptr, int src_stride,
+                                const uint8_t *const ref_ptr[4], int ref_stride,
+                                const uint8_t *second_pred, const uint8_t *msk,
+                                int msk_stride, int invert_mask, int width,
+                                int height, unsigned int thresh,
+                                uint32_t sad_array[4]) {
+  if (thresh == 0) return 0;
+  uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  const uint8_t *r0 = ref_ptr[0], *r1 = ref_ptr[1];
+  const uint8_t *r2 = ref_ptr[2], *r3 = ref_ptr[3];
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int sv = src_ptr[x];
+      const int pv = second_pred[x];
+      const int mv = msk[x];
+      const int w_r = invert_mask ? (AOM_BLEND_A64_MAX_ALPHA - mv) : mv;
+      const int w_p = AOM_BLEND_A64_MAX_ALPHA - w_r;
+      const int base = w_p * pv + (1 << (AOM_BLEND_A64_ROUND_BITS - 1));
+      s0 += (uint32_t)abs(sv -
+                          ((w_r * r0[x] + base) >> AOM_BLEND_A64_ROUND_BITS));
+      s1 += (uint32_t)abs(sv -
+                          ((w_r * r1[x] + base) >> AOM_BLEND_A64_ROUND_BITS));
+      s2 += (uint32_t)abs(sv -
+                          ((w_r * r2[x] + base) >> AOM_BLEND_A64_ROUND_BITS));
+      s3 += (uint32_t)abs(sv -
+                          ((w_r * r3[x] + base) >> AOM_BLEND_A64_ROUND_BITS));
+    }
+    if ((s0 >= thresh) & (s1 >= thresh) & (s2 >= thresh) & (s3 >= thresh))
+      return 0;
+    src_ptr += src_stride;
+    second_pred += width;
+    msk += msk_stride;
+    r0 += ref_stride;
+    r1 += ref_stride;
+    r2 += ref_stride;
+    r3 += ref_stride;
+  }
+  const int mask = (s0 < thresh) | ((s1 < thresh) << 1) | ((s2 < thresh) << 2) |
+                   ((s3 < thresh) << 3);
+  if (mask) {
+    sad_array[0] = s0;
+    sad_array[1] = s1;
+    sad_array[2] = s2;
+    sad_array[3] = s3;
+  }
+  return mask;
+}
