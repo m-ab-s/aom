@@ -1789,8 +1789,56 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   FULLPEL_MV tail_mvs[4];
   int tail_count = 0;
 
+  // For MV_COST_ENTROPY, every MV in a row costs at least row_min_mvcost, so a
+  // row can be skipped once best_sad is no larger, and the 4-way SADs only need
+  // to be below best_sad - row_min_mvcost.
+  const bool use_row_mv_bound =
+      mv_cost_params->mv_cost_type == MV_COST_ENTROPY &&
+      mv_cost_params->mvjcost != NULL && mv_cost_params->mvcost[0] != NULL &&
+      mv_cost_params->sad_per_bit > 0;
+  // Minimum joint cost for a row with dr != 0 (over dc == 0 and dc != 0) and
+  // for the row with dr == 0.
+  const int j_nz_row_min =
+      use_row_mv_bound ? AOMMIN(mv_cost_params->mvjcost[MV_JOINT_HZVNZ],
+                                mv_cost_params->mvjcost[MV_JOINT_HNZVNZ])
+                       : 0;
+  const int j_z_row_min = use_row_mv_bound
+                              ? AOMMIN(mv_cost_params->mvjcost[MV_JOINT_ZERO],
+                                       mv_cost_params->mvjcost[MV_JOINT_HNZVZ])
+                              : 0;
+  const int *const row_mvcost = mv_cost_params->mvcost[0];
+  const unsigned int sad_per_bit =
+      use_row_mv_bound ? (unsigned int)mv_cost_params->sad_per_bit : 0u;
+  const int ref_row = mv_cost_params->full_ref_mv.row;
+
+  const int bw = block_size_wide[ms_params->bsize];
+  const int bh = block_size_high[ms_params->bsize];
+  const bool is_skip = use_skip_sad_x4d(ms_params);
+  const int eff_bh = is_skip ? (bh >> 1) : bh;
+  // The mesh search also benefits from the early exit for 16-wide blocks
+  // that are tall enough.
+  const bool use_thresh_sad = use_thresh_sad_x4d(ms_params, bw, eff_bh) ||
+                              (!ms_params->is_hbd && bw == 16 && eff_bh >= 32 &&
+                               have_simd_sad_x4d_thresh());
+
   for (int r = start_row; r <= end_row; r += step) {
     const int16_t mv_row = (int16_t)(start_mv.row + r);
+    unsigned int row_min_mvcost = 0;
+    if (use_row_mv_bound) {
+      const int dr = mv_row - ref_row;
+      assert(abs(dr) <= MV_MAX / 8);
+      const int min_rate = (dr != 0)
+                               ? (row_mvcost[GET_MV_SUBPEL(dr)] + j_nz_row_min)
+                               : j_z_row_min;
+      if (min_rate > 0) {
+        row_min_mvcost = ROUND_POWER_OF_TWO(
+            (unsigned int)min_rate * sad_per_bit, AV1_PROB_COST_SHIFT);
+      }
+      // No MV in this row can beat best_sad. Any pending tail batch stays
+      // pending: its candidates precede this row and best_sad only decreases,
+      // so skipping the row cannot change the result.
+      if (best_sad <= row_min_mvcost) continue;
+    }
     const FULLPEL_MV row_mv = { mv_row, start_mv.col };
     const uint8_t *const row_ptr = get_buf_from_fullmv(ref, &row_mv);
     int c = start_col;
@@ -1817,22 +1865,40 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
       }
     }
 
-    for (; c <= last_batch_col; c += step4) {
+    // Every remaining MV in this row costs at least row_min_mvcost, so stop as
+    // soon as best_sad <= row_min_mvcost, which the tail batch above or a
+    // batch below can cause. Neither the remaining batches nor the candidates
+    // that would be carried over to the next row can change the result.
+    for (; c <= last_batch_col && best_sad > row_min_mvcost; c += step4) {
       unsigned int sads[4];
       const uint8_t *const col_ptr = row_ptr + c;
       const uint8_t *const addrs[4] = { col_ptr, col_ptr + step,
                                         col_ptr + 2 * step,
                                         col_ptr + 3 * step };
-      sdx4df(src_buf, src_stride, addrs, ref_stride, sads);
+      unsigned int row_th = best_sad - row_min_mvcost;
+      if (use_thresh_sad) {
+        if (!thresh_sad_x4d(src_buf, src_stride, addrs, ref_stride, bw, eff_bh,
+                            is_skip, row_th, sads)) {
+          continue;
+        }
+      } else {
+        sdx4df(src_buf, src_stride, addrs, ref_stride, sads);
+      }
       for (int i = 0; i < 4; ++i) {
-        if (sads[i] < best_sad) {
+        if (sads[i] < row_th) {
           const FULLPEL_MV mv = { mv_row,
                                   (int16_t)(start_mv.col + c + i * step) };
-          update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
-                             /*raw_best_sad=*/NULL, best_mv, second_best_mv);
+          if (update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
+                                 /*raw_best_sad=*/NULL, best_mv,
+                                 second_best_mv)) {
+            // best_sad includes an MV cost of at least row_min_mvcost.
+            assert(best_sad >= row_min_mvcost);
+            row_th = best_sad - row_min_mvcost;
+          }
         }
       }
     }
+    if (best_sad <= row_min_mvcost) continue;
 
     assert(c > last_col || tail_count == 0);
     for (; c <= last_col; c += step) {
