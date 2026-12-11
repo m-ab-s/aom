@@ -905,6 +905,26 @@ static inline bool have_simd_sad_x4d_thresh(void) {
 #endif  // HAVE_AVX2
 }
 
+// Returns true if the thresholded 4-way compound SAD has a SIMD implementation
+// on this CPU: aom_masked_sad_x4d_thresh() if masked is true, otherwise
+// aom_sad_avg_x4d_thresh(). As with have_simd_sad_x4d_thresh(), only AVX2
+// versions exist, and the C versions are slower than the SIMD versions of the
+// single compound SADs (vfp->msdf and vfp->sdaf) they replace.
+static inline bool have_simd_comp_sad_x4d_thresh(bool masked) {
+#if HAVE_AVX2
+#if CONFIG_RUNTIME_CPU_DETECT
+  return masked ? aom_masked_sad_x4d_thresh != aom_masked_sad_x4d_thresh_c
+                : aom_sad_avg_x4d_thresh != aom_sad_avg_x4d_thresh_c;
+#else
+  (void)masked;
+  return true;
+#endif  // CONFIG_RUNTIME_CPU_DETECT
+#else
+  (void)masked;
+  return false;
+#endif  // HAVE_AVX2
+}
+
 // Returns true if aom_sad_x4d_thresh() can be used in place of
 // ms_params->sdx4df. It is only used if it has a SIMD implementation, and only
 // for low bit depth blocks that are large enough for the early exit to pay off.
@@ -1379,6 +1399,26 @@ static int fast_bigdia_search(const FULLPEL_MV start_mv,
                        do_init_search, cost_list, best_mv, best_mv_stats);
 }
 
+// Updates bestsad and best_site if the candidate at site, whose SAD is sad,
+// beats bestsad. Computes the MV cost with mvsad_err_cost_(), which handles
+// every MV cost type. best_mv is the current best MV.
+static inline void update_best_site(unsigned int sad, const FULLPEL_MV *best_mv,
+                                    const search_site *site,
+                                    const MV_COST_PARAMS *mv_cost_params,
+                                    unsigned int *bestsad,
+                                    const search_site **best_site) {
+  if (sad < *bestsad) {
+    const FULLPEL_MV this_mv = { best_mv->row + site->mv.row,
+                                 best_mv->col + site->mv.col };
+    const unsigned int thissad =
+        sad + mvsad_err_cost_(&this_mv, mv_cost_params);
+    if (thissad < *bestsad) {
+      *bestsad = thissad;
+      *best_site = site;
+    }
+  }
+}
+
 // Compound diamond search when second_pred is active.
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-slp-vectorize")))
@@ -1389,9 +1429,27 @@ static int diamond_search_sad_compound(
     FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
   const struct buf_2d *const src = ms_params->ms_buffers.src;
   const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const uint8_t *const src_buf = src->buf;
+  const int src_stride = src->stride;
   const int ref_stride = ref->stride;
   const MV_COST_PARAMS *mv_cost_params = &ms_params->mv_cost_params;
   const search_site_config *cfg = ms_params->search_sites;
+
+  const uint8_t *const second_pred = ms_params->ms_buffers.second_pred;
+  const uint8_t *const mask = ms_params->ms_buffers.mask;
+  const int mask_stride = ms_params->ms_buffers.mask_stride;
+  const int inv_mask = ms_params->ms_buffers.inv_mask;
+  // The 4-way compound SAD kernels are low bit depth only, and are only used
+  // if they have a SIMD implementation. Compound SAD never uses skip SAD (see
+  // get_mvpred_compound_sad()), so they use the full block height.
+  const bool use_sad_x4d =
+      !ms_params->is_hbd && have_simd_comp_sad_x4d_thresh(mask != NULL);
+  const int bw = block_size_wide[ms_params->bsize];
+  const int bh = block_size_high[ms_params->bsize];
+
+  // Every candidate costs at least min_mvcost, so a candidate can only beat
+  // bestsad if its SAD is below bestsad - min_mvcost.
+  const unsigned int min_mvcost = min_global_mvsad_cost(mv_cost_params);
 
   int is_off_center = 0;
   int num_center_steps = 0;
@@ -1404,34 +1462,76 @@ static int diamond_search_sad_compound(
   for (int step = tot_steps - 1; step >= 0; --step) {
     const search_site *site = cfg->site[step];
     const int num_searches = cfg->searches_per_step[step];
-    int best_site = 0;
+    const search_site *best_site = NULL;
 
-    for (int idx = 1; idx <= num_searches; idx++) {
-      const FULLPEL_MV this_mv = { cur_best_mv.row + site[idx].mv.row,
-                                   cur_best_mv.col + site[idx].mv.col };
-      if (av1_is_fullmv_in_range(&ms_params->mv_limits, this_mv)) {
-        const uint8_t *const check_here = site[idx].offset + best_address;
-        unsigned int thissad =
-            get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
-        if (thissad < bestsad) {
-          thissad += mvsad_err_cost_(&this_mv, mv_cost_params);
+    // Use the 4-way kernels if all the sites of this step are inside the MV
+    // limits.
+    const bool all_in =
+        use_sad_x4d &&
+        ((cur_best_mv.row + site[1].mv.row >= ms_params->mv_limits.row_min) &
+         (cur_best_mv.row + site[2].mv.row <= ms_params->mv_limits.row_max) &
+         (cur_best_mv.col + site[3].mv.col >= ms_params->mv_limits.col_min) &
+         (cur_best_mv.col + site[4].mv.col <= ms_params->mv_limits.col_max));
+
+    if (all_in) {
+      for (int idx = 1; idx <= num_searches; idx += 4) {
+        // Skip the batch early if no SAD can beat bestsad.
+        const unsigned int th =
+            (bestsad > min_mvcost) ? (bestsad - min_mvcost) : 0u;
+        const uint8_t *const block_offset[4] = {
+          site[idx + 0].offset + best_address,
+          site[idx + 1].offset + best_address,
+          site[idx + 2].offset + best_address,
+          site[idx + 3].offset + best_address,
+        };
+        unsigned int sads[4];
+        const bool below =
+            (mask ? aom_masked_sad_x4d_thresh(src_buf, src_stride, block_offset,
+                                              ref_stride, second_pred, mask,
+                                              mask_stride, inv_mask, bw, bh, th,
+                                              sads)
+                  : aom_sad_avg_x4d_thresh(src_buf, src_stride, block_offset,
+                                           ref_stride, second_pred, bw, bh, th,
+                                           sads)) != 0;
+        if (!below) continue;
+
+        // bestsad has not changed since th was computed, so th is also the
+        // bound below which a candidate can beat bestsad.
+        for (int k = 0; k < 4; ++k) {
+          if (sads[k] < th) {
+            update_best_site(sads[k], &cur_best_mv, &site[idx + k],
+                             mv_cost_params, &bestsad, &best_site);
+          }
+        }
+      }
+    } else {
+      for (int idx = 1; idx <= num_searches; idx++) {
+        const FULLPEL_MV this_mv = { cur_best_mv.row + site[idx].mv.row,
+                                     cur_best_mv.col + site[idx].mv.col };
+        if (av1_is_fullmv_in_range(&ms_params->mv_limits, this_mv)) {
+          const uint8_t *const check_here = site[idx].offset + best_address;
+          unsigned int thissad =
+              get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
           if (thissad < bestsad) {
-            bestsad = thissad;
-            best_site = idx;
+            thissad += mvsad_err_cost_(&this_mv, mv_cost_params);
+            if (thissad < bestsad) {
+              bestsad = thissad;
+              best_site = &site[idx];
+            }
           }
         }
       }
     }
 
-    if (best_site != 0) {
+    if (best_site != NULL) {
       tmp_second_best_mv = cur_best_mv;
-      cur_best_mv.row += site[best_site].mv.row;
-      cur_best_mv.col += site[best_site].mv.col;
-      best_address += site[best_site].offset;
+      cur_best_mv.row += best_site->mv.row;
+      cur_best_mv.col += best_site->mv.col;
+      best_address += best_site->offset;
       is_off_center = 1;
     }
     if (is_off_center == 0) num_center_steps++;
-    if (best_site == 0 && step > 2) {
+    if (best_site == NULL && step > 2) {
       int next_step_size = cfg->radius[step - 1];
       while (next_step_size == cfg->radius[step] && step > 2) {
         num_center_steps++;
