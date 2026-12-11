@@ -1370,3 +1370,211 @@ void aom_highbd_blend_a64_d16_mask_avx2(
   }
 }
 #endif  // CONFIG_AV1_HIGHBITDEPTH
+
+// Blends 32 pixels: ROUND_POWER_OF_TWO(m * s0 + (64 - m) * s1, 6).
+// ml / mh hold the interleaved (m, 64 - m) byte pairs for the low / high
+// 8 pixels of each 128-bit lane. The weighted sum is at most 64 * 255, so
+// _mm256_maddubs_epi16 cannot saturate, and _mm256_mulhrs_epi16 with
+// 1 << (15 - AOM_BLEND_A64_ROUND_BITS) is an exact rounding shift.
+static AOM_FORCE_INLINE __m256i blend_a64_u8x32_avx2(const __m256i s0,
+                                                     const __m256i s1,
+                                                     const __m256i ml,
+                                                     const __m256i mh,
+                                                     const __m256i rscale) {
+  const __m256i rl = _mm256_mulhrs_epi16(
+      _mm256_maddubs_epi16(_mm256_unpacklo_epi8(s0, s1), ml), rscale);
+  const __m256i rh = _mm256_mulhrs_epi16(
+      _mm256_maddubs_epi16(_mm256_unpackhi_epi8(s0, s1), mh), rscale);
+  return _mm256_packus_epi16(rl, rh);
+}
+
+// 128-bit version of blend_a64_u8x32_avx2().
+static AOM_FORCE_INLINE __m128i blend_a64_u8x16(const __m128i s0,
+                                                const __m128i s1,
+                                                const __m128i ml,
+                                                const __m128i mh,
+                                                const __m128i rscale) {
+  const __m128i rl = _mm_mulhrs_epi16(
+      _mm_maddubs_epi16(_mm_unpacklo_epi8(s0, s1), ml), rscale);
+  const __m128i rh = _mm_mulhrs_epi16(
+      _mm_maddubs_epi16(_mm_unpackhi_epi8(s0, s1), mh), rscale);
+  return _mm_packus_epi16(rl, rh);
+}
+
+// Packs the (m, 64 - m) byte pair into one 16-bit value.
+static AOM_FORCE_INLINE int16_t blend_a64_weight_pair(int m) {
+  return (int16_t)(m | ((AOM_BLEND_A64_MAX_ALPHA - m) << 8));
+}
+
+void aom_blend_a64_hmask_avx2(uint8_t *dst, uint32_t dst_stride,
+                              const uint8_t *src0, uint32_t src0_stride,
+                              const uint8_t *src1, uint32_t src1_stride,
+                              const uint8_t *mask, int w, int h) {
+  assert(IMPLIES(src0 == dst, src0_stride == dst_stride));
+  assert(IMPLIES(src1 == dst, src1_stride == dst_stride));
+  assert(h >= 1 && w >= 1);
+  assert(IS_POWER_OF_TWO(h) && IS_POWER_OF_TWO(w));
+
+  if (w < 8) {
+    aom_blend_a64_hmask_sse4_1(dst, dst_stride, src0, src0_stride, src1,
+                               src1_stride, mask, w, h);
+    return;
+  }
+
+  const __m256i c64 = _mm256_set1_epi8(AOM_BLEND_A64_MAX_ALPHA);
+  const __m256i rscale =
+      _mm256_set1_epi16(1 << (15 - AOM_BLEND_A64_ROUND_BITS));
+  const __m128i rscale_128 = _mm256_castsi256_si128(rscale);
+
+  if (w >= 32) {
+    // Column-major so the mask weights are built once per 32 columns.
+    for (int x = 0; x < w; x += 32) {
+      const __m256i m = _mm256_loadu_si256((const __m256i *)(mask + x));
+      const __m256i im = _mm256_sub_epi8(c64, m);
+      const __m256i ml = _mm256_unpacklo_epi8(m, im);
+      const __m256i mh = _mm256_unpackhi_epi8(m, im);
+      const uint8_t *s0 = src0 + x;
+      const uint8_t *s1 = src1 + x;
+      uint8_t *d = dst + x;
+      for (int y = 0; y < h; ++y) {
+        const __m256i a = _mm256_loadu_si256((const __m256i *)s0);
+        const __m256i b = _mm256_loadu_si256((const __m256i *)s1);
+        _mm256_storeu_si256((__m256i *)d,
+                            blend_a64_u8x32_avx2(a, b, ml, mh, rscale));
+        s0 += src0_stride;
+        s1 += src1_stride;
+        d += dst_stride;
+      }
+    }
+    return;
+  }
+
+  if (w == 16) {
+    // Two rows per 256-bit vector.
+    const __m128i m16 = _mm_loadu_si128((const __m128i *)mask);
+    const __m256i m = yy_set_m128i(m16, m16);
+    const __m256i im = _mm256_sub_epi8(c64, m);
+    const __m256i ml = _mm256_unpacklo_epi8(m, im);
+    const __m256i mh = _mm256_unpackhi_epi8(m, im);
+    int y = 0;
+    for (; y + 2 <= h; y += 2) {
+      const __m256i a = yy_loadu2_128(src0 + src0_stride, src0);
+      const __m256i b = yy_loadu2_128(src1 + src1_stride, src1);
+      yy_storeu2_128(dst + dst_stride, dst,
+                     blend_a64_u8x32_avx2(a, b, ml, mh, rscale));
+      src0 += 2 * src0_stride;
+      src1 += 2 * src1_stride;
+      dst += 2 * dst_stride;
+    }
+    if (y < h) {
+      const __m128i a = xx_loadu_128(src0);
+      const __m128i b = xx_loadu_128(src1);
+      xx_storeu_128(dst,
+                    blend_a64_u8x16(a, b, _mm256_castsi256_si128(ml),
+                                    _mm256_castsi256_si128(mh), rscale_128));
+    }
+    return;
+  }
+
+  // w == 8: two rows per 128-bit vector.
+  const __m128i m8 = xx_loadl_64(mask);
+  const __m128i im8 = _mm_sub_epi8(_mm256_castsi256_si128(c64), m8);
+  const __m128i mw = _mm_unpacklo_epi8(m8, im8);
+  int y = 0;
+  for (; y + 2 <= h; y += 2) {
+    const __m128i a = xx_loadu_2x64(src0 + src0_stride, src0);
+    const __m128i b = xx_loadu_2x64(src1 + src1_stride, src1);
+    const __m128i r = blend_a64_u8x16(a, b, mw, mw, rscale_128);
+    xx_storel_64(dst, r);
+    xx_storel_64(dst + dst_stride, _mm_srli_si128(r, 8));
+    src0 += 2 * src0_stride;
+    src1 += 2 * src1_stride;
+    dst += 2 * dst_stride;
+  }
+  if (y < h) {
+    const __m128i a = xx_loadl_64(src0);
+    const __m128i b = xx_loadl_64(src1);
+    xx_storel_64(dst, blend_a64_u8x16(a, b, mw, mw, rscale_128));
+  }
+}
+
+void aom_blend_a64_vmask_avx2(uint8_t *dst, uint32_t dst_stride,
+                              const uint8_t *src0, uint32_t src0_stride,
+                              const uint8_t *src1, uint32_t src1_stride,
+                              const uint8_t *mask, int w, int h) {
+  assert(IMPLIES(src0 == dst, src0_stride == dst_stride));
+  assert(IMPLIES(src1 == dst, src1_stride == dst_stride));
+  assert(h >= 1 && w >= 1);
+  assert(IS_POWER_OF_TWO(h) && IS_POWER_OF_TWO(w));
+
+  if (w < 8) {
+    aom_blend_a64_vmask_sse4_1(dst, dst_stride, src0, src0_stride, src1,
+                               src1_stride, mask, w, h);
+    return;
+  }
+
+  const __m256i rscale =
+      _mm256_set1_epi16(1 << (15 - AOM_BLEND_A64_ROUND_BITS));
+  const __m128i rscale_128 = _mm256_castsi256_si128(rscale);
+
+  if (w >= 32) {
+    for (int y = 0; y < h; ++y) {
+      const __m256i mw = _mm256_set1_epi16(blend_a64_weight_pair(mask[y]));
+      for (int x = 0; x < w; x += 32) {
+        const __m256i a = _mm256_loadu_si256((const __m256i *)(src0 + x));
+        const __m256i b = _mm256_loadu_si256((const __m256i *)(src1 + x));
+        _mm256_storeu_si256((__m256i *)(dst + x),
+                            blend_a64_u8x32_avx2(a, b, mw, mw, rscale));
+      }
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+    return;
+  }
+
+  if (w == 16) {
+    // Two rows per 256-bit vector.
+    int y = 0;
+    for (; y + 2 <= h; y += 2) {
+      const __m256i mw =
+          yy_set_m128i(_mm_set1_epi16(blend_a64_weight_pair(mask[y + 1])),
+                       _mm_set1_epi16(blend_a64_weight_pair(mask[y])));
+      const __m256i a = yy_loadu2_128(src0 + src0_stride, src0);
+      const __m256i b = yy_loadu2_128(src1 + src1_stride, src1);
+      yy_storeu2_128(dst + dst_stride, dst,
+                     blend_a64_u8x32_avx2(a, b, mw, mw, rscale));
+      src0 += 2 * src0_stride;
+      src1 += 2 * src1_stride;
+      dst += 2 * dst_stride;
+    }
+    if (y < h) {
+      const __m128i mw = _mm_set1_epi16(blend_a64_weight_pair(mask[y]));
+      const __m128i a = xx_loadu_128(src0);
+      const __m128i b = xx_loadu_128(src1);
+      xx_storeu_128(dst, blend_a64_u8x16(a, b, mw, mw, rscale_128));
+    }
+    return;
+  }
+
+  // w == 8: two rows per 128-bit vector.
+  int y = 0;
+  for (; y + 2 <= h; y += 2) {
+    const __m128i ml = _mm_set1_epi16(blend_a64_weight_pair(mask[y]));
+    const __m128i mh = _mm_set1_epi16(blend_a64_weight_pair(mask[y + 1]));
+    const __m128i a = xx_loadu_2x64(src0 + src0_stride, src0);
+    const __m128i b = xx_loadu_2x64(src1 + src1_stride, src1);
+    const __m128i r = blend_a64_u8x16(a, b, ml, mh, rscale_128);
+    xx_storel_64(dst, r);
+    xx_storel_64(dst + dst_stride, _mm_srli_si128(r, 8));
+    src0 += 2 * src0_stride;
+    src1 += 2 * src1_stride;
+    dst += 2 * dst_stride;
+  }
+  if (y < h) {
+    const __m128i mw = _mm_set1_epi16(blend_a64_weight_pair(mask[y]));
+    const __m128i a = xx_loadl_64(src0);
+    const __m128i b = xx_loadl_64(src1);
+    xx_storel_64(dst, blend_a64_u8x16(a, b, mw, mw, rscale_128));
+  }
+}
