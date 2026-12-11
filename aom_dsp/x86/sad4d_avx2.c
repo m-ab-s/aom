@@ -23,21 +23,21 @@ static AOM_FORCE_INLINE void aggregate_and_store_sum(uint32_t res[4],
   // In sum_ref-i the result is saved in the first 4 bytes and the other 4
   // bytes are zeroed.
   // merge sum_ref0 and sum_ref1 also sum_ref2 and sum_ref3
-  // 0, 0, 1, 1
-  __m256i sum_ref01 = _mm256_castps_si256(_mm256_shuffle_ps(
-      _mm256_castsi256_ps(*sum_ref0), _mm256_castsi256_ps(*sum_ref1),
-      _MM_SHUFFLE(2, 0, 2, 0)));
-  // 2, 2, 3, 3
-  __m256i sum_ref23 = _mm256_castps_si256(_mm256_shuffle_ps(
-      _mm256_castsi256_ps(*sum_ref2), _mm256_castsi256_ps(*sum_ref3),
-      _MM_SHUFFLE(2, 0, 2, 0)));
-
-  // sum adjacent 32 bit integers
-  __m256i sum_ref0123 = _mm256_hadd_epi32(sum_ref01, sum_ref23);
+  // 0, 1, 0, 1 and 2, 3, 2, 3 in each 128-bit lane
+  const __m256i s01 =
+      _mm256_or_si256(*sum_ref0, _mm256_slli_epi64(*sum_ref1, 32));
+  const __m256i s23 =
+      _mm256_or_si256(*sum_ref2, _mm256_slli_epi64(*sum_ref3, 32));
+  // sum the two 64-bit halves of each 128-bit lane: 0, 1 in the low half of
+  // t01 and 2, 3 in the high half of t23
+  const __m256i t01 = _mm256_add_epi32(s01, _mm256_srli_si256(s01, 8));
+  const __m256i t23 = _mm256_add_epi32(s23, _mm256_slli_si256(s23, 8));
+  // 0, 1, 2, 3
+  const __m256i all = _mm256_blend_epi32(t01, t23, 0xcc);
 
   // add the low 128 bit to the high 128 bit
-  __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(sum_ref0123),
-                              _mm256_extractf128_si256(sum_ref0123, 1));
+  const __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(all),
+                                    _mm256_extracti128_si256(all, 1));
 
   _mm_storeu_si128((__m128i *)(res), sum);
 }
