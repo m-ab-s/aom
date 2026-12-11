@@ -12,9 +12,17 @@
 #ifndef AOM_AV1_COMMON_WARP_PLANE_HWY_H_
 #define AOM_AV1_COMMON_WARP_PLANE_HWY_H_
 
+#include <cstdint>
+
 #include "av1/common/warped_motion.h"
 #include "config/av1_rtcd.h"
 #include "hwy/highway.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define AOM_WARP_HOT __attribute__((hot))
+#else
+#define AOM_WARP_HOT
+#endif
 
 HWY_BEFORE_NAMESPACE();
 
@@ -26,7 +34,6 @@ namespace hn = hwy::HWY_NAMESPACE;
 constexpr hn::ScalableTag<uint8_t> uint8xN_tag;
 constexpr hn::ScalableTag<uint16_t> uint16xN_tag;
 
-constexpr hn::ScalableTag<int8_t> coeff_tag;
 constexpr hn::ScalableTag<int16_t> int16xN_tag;
 constexpr hn::ScalableTag<int32_t> int32xN_tag;
 constexpr hn::ScalableTag<int64_t> int64xN_tag;
@@ -67,7 +74,6 @@ HWY_ATTR HWY_INLINE hn::Vec<decltype(uint8xN_tag)> GetShuffle3() {
   );
 }
 
-using IVec8 = hn::Vec<decltype(coeff_tag)>;
 using IVec16 = hn::Vec<decltype(int16xN_tag)>;
 using IVec32 = hn::Vec<decltype(int32xN_tag)>;
 using IVec8x16 = hn::Vec<decltype(int8x16_tag)>;
@@ -227,86 +233,6 @@ HWY_ATTR HWY_INLINE void PrepareHorizontalFilterCoefficients(
 }
 
 template <typename D>
-HWY_ATTR HWY_INLINE void PrepareHorizontalFilterCoefficientsBeta0(
-    D int16_tag, int alpha, int beta, int sx,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff0,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff1,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff2,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff3) {
-  (void)int16_tag;
-  (void)beta;
-  const auto tmp_0 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 0 * alpha));
-  const auto tmp_1 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 1 * alpha));
-  const auto tmp_2 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 2 * alpha));
-  const auto tmp_3 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 3 * alpha));
-  const auto tmp_4 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 4 * alpha));
-  const auto tmp_5 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 5 * alpha));
-  const auto tmp_6 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 6 * alpha));
-  const auto tmp_7 =
-      hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 7 * alpha));
-
-  const auto tmp_02 = hn::ZipLower(int32x4_tag, tmp_0, tmp_2);
-  const auto tmp_13 = hn::ZipLower(int32x4_tag, tmp_1, tmp_3);
-  const auto tmp_46 = hn::ZipLower(int32x4_tag, tmp_4, tmp_6);
-  const auto tmp_57 = hn::ZipLower(int32x4_tag, tmp_5, tmp_7);
-
-  constexpr auto int8_tag = hn::Repartition<int8_t, D>();
-  constexpr auto int32_tag = hn::Repartition<int32_t, D>();
-  constexpr auto int64_tag = hn::Repartition<int64_t, D>();
-
-  const auto broadcast_12 =
-      hn::BroadcastBlock<0>(hn::ResizeBitCast(int32_tag, tmp_02));
-  const auto broadcast_13 =
-      hn::BroadcastBlock<0>(hn::ResizeBitCast(int32_tag, tmp_13));
-  const auto broadcast_14 =
-      hn::BroadcastBlock<0>(hn::ResizeBitCast(int32_tag, tmp_46));
-  const auto broadcast_15 =
-      hn::BroadcastBlock<0>(hn::ResizeBitCast(int32_tag, tmp_57));
-
-  const auto res_0 = hn::ZipLower(int64_tag, broadcast_12, broadcast_14);
-  const auto res_1 = hn::ZipUpper(int64_tag, broadcast_12, broadcast_14);
-  const auto res_2 = hn::ZipLower(int64_tag, broadcast_13, broadcast_15);
-  const auto res_3 = hn::ZipUpper(int64_tag, broadcast_13, broadcast_15);
-
-  coeff0 = hn::BitCast(int8_tag, hn::InterleaveLower(int64_tag, res_0, res_2));
-  coeff1 = hn::BitCast(int8_tag, hn::InterleaveUpper(int64_tag, res_0, res_2));
-  coeff2 = hn::BitCast(int8_tag, hn::InterleaveLower(int64_tag, res_1, res_3));
-  coeff3 = hn::BitCast(int8_tag, hn::InterleaveUpper(int64_tag, res_1, res_3));
-}
-
-template <typename D>
-HWY_ATTR HWY_INLINE void PrepareHorizontalFilterCoefficientsAlpha0(
-    D int16_tag, int alpha, int beta, int sx,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff0,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff1,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff2,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff3) {
-  (void)alpha;
-  constexpr auto int8_tag = hn::Repartition<int8_t, D>();
-  auto tmp_0 = LoadAV1Filter8BitLower(int8_tag, sx);
-  if constexpr (int16_tag.MaxBlocks() >= 2) {
-    tmp_0 = LoadAV1Filter8BitUpper<1>(int8_tag, sx + beta, tmp_0);
-  }
-  if constexpr (int16_tag.MaxBlocks() >= 3) {
-    tmp_0 = LoadAV1Filter8BitUpper<2>(int8_tag, sx + beta * 2, tmp_0);
-    tmp_0 = LoadAV1Filter8BitUpper<3>(int8_tag, sx + beta * 3, tmp_0);
-  }
-  const auto res_0 = hn::BitCast(int16_tag, tmp_0);
-
-  coeff0 = hn::BitCast(int8_tag, hn::Broadcast<0>(res_0));
-  coeff1 = hn::BitCast(int8_tag, hn::Broadcast<1>(res_0));
-  coeff2 = hn::BitCast(int8_tag, hn::Broadcast<2>(res_0));
-  coeff3 = hn::BitCast(int8_tag, hn::Broadcast<3>(res_0));
-}
-
-template <typename D>
 HWY_ATTR HWY_INLINE void HorizontalFilter(D tag, const hn::VFromD<D> &src,
                                           int16_t *HWY_RESTRICT horz_out,
                                           int sx, int alpha, int beta, int row,
@@ -416,213 +342,6 @@ HWY_ATTR HWY_INLINE hn::VFromD<D> LoadRowsInterior(
   return src;
 }
 
-enum class HorizontalFilterCoeffs {
-  kAlpha0,
-  kBeta0,
-  kDefault,
-};
-
-template <bool IsLast, HorizontalFilterCoeffs Filter, typename D>
-HWY_ATTR HWY_INLINE void WarpHorizontalPrepareCoeffs(
-    int alpha, int beta, int sx, hn::VFromD<hn::Repartition<int8_t, D>> &coeff0,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff1,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff2,
-    hn::VFromD<hn::Repartition<int8_t, D>> &coeff3) {
-  constexpr D int16_tag;
-  if constexpr (Filter == HorizontalFilterCoeffs::kAlpha0) {
-    PrepareHorizontalFilterCoefficientsAlpha0(int16_tag, alpha, beta, sx,
-                                              coeff0, coeff1, coeff2, coeff3);
-  } else if constexpr (Filter == HorizontalFilterCoeffs::kBeta0) {
-    PrepareHorizontalFilterCoefficientsBeta0(int16_tag, alpha, beta, sx, coeff0,
-                                             coeff1, coeff2, coeff3);
-  } else {
-    static_assert(Filter == HorizontalFilterCoeffs::kDefault,
-                  "Unhandled HorizontalFilterCoeffs value");
-    if constexpr (IsLast) {
-      PrepareLastHorizontalFilterCoefficients(int16_tag, alpha, beta, sx,
-                                              coeff0, coeff1, coeff2, coeff3);
-    } else {
-      PrepareHorizontalFilterCoefficients(int16_tag, alpha, beta, sx, coeff0,
-                                          coeff1, coeff2, coeff3);
-    }
-  }
-}
-
-template <bool InnerCoeffUpdate, bool IsLast, HorizontalFilterCoeffs Filter,
-          typename D>
-HWY_ATTR HWY_INLINE int WarpHorizontalFilterLoop(
-    D tag, const uint8_t *HWY_RESTRICT ref, int16_t *HWY_RESTRICT horz_out,
-    int stride, int32_t ix4, int32_t iy4, int32_t sx4, int alpha, int beta,
-    int p_height, int height, int i, const IVec16 &round_const,
-    int reduce_bits_horiz, int k, const IVec8 &outer_coeff0,
-    const IVec8 &outer_coeff1, const IVec8 &outer_coeff2,
-    const IVec8 &outer_coeff3) {
-  using D16 = hn::Repartition<int16_t, D>;
-  constexpr int kNumRows = tag.MaxBlocks();
-  constexpr hn::Repartition<int8_t, D> int8_tag;
-  for (; k < AOMMIN(8, p_height - i) - kNumRows; k += kNumRows) {
-    const auto src =
-        LoadRowsClamped(tag, ref + ix4 - 7, stride, iy4 + k, height);
-    hn::VFromD<decltype(int8_tag)> coeff0, coeff1, coeff2, coeff3;
-    if constexpr (InnerCoeffUpdate) {
-      int sx = sx4 + beta * (k + 4);
-      WarpHorizontalPrepareCoeffs<IsLast, Filter, D16>(alpha, beta, sx, coeff0,
-                                                       coeff1, coeff2, coeff3);
-    } else {
-      // The outer coeffs are prepared at the maximum vector width; keep the
-      // lower lanes for the (possibly narrower) width being filtered now.
-      coeff0 = hn::ResizeBitCast(int8_tag, outer_coeff0);
-      coeff1 = hn::ResizeBitCast(int8_tag, outer_coeff1);
-      coeff2 = hn::ResizeBitCast(int8_tag, outer_coeff2);
-      coeff3 = hn::ResizeBitCast(int8_tag, outer_coeff3);
-    }
-    FilterPixelsHorizontal(tag, src, horz_out, coeff0, coeff1, coeff2, coeff3,
-                           round_const, reduce_bits_horiz, k + 7);
-  }
-  return k;
-}
-
-template <bool InnerCoeffUpdate, bool IsLast, HorizontalFilterCoeffs Filter,
-          typename D>
-HWY_ATTR HWY_INLINE int WarpHorizontalFilterLoopInterior(
-    D tag, const uint8_t *HWY_RESTRICT base_ptr, int16_t *HWY_RESTRICT horz_out,
-    int stride, int stride2, int stride3, int32_t sx4, int alpha, int beta,
-    int p_height, int i, const IVec16 &round_const, int reduce_bits_horiz,
-    int k, const IVec8 &outer_coeff0, const IVec8 &outer_coeff1,
-    const IVec8 &outer_coeff2, const IVec8 &outer_coeff3) {
-  using D16 = hn::Repartition<int16_t, D>;
-  constexpr int kNumRows = tag.MaxBlocks();
-  constexpr hn::Repartition<int8_t, D> int8_tag;
-  for (; k < AOMMIN(8, p_height - i) - kNumRows; k += kNumRows) {
-    const auto src = LoadRowsInterior(tag, base_ptr + (k + 7) * stride, stride,
-                                      stride2, stride3);
-    hn::VFromD<decltype(int8_tag)> coeff0, coeff1, coeff2, coeff3;
-    if constexpr (InnerCoeffUpdate) {
-      int sx = sx4 + beta * (k + 4);
-      WarpHorizontalPrepareCoeffs<IsLast, Filter, D16>(alpha, beta, sx, coeff0,
-                                                       coeff1, coeff2, coeff3);
-    } else {
-      // The outer coeffs are prepared at the maximum vector width; keep the
-      // lower lanes for the (possibly narrower) width being filtered now.
-      coeff0 = hn::ResizeBitCast(int8_tag, outer_coeff0);
-      coeff1 = hn::ResizeBitCast(int8_tag, outer_coeff1);
-      coeff2 = hn::ResizeBitCast(int8_tag, outer_coeff2);
-      coeff3 = hn::ResizeBitCast(int8_tag, outer_coeff3);
-    }
-    FilterPixelsHorizontal(tag, src, horz_out, coeff0, coeff1, coeff2, coeff3,
-                           round_const, reduce_bits_horiz, k + 7);
-  }
-  return k;
-}
-
-template <bool InnerCoeffUpdate, HorizontalFilterCoeffs Filter>
-HWY_ATTR inline void WarpHorizontalFilterTemplate(
-    const uint8_t *HWY_RESTRICT ref, int16_t *HWY_RESTRICT horz_out, int stride,
-    int32_t ix4, int32_t iy4, int32_t sx4, int alpha, int beta, int p_height,
-    int height, int i, const IVec16 round_const, const int reduce_bits_horiz) {
-  int k = -7, iy;
-  IVec8 coeff0 = hn::Undefined(coeff_tag);
-  IVec8 coeff1 = hn::Undefined(coeff_tag);
-  IVec8 coeff2 = hn::Undefined(coeff_tag);
-  IVec8 coeff3 = hn::Undefined(coeff_tag);
-  if constexpr (!InnerCoeffUpdate) {
-    WarpHorizontalPrepareCoeffs<false, Filter, decltype(int16xN_tag)>(
-        alpha, beta, sx4, coeff0, coeff1, coeff2, coeff3);
-  }
-  if constexpr (uint8xN_tag.MaxBlocks() >= 3) {
-    k = WarpHorizontalFilterLoop<InnerCoeffUpdate, false, Filter>(
-        uint8xN_tag, ref, horz_out, stride, ix4, iy4, sx4, alpha, beta,
-        p_height, height, i, round_const, reduce_bits_horiz, k, coeff0, coeff1,
-        coeff2, coeff3);
-  }
-  if constexpr (uint8xN_tag.MaxBlocks() >= 2) {
-    k = WarpHorizontalFilterLoop<InnerCoeffUpdate, false, Filter>(
-        uint8x32_tag, ref, horz_out, stride, ix4, iy4, sx4, alpha, beta,
-        p_height, height, i, round_const, reduce_bits_horiz, k, coeff0, coeff1,
-        coeff2, coeff3);
-  }
-  if constexpr (uint8xN_tag.MaxBlocks() == 1) {
-    k = WarpHorizontalFilterLoop<InnerCoeffUpdate, true, Filter>(
-        uint8x16_tag, ref, horz_out, stride, ix4, iy4, sx4, alpha, beta,
-        p_height, height, i, round_const, reduce_bits_horiz, k, coeff0, coeff1,
-        coeff2, coeff3);
-  }
-  iy = iy4 + k;
-  iy = clamp(iy, 0, height - 1);
-  const auto src = hn::LoadU(uint8x16_tag, ref + iy * stride + ix4 - 7);
-  IVec8x16 tail_coeff0, tail_coeff1, tail_coeff2, tail_coeff3;
-  if constexpr (InnerCoeffUpdate) {
-    int sx = sx4 + beta * (k + 4);
-    WarpHorizontalPrepareCoeffs<true, Filter, decltype(int16x8_tag)>(
-        alpha, beta, sx, tail_coeff0, tail_coeff1, tail_coeff2, tail_coeff3);
-  } else {
-    // The outer coeffs are prepared at the maximum vector width; keep the
-    // lower lanes for the (possibly narrower) 128-bit tail.
-    tail_coeff0 = hn::ResizeBitCast(int8x16_tag, coeff0);
-    tail_coeff1 = hn::ResizeBitCast(int8x16_tag, coeff1);
-    tail_coeff2 = hn::ResizeBitCast(int8x16_tag, coeff2);
-    tail_coeff3 = hn::ResizeBitCast(int8x16_tag, coeff3);
-  }
-  FilterPixelsHorizontal(uint8x16_tag, src, horz_out, tail_coeff0, tail_coeff1,
-                         tail_coeff2, tail_coeff3, round_const,
-                         reduce_bits_horiz, k + 7);
-}
-
-template <bool InnerCoeffUpdate, HorizontalFilterCoeffs Filter>
-HWY_ATTR inline void WarpHorizontalFilterTemplateInterior(
-    const uint8_t *HWY_RESTRICT ref, int16_t *HWY_RESTRICT horz_out, int stride,
-    int32_t ix4, int32_t iy4, int32_t sx4, int alpha, int beta, int p_height,
-    int i, const IVec16 round_const, const int reduce_bits_horiz) {
-  const uint8_t *HWY_RESTRICT base_ptr = ref + (iy4 - 7) * stride + ix4 - 7;
-  const int stride2 = stride * 2;
-  const int stride3 = stride * 3;
-
-  int k = -7;
-  IVec8 coeff0 = hn::Undefined(coeff_tag);
-  IVec8 coeff1 = hn::Undefined(coeff_tag);
-  IVec8 coeff2 = hn::Undefined(coeff_tag);
-  IVec8 coeff3 = hn::Undefined(coeff_tag);
-  if constexpr (!InnerCoeffUpdate) {
-    WarpHorizontalPrepareCoeffs<false, Filter, decltype(int16xN_tag)>(
-        alpha, beta, sx4, coeff0, coeff1, coeff2, coeff3);
-  }
-  if constexpr (uint8xN_tag.MaxBlocks() >= 3) {
-    k = WarpHorizontalFilterLoopInterior<InnerCoeffUpdate, false, Filter>(
-        uint8xN_tag, base_ptr, horz_out, stride, stride2, stride3, sx4, alpha,
-        beta, p_height, i, round_const, reduce_bits_horiz, k, coeff0, coeff1,
-        coeff2, coeff3);
-  }
-  if constexpr (uint8xN_tag.MaxBlocks() >= 2) {
-    k = WarpHorizontalFilterLoopInterior<InnerCoeffUpdate, false, Filter>(
-        uint8x32_tag, base_ptr, horz_out, stride, stride2, stride3, sx4, alpha,
-        beta, p_height, i, round_const, reduce_bits_horiz, k, coeff0, coeff1,
-        coeff2, coeff3);
-  }
-  if constexpr (uint8xN_tag.MaxBlocks() == 1) {
-    k = WarpHorizontalFilterLoopInterior<InnerCoeffUpdate, true, Filter>(
-        uint8x16_tag, base_ptr, horz_out, stride, stride2, stride3, sx4, alpha,
-        beta, p_height, i, round_const, reduce_bits_horiz, k, coeff0, coeff1,
-        coeff2, coeff3);
-  }
-  const auto src = hn::LoadU(uint8x16_tag, base_ptr + (k + 7) * stride);
-  IVec8x16 tail_coeff0, tail_coeff1, tail_coeff2, tail_coeff3;
-  if constexpr (InnerCoeffUpdate) {
-    int sx = sx4 + beta * (k + 4);
-    WarpHorizontalPrepareCoeffs<true, Filter, decltype(int16x8_tag)>(
-        alpha, beta, sx, tail_coeff0, tail_coeff1, tail_coeff2, tail_coeff3);
-  } else {
-    // The outer coeffs are prepared at the maximum vector width; keep the
-    // lower lanes for the (possibly narrower) 128-bit tail.
-    tail_coeff0 = hn::ResizeBitCast(int8x16_tag, coeff0);
-    tail_coeff1 = hn::ResizeBitCast(int8x16_tag, coeff1);
-    tail_coeff2 = hn::ResizeBitCast(int8x16_tag, coeff2);
-    tail_coeff3 = hn::ResizeBitCast(int8x16_tag, coeff3);
-  }
-  FilterPixelsHorizontal(uint8x16_tag, src, horz_out, tail_coeff0, tail_coeff1,
-                         tail_coeff2, tail_coeff3, round_const,
-                         reduce_bits_horiz, k + 7);
-}
-
 HWY_ATTR inline void UnpackWeightsAndSetRoundConst(
     ConvolveParams *HWY_RESTRICT conv_params, const int round_bits,
     const int offset_bits, IVec16 &HWY_RESTRICT res_sub_const,
@@ -637,243 +356,6 @@ HWY_ATTR inline void UnpackWeightsAndSetRoundConst(
   const auto wt0 = hn::Set(int16xN_tag, w0);
   const auto wt1 = hn::Set(int16xN_tag, w1);
   wt = hn::InterleaveLower(wt0, wt1);
-}
-
-HWY_ATTR HWY_INLINE IVec16 LoadAV1WarpedFilter(size_t offset) {
-  const WarpedFilterCoeff *HWY_RESTRICT warped_filter_ptr =
-      &av1_warped_filter[0][0];
-  return hn::LoadN(int16xN_tag,
-                   warped_filter_ptr + (offset >> WARPEDDIFF_PREC_BITS) * 8, 8);
-}
-
-HWY_ATTR HWY_INLINE IVec16 LoadAV1WarpedFilterLower(size_t offset) {
-  const WarpedFilterCoeff *HWY_RESTRICT warped_filter_ptr =
-      &av1_warped_filter[0][0];
-  return hn::ResizeBitCast(
-      int16xN_tag,
-      hn::Load(int16x8_tag,
-               warped_filter_ptr + (offset >> WARPEDDIFF_PREC_BITS) * 8));
-}
-
-template <int Block>
-HWY_ATTR HWY_INLINE IVec16 LoadAV1WarpedFilterUpper(size_t offset, IVec16 src) {
-  const WarpedFilterCoeff *HWY_RESTRICT warped_filter_ptr =
-      &av1_warped_filter[0][0];
-  return hn::InsertBlock<Block>(
-      src, hn::Load(int16x8_tag,
-                    warped_filter_ptr + (offset >> WARPEDDIFF_PREC_BITS) * 8));
-}
-
-HWY_ATTR HWY_INLINE void PrepareVerticalFilterCoeffs(
-    int gamma, int delta, int sy, IVec16 &coeff0, IVec16 &coeff1,
-    IVec16 &coeff2, IVec16 &coeff3, IVec16 &coeff4, IVec16 &coeff5,
-    IVec16 &coeff6, IVec16 &coeff7) {
-  auto filt_00 = LoadAV1WarpedFilterLower(sy + 0 * gamma);
-  auto filt_01 = LoadAV1WarpedFilterLower(sy + 2 * gamma);
-  auto filt_02 = LoadAV1WarpedFilterLower(sy + 4 * gamma);
-  auto filt_03 = LoadAV1WarpedFilterLower(sy + 6 * gamma);
-
-  if constexpr (int16xN_tag.MaxBlocks() >= 2) {
-    filt_00 = LoadAV1WarpedFilterUpper<1>(sy + delta + 0 * gamma, filt_00);
-    filt_01 = LoadAV1WarpedFilterUpper<1>(sy + delta + 2 * gamma, filt_01);
-    filt_02 = LoadAV1WarpedFilterUpper<1>(sy + delta + 4 * gamma, filt_02);
-    filt_03 = LoadAV1WarpedFilterUpper<1>(sy + delta + 6 * gamma, filt_03);
-  }
-
-  if constexpr (int16xN_tag.MaxBlocks() >= 3) {
-    filt_00 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 0 * gamma, filt_00);
-    filt_01 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 2 * gamma, filt_01);
-    filt_02 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 4 * gamma, filt_02);
-    filt_03 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 6 * gamma, filt_03);
-
-    filt_00 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 0 * gamma, filt_00);
-    filt_01 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 2 * gamma, filt_01);
-    filt_02 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 4 * gamma, filt_02);
-    filt_03 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 6 * gamma, filt_03);
-  }
-
-  auto filt_0 = hn::BitCast(int32xN_tag, filt_00);
-  auto filt_1 = hn::BitCast(int32xN_tag, filt_01);
-  auto filt_2 = hn::BitCast(int32xN_tag, filt_02);
-  auto filt_3 = hn::BitCast(int32xN_tag, filt_03);
-
-  auto res_0 = hn::ZipLower(int64xN_tag, filt_0, filt_1);
-  auto res_1 = hn::ZipLower(int64xN_tag, filt_2, filt_3);
-  auto res_2 = hn::ZipUpper(int64xN_tag, filt_0, filt_1);
-  auto res_3 = hn::ZipUpper(int64xN_tag, filt_2, filt_3);
-
-  coeff0 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_0, res_1));
-  coeff1 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_0, res_1));
-  coeff2 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_2, res_3));
-  coeff3 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_2, res_3));
-
-  filt_00 = LoadAV1WarpedFilterLower(sy + 1 * gamma);
-  filt_01 = LoadAV1WarpedFilterLower(sy + 3 * gamma);
-  filt_02 = LoadAV1WarpedFilterLower(sy + 5 * gamma);
-  filt_03 = LoadAV1WarpedFilterLower(sy + 7 * gamma);
-
-  if constexpr (int16xN_tag.MaxBlocks() >= 2) {
-    filt_00 = LoadAV1WarpedFilterUpper<1>(sy + delta + 1 * gamma, filt_00);
-    filt_01 = LoadAV1WarpedFilterUpper<1>(sy + delta + 3 * gamma, filt_01);
-    filt_02 = LoadAV1WarpedFilterUpper<1>(sy + delta + 5 * gamma, filt_02);
-    filt_03 = LoadAV1WarpedFilterUpper<1>(sy + delta + 7 * gamma, filt_03);
-  }
-
-  if constexpr (int16xN_tag.MaxBlocks() >= 3) {
-    filt_00 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 1 * gamma, filt_00);
-    filt_01 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 3 * gamma, filt_01);
-    filt_02 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 5 * gamma, filt_02);
-    filt_03 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta + 7 * gamma, filt_03);
-
-    filt_00 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 1 * gamma, filt_00);
-    filt_01 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 3 * gamma, filt_01);
-    filt_02 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 5 * gamma, filt_02);
-    filt_03 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta + 7 * gamma, filt_03);
-  }
-
-  filt_0 = hn::BitCast(int32xN_tag, filt_00);
-  filt_1 = hn::BitCast(int32xN_tag, filt_01);
-  filt_2 = hn::BitCast(int32xN_tag, filt_02);
-  filt_3 = hn::BitCast(int32xN_tag, filt_03);
-
-  res_0 = hn::ZipLower(int64xN_tag, filt_0, filt_1);
-  res_1 = hn::ZipLower(int64xN_tag, filt_2, filt_3);
-  res_2 = hn::ZipUpper(int64xN_tag, filt_0, filt_1);
-  res_3 = hn::ZipUpper(int64xN_tag, filt_2, filt_3);
-
-  coeff4 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_0, res_1));
-  coeff5 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_0, res_1));
-  coeff6 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_2, res_3));
-  coeff7 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_2, res_3));
-}
-
-HWY_ATTR HWY_INLINE void PrepareVerticalFilterCoeffsDelta0(
-    int gamma, int delta, int sy, IVec16 &coeff0, IVec16 &coeff1,
-    IVec16 &coeff2, IVec16 &coeff3, IVec16 &coeff4, IVec16 &coeff5,
-    IVec16 &coeff6, IVec16 &coeff7) {
-  (void)delta;
-  auto filt_00 = LoadAV1WarpedFilter(sy + 0 * gamma);
-  auto filt_01 = LoadAV1WarpedFilter(sy + 2 * gamma);
-  auto filt_02 = LoadAV1WarpedFilter(sy + 4 * gamma);
-  auto filt_03 = LoadAV1WarpedFilter(sy + 6 * gamma);
-
-  auto filt_10 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_00));
-  auto filt_11 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_01));
-  auto filt_12 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_02));
-  auto filt_13 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_03));
-
-  auto res_0 = hn::ZipLower(int64xN_tag, filt_10, filt_11);
-  auto res_1 = hn::ZipLower(int64xN_tag, filt_12, filt_13);
-  auto res_2 = hn::ZipUpper(int64xN_tag, filt_10, filt_11);
-  auto res_3 = hn::ZipUpper(int64xN_tag, filt_12, filt_13);
-
-  coeff0 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_0, res_1));
-  coeff1 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_0, res_1));
-  coeff2 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_2, res_3));
-  coeff3 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_2, res_3));
-
-  filt_00 = LoadAV1WarpedFilter(sy + 1 * gamma);
-  filt_01 = LoadAV1WarpedFilter(sy + 3 * gamma);
-  filt_02 = LoadAV1WarpedFilter(sy + 5 * gamma);
-  filt_03 = LoadAV1WarpedFilter(sy + 7 * gamma);
-
-  filt_10 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_00));
-  filt_11 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_01));
-  filt_12 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_02));
-  filt_13 = hn::BitCast(int32xN_tag, hn::BroadcastBlock<0>(filt_03));
-
-  res_0 = hn::ZipLower(int64xN_tag, filt_10, filt_11);
-  res_1 = hn::ZipLower(int64xN_tag, filt_12, filt_13);
-  res_2 = hn::ZipUpper(int64xN_tag, filt_10, filt_11);
-  res_3 = hn::ZipUpper(int64xN_tag, filt_12, filt_13);
-
-  coeff4 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_0, res_1));
-  coeff5 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_0, res_1));
-  coeff6 =
-      hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, res_2, res_3));
-  coeff7 =
-      hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, res_2, res_3));
-}
-
-HWY_ATTR HWY_INLINE void PrepareVerticalFilterCoeffsGamma0(
-    int gamma, int delta, int sy, IVec16 &coeff0, IVec16 &coeff1,
-    IVec16 &coeff2, IVec16 &coeff3, IVec16 &coeff4, IVec16 &coeff5,
-    IVec16 &coeff6, IVec16 &coeff7) {
-  (void)gamma;
-  auto filt_0 = LoadAV1WarpedFilterLower(sy);
-  if constexpr (int16xN_tag.MaxBlocks() >= 2) {
-    filt_0 = LoadAV1WarpedFilterUpper<1>(sy + delta, filt_0);
-  }
-  if constexpr (int16xN_tag.MaxBlocks() >= 3) {
-    filt_0 = LoadAV1WarpedFilterUpper<2>(sy + 2 * delta, filt_0);
-    filt_0 = LoadAV1WarpedFilterUpper<3>(sy + 3 * delta, filt_0);
-  }
-  auto res_0 = hn::BitCast(int32xN_tag, filt_0);
-
-  auto broadcast_0 = hn::BitCast(int16xN_tag, hn::Broadcast<0>(res_0));
-  auto broadcast_1 = hn::BitCast(int16xN_tag, hn::Broadcast<1>(res_0));
-  auto broadcast_2 = hn::BitCast(int16xN_tag, hn::Broadcast<2>(res_0));
-  auto broadcast_3 = hn::BitCast(int16xN_tag, hn::Broadcast<3>(res_0));
-
-  coeff0 = broadcast_0;
-  coeff1 = broadcast_1;
-  coeff2 = broadcast_2;
-  coeff3 = broadcast_3;
-  coeff4 = broadcast_0;
-  coeff5 = broadcast_1;
-  coeff6 = broadcast_2;
-  coeff7 = broadcast_3;
-}
-
-HWY_ATTR HWY_INLINE void FilterPixelsVertical(
-    const IVec16 &src_lo_0, const IVec16 &src_lo_1, const IVec16 &src_lo_2,
-    const IVec16 &src_lo_3, const IVec16 &src_hi_0, const IVec16 &src_hi_1,
-    const IVec16 &src_hi_2, const IVec16 &src_hi_3, const IVec16 &coeff0,
-    const IVec16 &coeff1, const IVec16 &coeff2, const IVec16 &coeff3,
-    const IVec16 &coeff4, const IVec16 &coeff5, const IVec16 &coeff6,
-    const IVec16 &coeff7, IVec32 &HWY_RESTRICT res_lo,
-    IVec32 &HWY_RESTRICT res_hi, const IVec32 &res_add_const) {
-  auto even_sum0 = res_add_const;
-  auto even_sum1 = hn::Zero(int32xN_tag);
-  even_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_lo_0, coeff0,
-                                            even_sum0, even_sum1);
-  even_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_lo_1, coeff1,
-                                            even_sum0, even_sum1);
-  even_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_lo_2, coeff2,
-                                            even_sum0, even_sum1);
-  even_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_lo_3, coeff3,
-                                            even_sum0, even_sum1);
-  auto res_even = hn::RearrangeToOddPlusEven(even_sum0, even_sum1);
-
-  auto odd_sum0 = res_add_const;
-  auto odd_sum1 = hn::Zero(int32xN_tag);
-  odd_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_hi_0, coeff4,
-                                           odd_sum0, odd_sum1);
-  odd_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_hi_1, coeff5,
-                                           odd_sum0, odd_sum1);
-  odd_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_hi_2, coeff6,
-                                           odd_sum0, odd_sum1);
-  odd_sum0 = hn::ReorderWidenMulAccumulate(int32xN_tag, src_hi_3, coeff7,
-                                           odd_sum0, odd_sum1);
-  auto res_odd = hn::RearrangeToOddPlusEven(odd_sum0, odd_sum1);
-
-  // Rearrange pixels back into the order 0 ... 7
-  res_lo = hn::InterleaveLower(int32xN_tag, res_even, res_odd);
-  res_hi = hn::InterleaveUpper(int32xN_tag, res_even, res_odd);
 }
 
 template <typename DS, typename DR, typename A, typename B, typename C>
@@ -1072,233 +554,6 @@ HWY_ATTR HWY_INLINE void StoreVerticalFilterOutput(
   }
 }
 
-enum class VerticalFilterCoeffs { kGamma0, kDelta0, kDefault };
-
-template <VerticalFilterCoeffs Filter>
-HWY_ATTR HWY_INLINE void WarpVerticalPrepareCoeffs(
-    int gamma, int delta, int sy, IVec16 &coeff0, IVec16 &coeff1,
-    IVec16 &coeff2, IVec16 &coeff3, IVec16 &coeff4, IVec16 &coeff5,
-    IVec16 &coeff6, IVec16 &coeff7) {
-  if constexpr (Filter == VerticalFilterCoeffs::kGamma0) {
-    PrepareVerticalFilterCoeffsGamma0(gamma, delta, sy, coeff0, coeff1, coeff2,
-                                      coeff3, coeff4, coeff5, coeff6, coeff7);
-  } else if constexpr (Filter == VerticalFilterCoeffs::kDelta0) {
-    PrepareVerticalFilterCoeffsDelta0(gamma, delta, sy, coeff0, coeff1, coeff2,
-                                      coeff3, coeff4, coeff5, coeff6, coeff7);
-  } else {
-    PrepareVerticalFilterCoeffs(gamma, delta, sy, coeff0, coeff1, coeff2,
-                                coeff3, coeff4, coeff5, coeff6, coeff7);
-  }
-}
-
-template <bool InnerCoeffUpdate, VerticalFilterCoeffs Filter>
-HWY_ATTR inline void WarpVerticalFilterTemplate(
-    uint8_t *HWY_RESTRICT pred, int16_t *HWY_RESTRICT horz_out,
-    ConvolveParams *HWY_RESTRICT conv_params, int16_t gamma, int16_t delta,
-    int p_height, int p_stride, int p_width, int i, int j, int sy4,
-    const int reduce_bits_vert, const IVec32 res_add_const,
-    const int round_bits, const IVec16 res_sub_round_const, const IVec16 wt) {
-  IVec16 src_lo_0 = hn::Undefined(int16xN_tag);
-  IVec16 src_lo_1 = hn::Undefined(int16xN_tag);
-  IVec16 src_lo_2 = hn::Undefined(int16xN_tag);
-  IVec16 src_lo_3 = hn::Undefined(int16xN_tag);
-  IVec16 src_hi_0 = hn::Undefined(int16xN_tag);
-  IVec16 src_hi_1 = hn::Undefined(int16xN_tag);
-  IVec16 src_hi_2 = hn::Undefined(int16xN_tag);
-  IVec16 src_hi_3 = hn::Undefined(int16xN_tag);
-  if constexpr (int16xN_tag.MaxBlocks() >= 3) {
-    const auto horz_out_0 =
-        hn::Load(int16xN_tag, horz_out + 0 * hn::MaxLanes(int16x8_tag));
-    const auto horz_out_1 =
-        hn::LoadU(int16xN_tag, horz_out + 1 * hn::MaxLanes(int16x8_tag));
-    const auto horz_out_2 =
-        hn::LoadU(int16xN_tag, horz_out + 2 * hn::MaxLanes(int16x8_tag));
-    const auto horz_out_3 =
-        hn::LoadU(int16xN_tag, horz_out + 3 * hn::MaxLanes(int16x8_tag));
-    src_lo_0 = hn::InterleaveLower(int16xN_tag, horz_out_0, horz_out_1);
-    src_hi_0 = hn::InterleaveUpper(int16xN_tag, horz_out_0, horz_out_1);
-    src_lo_1 = hn::InterleaveLower(int16xN_tag, horz_out_2, horz_out_3);
-    src_hi_1 = hn::InterleaveUpper(int16xN_tag, horz_out_2, horz_out_3);
-  } else if constexpr (int16xN_tag.MaxBlocks() == 2) {
-    const auto horz_out_0 =
-        hn::Load(int16xN_tag, horz_out + 0 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_2 =
-        hn::Load(int16xN_tag, horz_out + 1 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_4 =
-        hn::Load(int16xN_tag, horz_out + 2 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_1 =
-        hn::LoadU(int16xN_tag, horz_out + 1 * hn::MaxLanes(int16x8_tag));
-    const auto horz_out_3 =
-        hn::LoadU(int16xN_tag, horz_out + 3 * hn::MaxLanes(int16x8_tag));
-    const auto horz_out_5 =
-        hn::LoadU(int16xN_tag, horz_out + 5 * hn::MaxLanes(int16x8_tag));
-    src_lo_0 = hn::InterleaveLower(int16xN_tag, horz_out_0, horz_out_1);
-    src_hi_0 = hn::InterleaveUpper(int16xN_tag, horz_out_0, horz_out_1);
-    src_lo_1 = hn::InterleaveLower(int16xN_tag, horz_out_2, horz_out_3);
-    src_hi_1 = hn::InterleaveUpper(int16xN_tag, horz_out_2, horz_out_3);
-    src_lo_2 = hn::InterleaveLower(int16xN_tag, horz_out_4, horz_out_5);
-    src_hi_2 = hn::InterleaveUpper(int16xN_tag, horz_out_4, horz_out_5);
-  } else {
-    const auto horz_out_0 =
-        hn::Load(int16xN_tag, horz_out + 0 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_1 =
-        hn::Load(int16xN_tag, horz_out + 1 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_2 =
-        hn::Load(int16xN_tag, horz_out + 2 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_3 =
-        hn::Load(int16xN_tag, horz_out + 3 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_4 =
-        hn::Load(int16xN_tag, horz_out + 4 * hn::MaxLanes(int16xN_tag));
-    const auto horz_out_5 =
-        hn::Load(int16xN_tag, horz_out + 5 * hn::MaxLanes(int16xN_tag));
-    src_lo_0 = hn::InterleaveLower(int16xN_tag, horz_out_0, horz_out_1);
-    src_hi_0 = hn::InterleaveUpper(int16xN_tag, horz_out_0, horz_out_1);
-    src_lo_1 = hn::InterleaveLower(int16xN_tag, horz_out_2, horz_out_3);
-    src_hi_1 = hn::InterleaveUpper(int16xN_tag, horz_out_2, horz_out_3);
-    src_lo_2 = hn::InterleaveLower(int16xN_tag, horz_out_4, horz_out_5);
-    src_hi_2 = hn::InterleaveUpper(int16xN_tag, horz_out_4, horz_out_5);
-  }
-
-  IVec16 coeff0 = hn::Undefined(int16xN_tag);
-  IVec16 coeff1 = hn::Undefined(int16xN_tag);
-  IVec16 coeff2 = hn::Undefined(int16xN_tag);
-  IVec16 coeff3 = hn::Undefined(int16xN_tag);
-  IVec16 coeff4 = hn::Undefined(int16xN_tag);
-  IVec16 coeff5 = hn::Undefined(int16xN_tag);
-  IVec16 coeff6 = hn::Undefined(int16xN_tag);
-  IVec16 coeff7 = hn::Undefined(int16xN_tag);
-  if constexpr (!InnerCoeffUpdate) {
-    WarpVerticalPrepareCoeffs<Filter>(gamma, delta, sy4, coeff0, coeff1, coeff2,
-                                      coeff3, coeff4, coeff5, coeff6, coeff7);
-  }
-
-  for (int k = -4; k < AOMMIN(4, p_height - i - 4);
-       k += static_cast<int>(int16xN_tag.MaxBlocks())) {
-    const int row = k + 4;
-    if constexpr (InnerCoeffUpdate) {
-      int sy = sy4 + delta * row;
-      WarpVerticalPrepareCoeffs<Filter>(gamma, delta, sy, coeff0, coeff1,
-                                        coeff2, coeff3, coeff4, coeff5, coeff6,
-                                        coeff7);
-    }
-
-    if constexpr (int16xN_tag.MaxBlocks() >= 3) {
-      const auto horz_out_4 = hn::Load(
-          int16xN_tag, horz_out + (row + 4) * hn::MaxLanes(int16x8_tag));
-      const auto horz_out_5 = hn::LoadU(
-          int16xN_tag, horz_out + (row + 5) * hn::MaxLanes(int16x8_tag));
-      const auto horz_out_6 = hn::LoadU(
-          int16xN_tag, horz_out + (row + 6) * hn::MaxLanes(int16x8_tag));
-      const auto horz_out_7 = hn::LoadU(
-          int16xN_tag, horz_out + (row + 7) * hn::MaxLanes(int16x8_tag));
-      src_lo_2 = hn::InterleaveLower(int16xN_tag, horz_out_4, horz_out_5);
-      src_hi_2 = hn::InterleaveUpper(int16xN_tag, horz_out_4, horz_out_5);
-      src_lo_3 = hn::InterleaveLower(int16xN_tag, horz_out_6, horz_out_7);
-      src_hi_3 = hn::InterleaveUpper(int16xN_tag, horz_out_6, horz_out_7);
-    } else if constexpr (int16xN_tag.MaxBlocks() == 2) {
-      const auto horz_out_6 = hn::Load(
-          int16xN_tag, horz_out + (row + 6) * hn::MaxLanes(int16x8_tag));
-      const auto horz_out_7 = hn::LoadU(
-          int16xN_tag, horz_out + (row + 7) * hn::MaxLanes(int16x8_tag));
-      src_lo_3 = hn::InterleaveLower(int16xN_tag, horz_out_6, horz_out_7);
-      src_hi_3 = hn::InterleaveUpper(int16xN_tag, horz_out_6, horz_out_7);
-    } else if constexpr (int16xN_tag.MaxBlocks() == 1) {
-      const auto horz_out_6 = hn::Load(
-          int16xN_tag, horz_out + (row + 6) * hn::MaxLanes(int16x8_tag));
-      const auto horz_out_7 = hn::Load(
-          int16xN_tag, horz_out + (row + 7) * hn::MaxLanes(int16x8_tag));
-      src_lo_3 = hn::InterleaveLower(int16xN_tag, horz_out_6, horz_out_7);
-      src_hi_3 = hn::InterleaveUpper(int16xN_tag, horz_out_6, horz_out_7);
-    }
-
-    IVec32 res_lo, res_hi;
-    FilterPixelsVertical(src_lo_0, src_lo_1, src_lo_2, src_lo_3, src_hi_0,
-                         src_hi_1, src_hi_2, src_hi_3, coeff0, coeff1, coeff2,
-                         coeff3, coeff4, coeff5, coeff6, coeff7, res_lo, res_hi,
-                         res_add_const);
-    StoreVerticalFilterOutput(res_lo, res_hi, wt, res_sub_round_const, pred,
-                              conv_params, i, j, row, reduce_bits_vert,
-                              p_stride, p_width, round_bits);
-
-    if constexpr (int16xN_tag.MaxBlocks() >= 3) {
-      src_lo_0 = src_lo_2;
-      src_lo_1 = src_lo_3;
-      src_hi_0 = src_hi_2;
-      src_hi_1 = src_hi_3;
-    } else if constexpr (int16xN_tag.MaxBlocks() == 2) {
-      src_lo_0 = src_lo_1;
-      src_lo_1 = src_lo_2;
-      src_lo_2 = src_lo_3;
-      src_hi_0 = src_hi_1;
-      src_hi_1 = src_hi_2;
-      src_hi_2 = src_hi_3;
-    } else if constexpr (int16xN_tag.MaxBlocks() == 1) {
-      src_lo_0 = hn::InterleaveEven(
-          hn::ShiftRightLanes<1>(int16xN_tag, src_lo_0), src_lo_1);
-      src_lo_1 = hn::InterleaveEven(
-          hn::ShiftRightLanes<1>(int16xN_tag, src_lo_1), src_lo_2);
-      src_lo_2 = hn::InterleaveEven(
-          hn::ShiftRightLanes<1>(int16xN_tag, src_lo_2), src_lo_3);
-      src_hi_0 = hn::InterleaveEven(
-          hn::ShiftRightLanes<1>(int16xN_tag, src_hi_0), src_hi_1);
-      src_hi_1 = hn::InterleaveEven(
-          hn::ShiftRightLanes<1>(int16xN_tag, src_hi_1), src_hi_2);
-      src_hi_2 = hn::InterleaveEven(
-          hn::ShiftRightLanes<1>(int16xN_tag, src_hi_2), src_hi_3);
-    }
-  }
-}
-
-HWY_ATTR inline void PrepareWarpVerticalFilter(
-    uint8_t *HWY_RESTRICT pred, int16_t *HWY_RESTRICT horz_out,
-    ConvolveParams *HWY_RESTRICT conv_params, int16_t gamma, int16_t delta,
-    int p_height, int p_stride, int p_width, int i, int j, int sy4,
-    const int reduce_bits_vert, const IVec32 res_add_const,
-    const int round_bits, const IVec16 res_sub_round_const, const IVec16 wt) {
-  if (gamma == 0 && delta == 0)
-    WarpVerticalFilterTemplate<false, VerticalFilterCoeffs::kGamma0>(
-        pred, horz_out, conv_params, gamma, delta, p_height, p_stride, p_width,
-        i, j, sy4, reduce_bits_vert, res_add_const, round_bits,
-        res_sub_round_const, wt);
-  else if (gamma == 0 && delta != 0)
-    WarpVerticalFilterTemplate<true, VerticalFilterCoeffs::kGamma0>(
-        pred, horz_out, conv_params, gamma, delta, p_height, p_stride, p_width,
-        i, j, sy4, reduce_bits_vert, res_add_const, round_bits,
-        res_sub_round_const, wt);
-  else if (gamma != 0 && delta == 0)
-    WarpVerticalFilterTemplate<false, VerticalFilterCoeffs::kDelta0>(
-        pred, horz_out, conv_params, gamma, delta, p_height, p_stride, p_width,
-        i, j, sy4, reduce_bits_vert, res_add_const, round_bits,
-        res_sub_round_const, wt);
-  else
-    WarpVerticalFilterTemplate<true, VerticalFilterCoeffs::kDefault>(
-        pred, horz_out, conv_params, gamma, delta, p_height, p_stride, p_width,
-        i, j, sy4, reduce_bits_vert, res_add_const, round_bits,
-        res_sub_round_const, wt);
-}
-
-HWY_ATTR inline void PrepareWarpHorizontalFilter(
-    const uint8_t *HWY_RESTRICT ref, int16_t *HWY_RESTRICT horz_out, int stride,
-    int32_t ix4, int32_t iy4, int32_t sx4, int alpha, int beta, int p_height,
-    int height, int i, const IVec16 round_const, const int reduce_bits_horiz) {
-  if (alpha == 0 && beta == 0)
-    WarpHorizontalFilterTemplate<false, HorizontalFilterCoeffs::kAlpha0>(
-        ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height, height, i,
-        round_const, reduce_bits_horiz);
-  else if (alpha == 0 && beta != 0)
-    WarpHorizontalFilterTemplate<true, HorizontalFilterCoeffs::kAlpha0>(
-        ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height, height, i,
-        round_const, reduce_bits_horiz);
-  else if (alpha != 0 && beta == 0)
-    WarpHorizontalFilterTemplate<false, HorizontalFilterCoeffs::kBeta0>(
-        ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height, height, i,
-        round_const, reduce_bits_horiz);
-  else
-    WarpHorizontalFilterTemplate<true, HorizontalFilterCoeffs::kDefault>(
-        ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height, height, i,
-        round_const, reduce_bits_horiz);
-}
-
 template <typename D>
 HWY_ATTR HWY_INLINE int WarpHorizontalFilterOutOfBoundsSetLoop(
     D tag, const uint8_t *HWY_RESTRICT ref, int height, int stride,
@@ -1432,54 +687,815 @@ HWY_ATTR void WarpHorizontalFilterOutOfBoundsPad(
                          reduce_bits_horiz, k + 7);
 }
 
-template <bool HorizInnerCoeffUpdate, HorizontalFilterCoeffs HorizFilter,
-          bool VertInnerCoeffUpdate, VerticalFilterCoeffs VertFilter>
-HWY_ATTR inline void WarpAffineTemplate(
+// Branchless single-boundary split masks for 0 < |step| <= 146
+// (7 * |step| <= 1022 < 1024, so all 8 columns lie in {base, base + 1}).
+// Index s in [0..8]: lane is -1 iff col >= s (s=0: all -1; s=8: all 0).
+// Horizontal column layout per 128-bit lane: [0, 2, 4, 6, 1, 3, 5, 7].
+HWY_ALIGN constexpr int16_t kHorizSplitMask16[9][8] = {
+  { -1, -1, -1, -1, -1, -1, -1, -1 }, { 0, -1, -1, -1, -1, -1, -1, -1 },
+  { 0, -1, -1, -1, 0, -1, -1, -1 },   { 0, 0, -1, -1, 0, -1, -1, -1 },
+  { 0, 0, -1, -1, 0, 0, -1, -1 },     { 0, 0, 0, -1, 0, 0, -1, -1 },
+  { 0, 0, 0, -1, 0, 0, 0, -1 },       { 0, 0, 0, 0, 0, 0, 0, -1 },
+  { 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+
+// Vertical even [0, 2, 4, 6] and odd [1, 3, 5, 7] 32-bit lane split masks.
+HWY_ALIGN constexpr int32_t kVertEvenSplitMask32[9][4] = {
+  { -1, -1, -1, -1 }, { 0, -1, -1, -1 }, { 0, -1, -1, -1 },
+  { 0, 0, -1, -1 },   { 0, 0, -1, -1 },  { 0, 0, 0, -1 },
+  { 0, 0, 0, -1 },    { 0, 0, 0, 0 },    { 0, 0, 0, 0 },
+};
+
+HWY_ALIGN constexpr int32_t kVertOddSplitMask32[9][4] = {
+  { -1, -1, -1, -1 }, { -1, -1, -1, -1 }, { 0, -1, -1, -1 },
+  { 0, -1, -1, -1 },  { 0, 0, -1, -1 },   { 0, 0, -1, -1 },
+  { 0, 0, 0, -1 },    { 0, 0, 0, -1 },    { 0, 0, 0, 0 },
+};
+
+// Exact floor(n / d) == (n * recip) >> 20 for all 0 <= n <= 1023, 1 <= d <=
+// 146.
+HWY_INLINE uint32_t WarpSmallRecip(int step) {
+  const int d = step < 0 ? -step : step;
+  return (d > 0 && d <= 146) ? (((1u << 20) / static_cast<uint32_t>(d)) + 1u)
+                             : 0u;
+}
+
+// Branchless (base, s) in [0..191] x [0..8] for 0 < |step| <= 146.
+template <bool Neg>
+HWY_INLINE void SmallStepBaseSplit(int32_t phase, uint32_t recip,
+                                   uint32_t &base, uint32_t &s) {
+  constexpr uint32_t kMask = (1u << WARPEDDIFF_PREC_BITS) - 1u;
+  constexpr uint32_t kMaxPhase = WARPEDPIXEL_PREC_SHIFTS * 3;  // 192
+  const uint32_t u = static_cast<uint32_t>(phase);
+  const uint32_t p0 = u >> WARPEDDIFF_PREC_BITS;
+  const uint32_t r0 = u & kMask;
+  if constexpr (!Neg) {
+    const uint32_t raw = (((kMask - r0) * recip) >> 20) + 1u;
+    const uint32_t sc = raw < 8u ? raw : 8u;
+    const bool at_max = (p0 == kMaxPhase);
+    base = at_max ? (kMaxPhase - 1u) : p0;
+    s = at_max ? 0u : sc;
+  } else {
+    const uint32_t raw = ((r0 * recip) >> 20) + 1u;
+    const uint32_t sc = raw < 8u ? raw : 8u;
+    const bool at_zero = (p0 == 0u);
+    base = at_zero ? 0u : (p0 - 1u);
+    s = at_zero ? 0u : sc;
+  }
+}
+
+enum class SmallShearMode { kZero, kSmallPos, kSmallNeg, kLarge };
+
+// Prepares 1 row (128-bit) or 2 rows (256-bit) of horizontal coeffs directly
+// in registers with ZERO data-dependent branches.
+template <SmallShearMode Mode>
+HWY_ATTR HWY_INLINE void PrepHoriz1RowReg(int32_t sx, uint32_t recip, int alpha,
+                                          IVec8x16 &c0, IVec8x16 &c1,
+                                          IVec8x16 &c2, IVec8x16 &c3) {
+  const int8_t *HWY_RESTRICT fptr = &av1_filter_8bit[0][0];
+  if constexpr (Mode == SmallShearMode::kZero) {
+    (void)recip;
+    (void)alpha;
+    const auto f = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx));
+    c0 = hn::BitCast(int8x16_tag, hn::Broadcast<0>(f));
+    c1 = hn::BitCast(int8x16_tag, hn::Broadcast<1>(f));
+    c2 = hn::BitCast(int8x16_tag, hn::Broadcast<2>(f));
+    c3 = hn::BitCast(int8x16_tag, hn::Broadcast<3>(f));
+  } else if constexpr (Mode == SmallShearMode::kSmallPos ||
+                       Mode == SmallShearMode::kSmallNeg) {
+    (void)alpha;
+    constexpr bool kNeg = (Mode == SmallShearMode::kSmallNeg);
+    uint32_t base, s;
+    SmallStepBaseSplit<kNeg>(sx, recip, base, s);
+    const auto f01 = hn::LoadU(
+        int16x8_tag, reinterpret_cast<const int16_t *>(fptr + base * 8));
+    const auto m = hn::MaskFromVec(hn::Load(int16x8_tag, kHorizSplitMask16[s]));
+    if constexpr (!kNeg) {
+      c0 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<4>(f01),
+                                                   hn::Broadcast<0>(f01)));
+      c1 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<5>(f01),
+                                                   hn::Broadcast<1>(f01)));
+      c2 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<6>(f01),
+                                                   hn::Broadcast<2>(f01)));
+      c3 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<7>(f01),
+                                                   hn::Broadcast<3>(f01)));
+    } else {
+      c0 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<0>(f01),
+                                                   hn::Broadcast<4>(f01)));
+      c1 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<1>(f01),
+                                                   hn::Broadcast<5>(f01)));
+      c2 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<2>(f01),
+                                                   hn::Broadcast<6>(f01)));
+      c3 = hn::BitCast(int8x16_tag, hn::IfThenElse(m, hn::Broadcast<3>(f01),
+                                                   hn::Broadcast<7>(f01)));
+    }
+  } else {
+    (void)recip;
+    const auto t0 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 0 * alpha));
+    const auto t1 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 1 * alpha));
+    const auto t2 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 2 * alpha));
+    const auto t3 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 3 * alpha));
+    const auto t4 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 4 * alpha));
+    const auto t5 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 5 * alpha));
+    const auto t6 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 6 * alpha));
+    const auto t7 = hn::BitCast(int16x8_tag, LoadAV1Filter8Bit(sx + 7 * alpha));
+    const auto t8 = hn::ZipLower(int32x4_tag, t0, t2);
+    const auto t9 = hn::ZipLower(int32x4_tag, t1, t3);
+    const auto t10 = hn::ZipLower(int32x4_tag, t4, t6);
+    const auto t11 = hn::ZipLower(int32x4_tag, t5, t7);
+    const auto t12 = hn::ZipLower(int64x2_tag, t8, t10);
+    const auto t13 = hn::ZipUpper(int64x2_tag, t8, t10);
+    const auto t14 = hn::ZipLower(int64x2_tag, t9, t11);
+    const auto t15 = hn::ZipUpper(int64x2_tag, t9, t11);
+    c0 = hn::BitCast(int8x16_tag, hn::InterleaveLower(int64x2_tag, t12, t14));
+    c1 = hn::BitCast(int8x16_tag, hn::InterleaveUpper(int64x2_tag, t12, t14));
+    c2 = hn::BitCast(int8x16_tag, hn::InterleaveLower(int64x2_tag, t13, t15));
+    c3 = hn::BitCast(int8x16_tag, hn::InterleaveUpper(int64x2_tag, t13, t15));
+  }
+}
+
+// Branchless 2-row (256-bit) horizontal coefficient preparation in registers.
+template <SmallShearMode Mode, typename D8>
+HWY_ATTR HWY_INLINE void PrepHoriz2RowReg(
+    D8 d8, int32_t sx, int beta, uint32_t recip, int alpha, hn::VFromD<D8> &vc0,
+    hn::VFromD<D8> &vc1, hn::VFromD<D8> &vc2, hn::VFromD<D8> &vc3) {
+  constexpr hn::Repartition<int16_t, D8> d16;
+  constexpr hn::Repartition<int32_t, D8> d32;
+  constexpr hn::Repartition<int64_t, D8> d64;
+  const int8_t *HWY_RESTRICT fptr = &av1_filter_8bit[0][0];
+  if constexpr (Mode == SmallShearMode::kZero) {
+    (void)recip;
+    (void)alpha;
+    const auto flo = LoadAV1Filter8Bit(sx);
+    const auto fhi = LoadAV1Filter8Bit(sx + beta);
+    const auto f =
+        hn::BitCast(d16, hn::InsertBlock<1>(hn::ResizeBitCast(d8, flo), fhi));
+    vc0 = hn::BitCast(d8, hn::Broadcast<0>(f));
+    vc1 = hn::BitCast(d8, hn::Broadcast<1>(f));
+    vc2 = hn::BitCast(d8, hn::Broadcast<2>(f));
+    vc3 = hn::BitCast(d8, hn::Broadcast<3>(f));
+  } else if constexpr (Mode == SmallShearMode::kSmallPos ||
+                       Mode == SmallShearMode::kSmallNeg) {
+    (void)alpha;
+    constexpr bool kNeg = (Mode == SmallShearMode::kSmallNeg);
+    uint32_t b0, s0, b1, s1;
+    SmallStepBaseSplit<kNeg>(sx, recip, b0, s0);
+    SmallStepBaseSplit<kNeg>(sx + beta, recip, b1, s1);
+    const auto f_lo = hn::LoadU(
+        int16x8_tag, reinterpret_cast<const int16_t *>(fptr + b0 * 8));
+    const auto f_hi = hn::LoadU(
+        int16x8_tag, reinterpret_cast<const int16_t *>(fptr + b1 * 8));
+    const auto f01 = hn::InsertBlock<1>(hn::ResizeBitCast(d16, f_lo), f_hi);
+    const auto m_lo = hn::Load(int16x8_tag, kHorizSplitMask16[s0]);
+    const auto m_hi = hn::Load(int16x8_tag, kHorizSplitMask16[s1]);
+    const auto m =
+        hn::MaskFromVec(hn::InsertBlock<1>(hn::ResizeBitCast(d16, m_lo), m_hi));
+    if constexpr (!kNeg) {
+      vc0 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<4>(f01), hn::Broadcast<0>(f01)));
+      vc1 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<5>(f01), hn::Broadcast<1>(f01)));
+      vc2 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<6>(f01), hn::Broadcast<2>(f01)));
+      vc3 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<7>(f01), hn::Broadcast<3>(f01)));
+    } else {
+      vc0 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<0>(f01), hn::Broadcast<4>(f01)));
+      vc1 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<1>(f01), hn::Broadcast<5>(f01)));
+      vc2 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<2>(f01), hn::Broadcast<6>(f01)));
+      vc3 = hn::BitCast(
+          d8, hn::IfThenElse(m, hn::Broadcast<3>(f01), hn::Broadcast<7>(f01)));
+    }
+  } else {
+    (void)recip;
+    const int32_t sx1 = sx + beta;
+    auto LoadPair = [&](int c) {
+      const auto lo = LoadAV1Filter8Bit(sx + c * alpha);
+      const auto hi = LoadAV1Filter8Bit(sx1 + c * alpha);
+      return hn::BitCast(d16,
+                         hn::InsertBlock<1>(hn::ResizeBitCast(d8, lo), hi));
+    };
+    const auto t0 = LoadPair(0), t1 = LoadPair(1), t2 = LoadPair(2),
+               t3 = LoadPair(3);
+    const auto t4 = LoadPair(4), t5 = LoadPair(5), t6 = LoadPair(6),
+               t7 = LoadPair(7);
+    const auto t8 = hn::ZipLower(d32, t0, t2);
+    const auto t9 = hn::ZipLower(d32, t1, t3);
+    const auto t10 = hn::ZipLower(d32, t4, t6);
+    const auto t11 = hn::ZipLower(d32, t5, t7);
+    const auto t12 = hn::ZipLower(d64, t8, t10);
+    const auto t13 = hn::ZipUpper(d64, t8, t10);
+    const auto t14 = hn::ZipLower(d64, t9, t11);
+    const auto t15 = hn::ZipUpper(d64, t9, t11);
+    vc0 = hn::BitCast(d8, hn::InterleaveLower(d64, t12, t14));
+    vc1 = hn::BitCast(d8, hn::InterleaveUpper(d64, t12, t14));
+    vc2 = hn::BitCast(d8, hn::InterleaveLower(d64, t13, t15));
+    vc3 = hn::BitCast(d8, hn::InterleaveUpper(d64, t13, t15));
+  }
+}
+
+// Branchless N-row (128/256/512-bit) vertical coefficient preparation directly
+// in registers.
+template <SmallShearMode Mode>
+HWY_ATTR HWY_INLINE void PrepVert1RowReg(
+    int32_t sy, uint32_t recip, int gamma, hn::Vec<decltype(int16x8_tag)> &e0,
+    hn::Vec<decltype(int16x8_tag)> &e1, hn::Vec<decltype(int16x8_tag)> &e2,
+    hn::Vec<decltype(int16x8_tag)> &e3, hn::Vec<decltype(int16x8_tag)> &o0,
+    hn::Vec<decltype(int16x8_tag)> &o1, hn::Vec<decltype(int16x8_tag)> &o2,
+    hn::Vec<decltype(int16x8_tag)> &o3) {
+  const WarpedFilterCoeff *HWY_RESTRICT wptr = &av1_warped_filter[0][0];
+  if constexpr (Mode == SmallShearMode::kZero) {
+    (void)recip;
+    (void)gamma;
+    const uint32_t p0 = static_cast<uint32_t>(sy) >> WARPEDDIFF_PREC_BITS;
+    const auto f =
+        hn::BitCast(int32x4_tag, hn::Load(int16x8_tag, wptr + p0 * 8));
+    e0 = o0 = hn::BitCast(int16x8_tag, hn::Broadcast<0>(f));
+    e1 = o1 = hn::BitCast(int16x8_tag, hn::Broadcast<1>(f));
+    e2 = o2 = hn::BitCast(int16x8_tag, hn::Broadcast<2>(f));
+    e3 = o3 = hn::BitCast(int16x8_tag, hn::Broadcast<3>(f));
+  } else if constexpr (Mode == SmallShearMode::kSmallPos ||
+                       Mode == SmallShearMode::kSmallNeg) {
+    (void)gamma;
+    constexpr bool kNeg = (Mode == SmallShearMode::kSmallNeg);
+    uint32_t base, s;
+    SmallStepBaseSplit<kNeg>(sy, recip, base, s);
+    const auto fa =
+        hn::BitCast(int32x4_tag,
+                    hn::Load(int16x8_tag, wptr + (kNeg ? base + 1 : base) * 8));
+    const auto fb =
+        hn::BitCast(int32x4_tag,
+                    hn::Load(int16x8_tag, wptr + (kNeg ? base : base + 1) * 8));
+    const auto me =
+        hn::MaskFromVec(hn::Load(int32x4_tag, kVertEvenSplitMask32[s]));
+    const auto mo =
+        hn::MaskFromVec(hn::Load(int32x4_tag, kVertOddSplitMask32[s]));
+    const auto a0 = hn::Broadcast<0>(fa), b0 = hn::Broadcast<0>(fb);
+    const auto a1 = hn::Broadcast<1>(fa), b1 = hn::Broadcast<1>(fb);
+    const auto a2 = hn::Broadcast<2>(fa), b2 = hn::Broadcast<2>(fb);
+    const auto a3 = hn::Broadcast<3>(fa), b3 = hn::Broadcast<3>(fb);
+    e0 = hn::BitCast(int16x8_tag, hn::IfThenElse(me, b0, a0));
+    e1 = hn::BitCast(int16x8_tag, hn::IfThenElse(me, b1, a1));
+    e2 = hn::BitCast(int16x8_tag, hn::IfThenElse(me, b2, a2));
+    e3 = hn::BitCast(int16x8_tag, hn::IfThenElse(me, b3, a3));
+    o0 = hn::BitCast(int16x8_tag, hn::IfThenElse(mo, b0, a0));
+    o1 = hn::BitCast(int16x8_tag, hn::IfThenElse(mo, b1, a1));
+    o2 = hn::BitCast(int16x8_tag, hn::IfThenElse(mo, b2, a2));
+    o3 = hn::BitCast(int16x8_tag, hn::IfThenElse(mo, b3, a3));
+  } else {
+    (void)recip;
+    auto L = [wptr](int32_t off) {
+      return hn::BitCast(
+          int32x4_tag,
+          hn::Load(
+              int16x8_tag,
+              wptr + (static_cast<uint32_t>(off) >> WARPEDDIFF_PREC_BITS) * 8));
+    };
+    const auto f0 = L(sy + 0 * gamma), f1 = L(sy + 2 * gamma),
+               f2 = L(sy + 4 * gamma), f3 = L(sy + 6 * gamma);
+    const auto r0 = hn::ZipLower(int64x2_tag, f0, f1);
+    const auto r1 = hn::ZipLower(int64x2_tag, f2, f3);
+    const auto r2 = hn::ZipUpper(int64x2_tag, f0, f1);
+    const auto r3 = hn::ZipUpper(int64x2_tag, f2, f3);
+    e0 = hn::BitCast(int16x8_tag, hn::InterleaveLower(int64x2_tag, r0, r1));
+    e1 = hn::BitCast(int16x8_tag, hn::InterleaveUpper(int64x2_tag, r0, r1));
+    e2 = hn::BitCast(int16x8_tag, hn::InterleaveLower(int64x2_tag, r2, r3));
+    e3 = hn::BitCast(int16x8_tag, hn::InterleaveUpper(int64x2_tag, r2, r3));
+    const auto g0 = L(sy + 1 * gamma), g1 = L(sy + 3 * gamma),
+               g2 = L(sy + 5 * gamma), g3 = L(sy + 7 * gamma);
+    const auto q0 = hn::ZipLower(int64x2_tag, g0, g1);
+    const auto q1 = hn::ZipLower(int64x2_tag, g2, g3);
+    const auto q2 = hn::ZipUpper(int64x2_tag, g0, g1);
+    const auto q3 = hn::ZipUpper(int64x2_tag, g2, g3);
+    o0 = hn::BitCast(int16x8_tag, hn::InterleaveLower(int64x2_tag, q0, q1));
+    o1 = hn::BitCast(int16x8_tag, hn::InterleaveUpper(int64x2_tag, q0, q1));
+    o2 = hn::BitCast(int16x8_tag, hn::InterleaveLower(int64x2_tag, q2, q3));
+    o3 = hn::BitCast(int16x8_tag, hn::InterleaveUpper(int64x2_tag, q2, q3));
+  }
+}
+
+template <SmallShearMode Mode>
+HWY_ATTR HWY_INLINE void PrepVertNRowReg(int32_t sy, int delta, uint32_t recip,
+                                         int gamma, IVec16 &ce0, IVec16 &ce1,
+                                         IVec16 &ce2, IVec16 &ce3, IVec16 &co0,
+                                         IVec16 &co1, IVec16 &co2,
+                                         IVec16 &co3) {
+  constexpr int kStep = static_cast<int>(int16xN_tag.MaxBlocks());
+  if constexpr (kStep == 1) {
+    (void)delta;
+    hn::Vec<decltype(int16x8_tag)> e0, e1, e2, e3, o0, o1, o2, o3;
+    PrepVert1RowReg<Mode>(sy, recip, gamma, e0, e1, e2, e3, o0, o1, o2, o3);
+    ce0 = hn::ResizeBitCast(int16xN_tag, e0);
+    ce1 = hn::ResizeBitCast(int16xN_tag, e1);
+    ce2 = hn::ResizeBitCast(int16xN_tag, e2);
+    ce3 = hn::ResizeBitCast(int16xN_tag, e3);
+    co0 = hn::ResizeBitCast(int16xN_tag, o0);
+    co1 = hn::ResizeBitCast(int16xN_tag, o1);
+    co2 = hn::ResizeBitCast(int16xN_tag, o2);
+    co3 = hn::ResizeBitCast(int16xN_tag, o3);
+  } else if constexpr (Mode == SmallShearMode::kZero) {
+    (void)recip;
+    (void)gamma;
+    const WarpedFilterCoeff *HWY_RESTRICT wptr = &av1_warped_filter[0][0];
+    auto f = hn::ResizeBitCast(
+        int16xN_tag, hn::Load(int16x8_tag, wptr + (static_cast<uint32_t>(sy) >>
+                                                   WARPEDDIFF_PREC_BITS) *
+                                                      8));
+    f = hn::InsertBlock<1>(
+        f, hn::Load(int16x8_tag, wptr + (static_cast<uint32_t>(sy + delta) >>
+                                         WARPEDDIFF_PREC_BITS) *
+                                            8));
+    if constexpr (kStep >= 3) {
+      f = hn::InsertBlock<2>(
+          f,
+          hn::Load(int16x8_tag, wptr + (static_cast<uint32_t>(sy + 2 * delta) >>
+                                        WARPEDDIFF_PREC_BITS) *
+                                           8));
+      f = hn::InsertBlock<3>(
+          f,
+          hn::Load(int16x8_tag, wptr + (static_cast<uint32_t>(sy + 3 * delta) >>
+                                        WARPEDDIFF_PREC_BITS) *
+                                           8));
+    }
+    const auto f32 = hn::BitCast(int32xN_tag, f);
+    ce0 = co0 = hn::BitCast(int16xN_tag, hn::Broadcast<0>(f32));
+    ce1 = co1 = hn::BitCast(int16xN_tag, hn::Broadcast<1>(f32));
+    ce2 = co2 = hn::BitCast(int16xN_tag, hn::Broadcast<2>(f32));
+    ce3 = co3 = hn::BitCast(int16xN_tag, hn::Broadcast<3>(f32));
+  } else if constexpr (Mode == SmallShearMode::kSmallPos ||
+                       Mode == SmallShearMode::kSmallNeg) {
+    (void)gamma;
+    constexpr bool kNeg = (Mode == SmallShearMode::kSmallNeg);
+    const WarpedFilterCoeff *HWY_RESTRICT wptr = &av1_warped_filter[0][0];
+    uint32_t b0, s0, b1, s1;
+    SmallStepBaseSplit<kNeg>(sy, recip, b0, s0);
+    SmallStepBaseSplit<kNeg>(sy + delta, recip, b1, s1);
+    auto fa = hn::InsertBlock<1>(
+        hn::ResizeBitCast(
+            int16xN_tag,
+            hn::Load(int16x8_tag, wptr + (kNeg ? b0 + 1 : b0) * 8)),
+        hn::Load(int16x8_tag, wptr + (kNeg ? b1 + 1 : b1) * 8));
+    auto fb = hn::InsertBlock<1>(
+        hn::ResizeBitCast(
+            int16xN_tag,
+            hn::Load(int16x8_tag, wptr + (kNeg ? b0 : b0 + 1) * 8)),
+        hn::Load(int16x8_tag, wptr + (kNeg ? b1 : b1 + 1) * 8));
+    auto ve = hn::InsertBlock<1>(
+        hn::ResizeBitCast(int32xN_tag,
+                          hn::Load(int32x4_tag, kVertEvenSplitMask32[s0])),
+        hn::Load(int32x4_tag, kVertEvenSplitMask32[s1]));
+    auto vo = hn::InsertBlock<1>(
+        hn::ResizeBitCast(int32xN_tag,
+                          hn::Load(int32x4_tag, kVertOddSplitMask32[s0])),
+        hn::Load(int32x4_tag, kVertOddSplitMask32[s1]));
+    if constexpr (kStep >= 3) {
+      uint32_t b2, s2, b3, s3;
+      SmallStepBaseSplit<kNeg>(sy + 2 * delta, recip, b2, s2);
+      SmallStepBaseSplit<kNeg>(sy + 3 * delta, recip, b3, s3);
+      fa = hn::InsertBlock<2>(
+          fa, hn::Load(int16x8_tag, wptr + (kNeg ? b2 + 1 : b2) * 8));
+      fa = hn::InsertBlock<3>(
+          fa, hn::Load(int16x8_tag, wptr + (kNeg ? b3 + 1 : b3) * 8));
+      fb = hn::InsertBlock<2>(
+          fb, hn::Load(int16x8_tag, wptr + (kNeg ? b2 : b2 + 1) * 8));
+      fb = hn::InsertBlock<3>(
+          fb, hn::Load(int16x8_tag, wptr + (kNeg ? b3 : b3 + 1) * 8));
+      ve = hn::InsertBlock<2>(ve,
+                              hn::Load(int32x4_tag, kVertEvenSplitMask32[s2]));
+      ve = hn::InsertBlock<3>(ve,
+                              hn::Load(int32x4_tag, kVertEvenSplitMask32[s3]));
+      vo = hn::InsertBlock<2>(vo,
+                              hn::Load(int32x4_tag, kVertOddSplitMask32[s2]));
+      vo = hn::InsertBlock<3>(vo,
+                              hn::Load(int32x4_tag, kVertOddSplitMask32[s3]));
+    }
+    const auto fa32 = hn::BitCast(int32xN_tag, fa);
+    const auto fb32 = hn::BitCast(int32xN_tag, fb);
+    const auto me = hn::MaskFromVec(ve);
+    const auto mo = hn::MaskFromVec(vo);
+    const auto a0 = hn::Broadcast<0>(fa32), d0 = hn::Broadcast<0>(fb32);
+    const auto a1 = hn::Broadcast<1>(fa32), d1 = hn::Broadcast<1>(fb32);
+    const auto a2 = hn::Broadcast<2>(fa32), d2 = hn::Broadcast<2>(fb32);
+    const auto a3 = hn::Broadcast<3>(fa32), d3 = hn::Broadcast<3>(fb32);
+    ce0 = hn::BitCast(int16xN_tag, hn::IfThenElse(me, d0, a0));
+    ce1 = hn::BitCast(int16xN_tag, hn::IfThenElse(me, d1, a1));
+    ce2 = hn::BitCast(int16xN_tag, hn::IfThenElse(me, d2, a2));
+    ce3 = hn::BitCast(int16xN_tag, hn::IfThenElse(me, d3, a3));
+    co0 = hn::BitCast(int16xN_tag, hn::IfThenElse(mo, d0, a0));
+    co1 = hn::BitCast(int16xN_tag, hn::IfThenElse(mo, d1, a1));
+    co2 = hn::BitCast(int16xN_tag, hn::IfThenElse(mo, d2, a2));
+    co3 = hn::BitCast(int16xN_tag, hn::IfThenElse(mo, d3, a3));
+  } else {
+    (void)recip;
+    const WarpedFilterCoeff *HWY_RESTRICT wptr = &av1_warped_filter[0][0];
+    auto LoadCol = [&](int c) {
+      const int32_t base = sy + c * gamma;
+      auto v = hn::InsertBlock<1>(
+          hn::ResizeBitCast(
+              int16xN_tag,
+              hn::Load(int16x8_tag, wptr + (static_cast<uint32_t>(base) >>
+                                            WARPEDDIFF_PREC_BITS) *
+                                               8)),
+          hn::Load(int16x8_tag, wptr + (static_cast<uint32_t>(base + delta) >>
+                                        WARPEDDIFF_PREC_BITS) *
+                                           8));
+      if constexpr (kStep >= 3) {
+        v = hn::InsertBlock<2>(
+            v, hn::Load(int16x8_tag,
+                        wptr + (static_cast<uint32_t>(base + 2 * delta) >>
+                                WARPEDDIFF_PREC_BITS) *
+                                   8));
+        v = hn::InsertBlock<3>(
+            v, hn::Load(int16x8_tag,
+                        wptr + (static_cast<uint32_t>(base + 3 * delta) >>
+                                WARPEDDIFF_PREC_BITS) *
+                                   8));
+      }
+      return hn::BitCast(int32xN_tag, v);
+    };
+    const auto f0 = LoadCol(0), f1 = LoadCol(2), f2 = LoadCol(4),
+               f3 = LoadCol(6);
+    const auto r0 = hn::ZipLower(int64xN_tag, f0, f1);
+    const auto r1 = hn::ZipLower(int64xN_tag, f2, f3);
+    const auto r2 = hn::ZipUpper(int64xN_tag, f0, f1);
+    const auto r3 = hn::ZipUpper(int64xN_tag, f2, f3);
+    ce0 = hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, r0, r1));
+    ce1 = hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, r0, r1));
+    ce2 = hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, r2, r3));
+    ce3 = hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, r2, r3));
+    const auto g0 = LoadCol(1), g1 = LoadCol(3), g2 = LoadCol(5),
+               g3 = LoadCol(7);
+    const auto q0 = hn::ZipLower(int64xN_tag, g0, g1);
+    const auto q1 = hn::ZipLower(int64xN_tag, g2, g3);
+    const auto q2 = hn::ZipUpper(int64xN_tag, g0, g1);
+    const auto q3 = hn::ZipUpper(int64xN_tag, g2, g3);
+    co0 = hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, q0, q1));
+    co1 = hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, q0, q1));
+    co2 = hn::BitCast(int16xN_tag, hn::InterleaveLower(int64xN_tag, q2, q3));
+    co3 = hn::BitCast(int16xN_tag, hn::InterleaveUpper(int64xN_tag, q2, q3));
+  }
+}
+
+template <typename D>
+HWY_ATTR HWY_INLINE void FilterHorizReg(
+    D tag, const hn::VFromD<D> src,
+    const hn::VFromD<hn::Repartition<int8_t, D>> c0,
+    const hn::VFromD<hn::Repartition<int8_t, D>> c1,
+    const hn::VFromD<hn::Repartition<int8_t, D>> c2,
+    const hn::VFromD<hn::Repartition<int8_t, D>> c3, const hn::VFromD<D> sh0,
+    const hn::VFromD<D> sh1, const hn::VFromD<D> sh2, const hn::VFromD<D> sh3,
+    const IVec16 round_const, const int shift, int16_t *HWY_RESTRICT out_ptr) {
+  (void)tag;
+  constexpr hn::Repartition<int16_t, D> rtag;
+  constexpr hn::Repartition<uint16_t, D> urtag;
+  const auto res_02 =
+      hn::SatWidenMulPairwiseAdd(rtag, hn::TableLookupBytes(src, sh0), c0);
+  const auto res_46 =
+      hn::SatWidenMulPairwiseAdd(rtag, hn::TableLookupBytes(src, sh1), c1);
+  const auto res_13 =
+      hn::SatWidenMulPairwiseAdd(rtag, hn::TableLookupBytes(src, sh2), c2);
+  const auto res_57 =
+      hn::SatWidenMulPairwiseAdd(rtag, hn::TableLookupBytes(src, sh3), c3);
+  const auto res =
+      hn::Add(hn::Add(hn::Add(res_02, res_46), hn::Add(res_13, res_57)),
+              hn::ResizeBitCast(rtag, round_const));
+  const auto ures = hn::BitCast(urtag, res);
+  const auto shifted =
+      (shift == 3) ? hn::ShiftRight<3>(ures) : hn::ShiftRightSame(ures, shift);
+  hn::StoreU(hn::BitCast(rtag, shifted), rtag, out_ptr);
+}
+
+HWY_INLINE void CopyHorzOverlap7Rows(int16_t *HWY_RESTRICT horz_out) {
+  for (int idx = 0; idx < 64; idx += 8) {
+    hn::Store(hn::Load(int16x8_tag, horz_out + 64 + idx), int16x8_tag,
+              horz_out + idx);
+  }
+}
+
+template <SmallShearMode HMode, bool BetaZero, bool Clamped>
+HWY_ATTR HWY_INLINE void WarpHorizBranchless(
+    const uint8_t *HWY_RESTRICT ref, int16_t *HWY_RESTRICT horz_out, int stride,
+    int32_t ix4, int32_t iy4, int32_t sx4, int alpha, int beta,
+    uint32_t alpha_recip, int start_k, int end_k, int height,
+    const IVec16 round_const, const int reduce_bits_horiz) {
+  const auto sh0_full = GetShuffle0();
+  const auto sh1_full = GetShuffle1();
+  const auto sh2_full = GetShuffle2();
+  const auto sh3_full = GetShuffle3();
+  const uint8_t *HWY_RESTRICT col_ptr = ref + ix4 - 7;
+  int k = start_k;
+
+  if constexpr (BetaZero) {
+    IVec8x16 c0, c1, c2, c3;
+    PrepHoriz1RowReg<HMode>(sx4, alpha_recip, alpha, c0, c1, c2, c3);
+    if constexpr (uint8xN_tag.MaxBlocks() >= 3) {
+      constexpr hn::Repartition<int8_t, decltype(uint8xN_tag)> i8_tag;
+      const auto vc0 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_tag, c0));
+      const auto vc1 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_tag, c1));
+      const auto vc2 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_tag, c2));
+      const auto vc3 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_tag, c3));
+      const int s2 = stride * 2, s3 = stride * 3;
+      for (; k <= end_k - 4; k += 4) {
+        const auto src =
+            Clamped
+                ? LoadRowsClamped(uint8xN_tag, col_ptr, stride, iy4 + k, height)
+                : LoadRowsInterior(uint8xN_tag, col_ptr + (iy4 + k) * stride,
+                                   stride, s2, s3);
+        FilterHorizReg(uint8xN_tag, src, vc0, vc1, vc2, vc3, sh0_full, sh1_full,
+                       sh2_full, sh3_full, round_const, reduce_bits_horiz,
+                       horz_out + (k + 7) * 8);
+      }
+    }
+    if constexpr (uint8xN_tag.MaxBlocks() >= 2) {
+      constexpr hn::Repartition<int8_t, decltype(uint8x32_tag)> i8_32;
+      const auto vc0 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_32, c0));
+      const auto vc1 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_32, c1));
+      const auto vc2 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_32, c2));
+      const auto vc3 = hn::BroadcastBlock<0>(hn::ResizeBitCast(i8_32, c3));
+      const auto sh0 = hn::ResizeBitCast(uint8x32_tag, sh0_full);
+      const auto sh1 = hn::ResizeBitCast(uint8x32_tag, sh1_full);
+      const auto sh2 = hn::ResizeBitCast(uint8x32_tag, sh2_full);
+      const auto sh3 = hn::ResizeBitCast(uint8x32_tag, sh3_full);
+      const uint8_t *HWY_RESTRICT rptr = col_ptr + (iy4 + k) * stride;
+      for (; k <= end_k - 2; k += 2, rptr += 2 * stride) {
+        const auto src =
+            Clamped ? LoadRowsClamped(uint8x32_tag, col_ptr, stride, iy4 + k,
+                                      height)
+                    : LoadRowsInterior(uint8x32_tag, rptr, stride, 0, 0);
+        FilterHorizReg(uint8x32_tag, src, vc0, vc1, vc2, vc3, sh0, sh1, sh2,
+                       sh3, round_const, reduce_bits_horiz,
+                       horz_out + (k + 7) * 8);
+      }
+    }
+    const auto sh0 = hn::ResizeBitCast(uint8x16_tag, sh0_full);
+    const auto sh1 = hn::ResizeBitCast(uint8x16_tag, sh1_full);
+    const auto sh2 = hn::ResizeBitCast(uint8x16_tag, sh2_full);
+    const auto sh3 = hn::ResizeBitCast(uint8x16_tag, sh3_full);
+    for (; k < end_k; ++k) {
+      const int iy = Clamped ? clamp(iy4 + k, 0, height - 1) : (iy4 + k);
+      const auto src = hn::LoadU(uint8x16_tag, col_ptr + iy * stride);
+      FilterHorizReg(uint8x16_tag, src, c0, c1, c2, c3, sh0, sh1, sh2, sh3,
+                     round_const, reduce_bits_horiz, horz_out + (k + 7) * 8);
+    }
+  } else {
+    int32_t sx = sx4 + beta * (k + 4);
+    if constexpr (uint8xN_tag.MaxBlocks() >= 2) {
+      constexpr hn::Repartition<int8_t, decltype(uint8x32_tag)> i8_32;
+      const auto sh0 = hn::ResizeBitCast(uint8x32_tag, sh0_full);
+      const auto sh1 = hn::ResizeBitCast(uint8x32_tag, sh1_full);
+      const auto sh2 = hn::ResizeBitCast(uint8x32_tag, sh2_full);
+      const auto sh3 = hn::ResizeBitCast(uint8x32_tag, sh3_full);
+      const uint8_t *HWY_RESTRICT rptr = col_ptr + (iy4 + k) * stride;
+      for (; k <= end_k - 2; k += 2, sx += 2 * beta, rptr += 2 * stride) {
+        const auto src =
+            Clamped ? LoadRowsClamped(uint8x32_tag, col_ptr, stride, iy4 + k,
+                                      height)
+                    : LoadRowsInterior(uint8x32_tag, rptr, stride, 0, 0);
+        hn::VFromD<decltype(i8_32)> vc0, vc1, vc2, vc3;
+        PrepHoriz2RowReg<HMode>(i8_32, sx, beta, alpha_recip, alpha, vc0, vc1,
+                                vc2, vc3);
+        FilterHorizReg(uint8x32_tag, src, vc0, vc1, vc2, vc3, sh0, sh1, sh2,
+                       sh3, round_const, reduce_bits_horiz,
+                       horz_out + (k + 7) * 8);
+      }
+    }
+    if (k < end_k) {
+      const auto sh0 = hn::ResizeBitCast(uint8x16_tag, sh0_full);
+      const auto sh1 = hn::ResizeBitCast(uint8x16_tag, sh1_full);
+      const auto sh2 = hn::ResizeBitCast(uint8x16_tag, sh2_full);
+      const auto sh3 = hn::ResizeBitCast(uint8x16_tag, sh3_full);
+      for (; k < end_k; ++k, sx += beta) {
+        const int iy = Clamped ? clamp(iy4 + k, 0, height - 1) : (iy4 + k);
+        const auto src = hn::LoadU(uint8x16_tag, col_ptr + iy * stride);
+        IVec8x16 c0, c1, c2, c3;
+        PrepHoriz1RowReg<HMode>(sx, alpha_recip, alpha, c0, c1, c2, c3);
+        FilterHorizReg(uint8x16_tag, src, c0, c1, c2, c3, sh0, sh1, sh2, sh3,
+                       round_const, reduce_bits_horiz, horz_out + (k + 7) * 8);
+      }
+    }
+  }
+}
+
+template <bool IsCompound>
+HWY_ATTR HWY_INLINE void StoreVertFast(IVec32 res_lo, IVec32 res_hi,
+                                       const IVec16 wt,
+                                       const IVec16 res_sub_round_const,
+                                       uint8_t *HWY_RESTRICT pred,
+                                       ConvolveParams *HWY_RESTRICT conv_params,
+                                       int i, int j, int row,
+                                       const int reduce_bits_vert, int p_stride,
+                                       int p_width, const int round_bits) {
+  if constexpr (!IsCompound) {
+    const auto rlo = (reduce_bits_vert == 11)
+                         ? hn::ShiftRight<11>(res_lo)
+                         : hn::ShiftRightSame(res_lo, reduce_bits_vert);
+    if (p_width == 4) {
+      const auto r16 = hn::ReorderDemote2To(int16xN_tag, rlo, rlo);
+      const auto r8 = hn::ReorderDemote2To(uint8xN_tag, r16, r16);
+      StoreRows(uint8x4_tag, uint8xN_tag, r8, p_stride, i + row, j, pred);
+    } else {
+      const auto rhi = (reduce_bits_vert == 11)
+                           ? hn::ShiftRight<11>(res_hi)
+                           : hn::ShiftRightSame(res_hi, reduce_bits_vert);
+      const auto r16 = hn::ReorderDemote2To(int16xN_tag, rlo, rhi);
+      const auto r8 = hn::ReorderDemote2To(uint8xN_tag, r16, r16);
+      StoreRows(uint8x8_tag, uint8xN_tag, r8, p_stride, i + row, j, pred);
+    }
+  } else {
+    StoreVerticalFilterOutput(res_lo, res_hi, wt, res_sub_round_const, pred,
+                              conv_params, i, j, row, reduce_bits_vert,
+                              p_stride, p_width, round_bits);
+  }
+}
+
+template <SmallShearMode VMode, bool DeltaZero, bool IsCompound>
+HWY_ATTR HWY_INLINE void WarpVertBranchless(
+    uint8_t *HWY_RESTRICT pred, const int16_t *HWY_RESTRICT horz_out,
+    ConvolveParams *HWY_RESTRICT conv_params, int gamma, int delta,
+    uint32_t gamma_recip, int p_height, int p_stride, int p_width, int i, int j,
+    int32_t sy4, const int reduce_bits_vert, const IVec32 res_add_const,
+    const int round_bits, const IVec16 res_sub_round_const, const IVec16 wt) {
+  constexpr int kStep = static_cast<int>(int16xN_tag.MaxBlocks());
+  IVec16 lo0, lo1, lo2 = hn::Undefined(int16xN_tag), lo3;
+  IVec16 hi0, hi1, hi2 = hn::Undefined(int16xN_tag), hi3;
+  if constexpr (kStep >= 3) {
+    const auto h0 = hn::Load(int16xN_tag, horz_out + 0 * 8);
+    const auto h1 = hn::LoadU(int16xN_tag, horz_out + 1 * 8);
+    const auto h2 = hn::LoadU(int16xN_tag, horz_out + 2 * 8);
+    const auto h3 = hn::LoadU(int16xN_tag, horz_out + 3 * 8);
+    lo0 = hn::InterleaveLower(int16xN_tag, h0, h1);
+    hi0 = hn::InterleaveUpper(int16xN_tag, h0, h1);
+    lo1 = hn::InterleaveLower(int16xN_tag, h2, h3);
+    hi1 = hn::InterleaveUpper(int16xN_tag, h2, h3);
+  } else if constexpr (kStep == 2) {
+    const auto h0 = hn::Load(int16xN_tag, horz_out + 0 * 8);
+    const auto h1 = hn::LoadU(int16xN_tag, horz_out + 1 * 8);
+    const auto h2 = hn::Load(int16xN_tag, horz_out + 2 * 8);
+    const auto h3 = hn::LoadU(int16xN_tag, horz_out + 3 * 8);
+    const auto h4 = hn::Load(int16xN_tag, horz_out + 4 * 8);
+    const auto h5 = hn::LoadU(int16xN_tag, horz_out + 5 * 8);
+    lo0 = hn::InterleaveLower(int16xN_tag, h0, h1);
+    hi0 = hn::InterleaveUpper(int16xN_tag, h0, h1);
+    lo1 = hn::InterleaveLower(int16xN_tag, h2, h3);
+    hi1 = hn::InterleaveUpper(int16xN_tag, h2, h3);
+    lo2 = hn::InterleaveLower(int16xN_tag, h4, h5);
+    hi2 = hn::InterleaveUpper(int16xN_tag, h4, h5);
+  } else {
+    const auto h0 = hn::Load(int16xN_tag, horz_out + 0 * 8);
+    const auto h1 = hn::Load(int16xN_tag, horz_out + 1 * 8);
+    const auto h2 = hn::Load(int16xN_tag, horz_out + 2 * 8);
+    const auto h3 = hn::Load(int16xN_tag, horz_out + 3 * 8);
+    const auto h4 = hn::Load(int16xN_tag, horz_out + 4 * 8);
+    const auto h5 = hn::Load(int16xN_tag, horz_out + 5 * 8);
+    lo0 = hn::InterleaveLower(int16xN_tag, h0, h1);
+    hi0 = hn::InterleaveUpper(int16xN_tag, h0, h1);
+    lo1 = hn::InterleaveLower(int16xN_tag, h2, h3);
+    hi1 = hn::InterleaveUpper(int16xN_tag, h2, h3);
+    lo2 = hn::InterleaveLower(int16xN_tag, h4, h5);
+    hi2 = hn::InterleaveUpper(int16xN_tag, h4, h5);
+  }
+
+  IVec16 ce0, ce1, ce2, ce3, co0, co1, co2, co3;
+  if constexpr (DeltaZero) {
+    hn::Vec<decltype(int16x8_tag)> e0, e1, e2, e3, o0, o1, o2, o3;
+    PrepVert1RowReg<VMode>(sy4, gamma_recip, gamma, e0, e1, e2, e3, o0, o1, o2,
+                           o3);
+    ce0 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, e0));
+    ce1 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, e1));
+    ce2 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, e2));
+    ce3 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, e3));
+    co0 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, o0));
+    co1 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, o1));
+    co2 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, o2));
+    co3 = hn::BroadcastBlock<0>(hn::ResizeBitCast(int16xN_tag, o3));
+  }
+
+  const int end_row = AOMMIN(8, p_height - i);
+  int32_t sy = sy4;
+  for (int row = 0; row < end_row; row += kStep, sy += kStep * delta) {
+    if constexpr (!DeltaZero) {
+      PrepVertNRowReg<VMode>(sy, delta, gamma_recip, gamma, ce0, ce1, ce2, ce3,
+                             co0, co1, co2, co3);
+    }
+    if constexpr (kStep >= 3) {
+      const auto h4 = hn::Load(int16xN_tag, horz_out + (row + 4) * 8);
+      const auto h5 = hn::LoadU(int16xN_tag, horz_out + (row + 5) * 8);
+      const auto h6 = hn::LoadU(int16xN_tag, horz_out + (row + 6) * 8);
+      const auto h7 = hn::LoadU(int16xN_tag, horz_out + (row + 7) * 8);
+      lo2 = hn::InterleaveLower(int16xN_tag, h4, h5);
+      hi2 = hn::InterleaveUpper(int16xN_tag, h4, h5);
+      lo3 = hn::InterleaveLower(int16xN_tag, h6, h7);
+      hi3 = hn::InterleaveUpper(int16xN_tag, h6, h7);
+    } else {
+      const auto h6 = hn::Load(int16xN_tag, horz_out + (row + 6) * 8);
+      const auto h7 = hn::LoadU(int16xN_tag, horz_out + (row + 7) * 8);
+      lo3 = hn::InterleaveLower(int16xN_tag, h6, h7);
+      hi3 = hn::InterleaveUpper(int16xN_tag, h6, h7);
+    }
+
+    const auto ev = hn::Add(
+        hn::Add(res_add_const, hn::WidenMulPairwiseAdd(int32xN_tag, lo0, ce0)),
+        hn::Add(hn::WidenMulPairwiseAdd(int32xN_tag, lo1, ce1),
+                hn::Add(hn::WidenMulPairwiseAdd(int32xN_tag, lo2, ce2),
+                        hn::WidenMulPairwiseAdd(int32xN_tag, lo3, ce3))));
+    if constexpr (VMode == SmallShearMode::kZero) {
+      const auto od = hn::Add(
+          hn::Add(res_add_const,
+                  hn::WidenMulPairwiseAdd(int32xN_tag, hi0, ce0)),
+          hn::Add(hn::WidenMulPairwiseAdd(int32xN_tag, hi1, ce1),
+                  hn::Add(hn::WidenMulPairwiseAdd(int32xN_tag, hi2, ce2),
+                          hn::WidenMulPairwiseAdd(int32xN_tag, hi3, ce3))));
+      StoreVertFast<IsCompound>(hn::InterleaveLower(int32xN_tag, ev, od),
+                                hn::InterleaveUpper(int32xN_tag, ev, od), wt,
+                                res_sub_round_const, pred, conv_params, i, j,
+                                row, reduce_bits_vert, p_stride, p_width,
+                                round_bits);
+    } else {
+      const auto od = hn::Add(
+          hn::Add(res_add_const,
+                  hn::WidenMulPairwiseAdd(int32xN_tag, hi0, co0)),
+          hn::Add(hn::WidenMulPairwiseAdd(int32xN_tag, hi1, co1),
+                  hn::Add(hn::WidenMulPairwiseAdd(int32xN_tag, hi2, co2),
+                          hn::WidenMulPairwiseAdd(int32xN_tag, hi3, co3))));
+      StoreVertFast<IsCompound>(hn::InterleaveLower(int32xN_tag, ev, od),
+                                hn::InterleaveUpper(int32xN_tag, ev, od), wt,
+                                res_sub_round_const, pred, conv_params, i, j,
+                                row, reduce_bits_vert, p_stride, p_width,
+                                round_bits);
+    }
+
+    if (row + kStep < end_row) {
+      if constexpr (kStep >= 3) {
+        lo0 = lo2;
+        lo1 = lo3;
+        hi0 = hi2;
+        hi1 = hi3;
+      } else if constexpr (kStep == 2) {
+        lo0 = lo1;
+        lo1 = lo2;
+        lo2 = lo3;
+        hi0 = hi1;
+        hi1 = hi2;
+        hi2 = hi3;
+      } else {
+        lo0 = hn::InterleaveEven(hn::ShiftRightLanes<1>(int16xN_tag, lo0), lo1);
+        lo1 = hn::InterleaveEven(hn::ShiftRightLanes<1>(int16xN_tag, lo1), lo2);
+        lo2 = hn::InterleaveEven(hn::ShiftRightLanes<1>(int16xN_tag, lo2), lo3);
+        hi0 = hn::InterleaveEven(hn::ShiftRightLanes<1>(int16xN_tag, hi0), hi1);
+        hi1 = hn::InterleaveEven(hn::ShiftRightLanes<1>(int16xN_tag, hi1), hi2);
+        hi2 = hn::InterleaveEven(hn::ShiftRightLanes<1>(int16xN_tag, hi2), hi3);
+      }
+    }
+  }
+}
+
+template <bool IsCompound>
+HWY_ATTR AOM_WARP_HOT void WarpAffineRun(
     const int32_t *HWY_RESTRICT mat, const uint8_t *HWY_RESTRICT ref, int width,
     int height, int stride, uint8_t *HWY_RESTRICT pred, int p_col, int p_row,
     int p_width, int p_height, int p_stride, int subsampling_x,
     int subsampling_y, ConvolveParams *HWY_RESTRICT conv_params, int16_t alpha,
     int16_t beta, int16_t gamma, int16_t delta) {
-  int i, j;
-  const int bd = 8;
+  constexpr int bd = 8;
   const int reduce_bits_horiz = conv_params->round_0;
-  const int reduce_bits_vert = conv_params->is_compound
-                                   ? conv_params->round_1
-                                   : 2 * FILTER_BITS - reduce_bits_horiz;
-  const int offset_bits_horiz = bd + FILTER_BITS - 1;
+  const int reduce_bits_vert =
+      IsCompound ? conv_params->round_1 : 2 * FILTER_BITS - reduce_bits_horiz;
+  constexpr int offset_bits_horiz = bd + FILTER_BITS - 1;
   assert(IMPLIES(conv_params->is_compound, conv_params->dst != NULL));
-
-  const int offset_bits_vert = bd + 2 * FILTER_BITS - reduce_bits_horiz;
-  const auto reduce_bits_vert_const =
-      hn::Set(int32xN_tag, ((1 << reduce_bits_vert) >> 1));
-  const auto res_add_const = hn::Set(int32xN_tag, 1 << offset_bits_vert);
-  const int round_bits =
-      2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
-  const int offset_bits = bd + 2 * FILTER_BITS - conv_params->round_0;
   assert(IMPLIES(conv_params->do_average, conv_params->is_compound));
 
   const auto round_const = hn::Set(
       int16xN_tag, (1 << offset_bits_horiz) + ((1 << reduce_bits_horiz) >> 1));
-
-  IVec16 res_sub_const, round_bits_const, wt;
-  UnpackWeightsAndSetRoundConst(conv_params, round_bits, offset_bits,
-                                res_sub_const, round_bits_const, wt);
-  const auto res_sub_round_const = hn::Add(res_sub_const, round_bits_const);
-
+  const int round_bits =
+      2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+  IVec16 res_sub_round_const = hn::Zero(int16xN_tag);
+  IVec16 wt = hn::Zero(int16xN_tag);
   IVec32 res_add_const_1;
-  if (conv_params->is_compound == 1) {
+  if constexpr (IsCompound) {
+    const int offset_bits_vert = bd + 2 * FILTER_BITS - reduce_bits_horiz;
+    const auto reduce_bits_vert_const =
+        hn::Set(int32xN_tag, ((1 << reduce_bits_vert) >> 1));
+    const auto res_add_const = hn::Set(int32xN_tag, 1 << offset_bits_vert);
+    IVec16 res_sub_const, round_bits_const;
+    UnpackWeightsAndSetRoundConst(conv_params, round_bits, offset_bits_vert,
+                                  res_sub_const, round_bits_const, wt);
+    res_sub_round_const = hn::Add(res_sub_const, round_bits_const);
     res_add_const_1 = hn::Add(reduce_bits_vert_const, res_add_const);
   } else {
     res_add_const_1 = hn::Set(int32xN_tag, -(1 << (bd + reduce_bits_vert - 1)) +
                                                ((1 << reduce_bits_vert) >> 1));
   }
+
   const int32_t const1 = alpha * (-4) + beta * (-4) +
                          (1 << (WARPEDDIFF_PREC_BITS - 1)) +
                          (WARPEDPIXEL_PREC_SHIFTS << WARPEDDIFF_PREC_BITS);
   const int32_t const2 = gamma * (-4) + delta * (-4) +
                          (1 << (WARPEDDIFF_PREC_BITS - 1)) +
                          (WARPEDPIXEL_PREC_SHIFTS << WARPEDDIFF_PREC_BITS);
-  const int32_t const3 = ((1 << WARP_PARAM_REDUCE_BITS) - 1);
+  constexpr int32_t const3 = ((1 << WARP_PARAM_REDUCE_BITS) - 1);
   const int16_t const4 = (1 << (bd + FILTER_BITS - reduce_bits_horiz - 1));
   const int16_t const5 = (1 << (FILTER_BITS - reduce_bits_horiz));
 
@@ -1491,169 +1507,187 @@ HWY_ATTR inline void WarpAffineTemplate(
       static_cast<int64_t>(mat[3]) * (8 << subsampling_y);
   const int64_t dst_y_stride_i =
       static_cast<int64_t>(mat[5]) * (8 << subsampling_y);
-
   const int32_t src_x_0 = (p_col + 4) << subsampling_x;
   const int32_t src_y_0 = (p_row + 4) << subsampling_y;
-  const int64_t dst_x_start = static_cast<int64_t>(mat[2]) * src_x_0 +
-                              static_cast<int64_t>(mat[3]) * src_y_0 +
-                              static_cast<int64_t>(mat[0]);
-  const int64_t dst_y_start = static_cast<int64_t>(mat[4]) * src_x_0 +
-                              static_cast<int64_t>(mat[5]) * src_y_0 +
-                              static_cast<int64_t>(mat[1]);
+  int64_t dst_x_col = static_cast<int64_t>(mat[2]) * src_x_0 +
+                      static_cast<int64_t>(mat[3]) * src_y_0 +
+                      static_cast<int64_t>(mat[0]);
+  int64_t dst_y_col = static_cast<int64_t>(mat[4]) * src_x_0 +
+                      static_cast<int64_t>(mat[5]) * src_y_0 +
+                      static_cast<int64_t>(mat[1]);
 
-  int64_t dst_x_row = dst_x_start;
-  int64_t dst_y_row = dst_y_start;
+  const uint32_t alpha_recip = WarpSmallRecip(alpha);
+  const uint32_t gamma_recip = WarpSmallRecip(gamma);
+  const int hmode = (alpha == 0)                   ? 0
+                    : (alpha > 0 && alpha <= 146)  ? 1
+                    : (alpha < 0 && alpha >= -146) ? 2
+                                                   : 3;
+  const int vmode = (gamma == 0)                   ? 0
+                    : (gamma > 0 && gamma <= 146)  ? 1
+                    : (gamma < 0 && gamma >= -146) ? 2
+                                                   : 3;
 
-  for (i = 0; i < p_height; i += 8) {
-    int64_t dst_x = dst_x_row;
-    int64_t dst_y = dst_y_row;
-    for (j = 0; j < p_width; j += 8) {
-      HWY_ALIGN int16_t horz_out[8 * 16 + hn::MaxLanes(int16xN_tag)];
+  HWY_ALIGN int16_t horz_out[8 * 16 + hn::MaxLanes(int16xN_tag)];
+  hn::Store(hn::Zero(int16x8_tag), int16x8_tag, horz_out + 15 * 8);
+
+  // Column-major 8x8 tile loop: zero data-dependent inner-loop branches;
+  // reuses 7/15 overlapping horizontal rows whenever vertically adjacent tiles
+  // share identical source row/phase steps (d == 0, or matching uniform/split
+  // phase for beta == 0).
+  for (int j = 0; j < p_width; j += 8) {
+    int64_t dst_x = dst_x_col;
+    int64_t dst_y = dst_y_col;
+    bool prev_interior = false;
+    int32_t prev_ix4 = 0, prev_iy4 = 0, prev_sx4 = 0;
+
+    for (int i = 0; i < p_height; i += 8) {
       const int64_t x4 = dst_x >> subsampling_x;
       const int64_t y4 = dst_y >> subsampling_y;
+      const int32_t ix4 = static_cast<int32_t>(x4 >> WARPEDMODEL_PREC_BITS);
+      int32_t sx4 =
+          static_cast<int32_t>(x4 & ((1 << WARPEDMODEL_PREC_BITS) - 1));
+      const int32_t iy4 = static_cast<int32_t>(y4 >> WARPEDMODEL_PREC_BITS);
+      int32_t sy4 =
+          static_cast<int32_t>(y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1));
+      sx4 = (sx4 + const1) & ~const3;
+      sy4 = (sy4 + const2) & ~const3;
 
-      int32_t ix4 = static_cast<int32_t>(x4 >> WARPEDMODEL_PREC_BITS);
-      int32_t sx4 = x4 & ((1 << WARPEDMODEL_PREC_BITS) - 1);
-      int32_t iy4 = static_cast<int32_t>(y4 >> WARPEDMODEL_PREC_BITS);
-      int32_t sy4 = y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1);
-
-      // Add in all the constant terms, including rounding and offset
-      sx4 += const1;
-      sy4 += const2;
-
-      sx4 &= ~const3;
-      sy4 &= ~const3;
-
-      // Horizontal filter
-      // If the block is aligned such that, after clamping, every sample
-      // would be taken from the leftmost/rightmost column, then we can
-      // skip the expensive horizontal filter.
-
-      if (ix4 <= -7) {
-        WarpHorizontalFilterOutOfBoundsSet(ref, height, stride, p_height, i,
-                                           iy4, const4, const5, 0, horz_out);
-      } else if (ix4 >= width + 6) {
-        WarpHorizontalFilterOutOfBoundsSet(ref, height, stride, p_height, i,
-                                           iy4, const4, const5, width - 1,
-                                           horz_out);
-      } else if (((ix4 - 7) < 0) || ((ix4 + 9) > width)) {
-        WarpHorizontalFilterOutOfBoundsPad(
-            ref, stride, ix4, iy4, sx4, alpha, beta, p_height, width, height, i,
-            round_const, reduce_bits_horiz, horz_out);
-      } else {
-        if (iy4 - 7 >= 0 && iy4 + 7 < height) {
-          if constexpr (HorizFilter == HorizontalFilterCoeffs::kAlpha0) {
-            WarpHorizontalFilterTemplateInterior<
-                HorizInnerCoeffUpdate, HorizontalFilterCoeffs::kAlpha0>(
-                ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height, i,
-                round_const, reduce_bits_horiz);
-          } else if constexpr (HorizFilter == HorizontalFilterCoeffs::kBeta0) {
-            WarpHorizontalFilterTemplateInterior<
-                HorizInnerCoeffUpdate, HorizontalFilterCoeffs::kBeta0>(
-                ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height, i,
-                round_const, reduce_bits_horiz);
-          } else {
-            WarpHorizontalFilterTemplateInterior<
-                HorizInnerCoeffUpdate, HorizontalFilterCoeffs::kDefault>(
-                ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height, i,
-                round_const, reduce_bits_horiz);
+      if (ix4 >= 7 && ix4 + 9 <= width) {
+        const int end_k = AOMMIN(8, p_height - i);
+        const bool interior = (iy4 >= 7 && iy4 + 7 < height);
+        int start_k = -7;
+        if (interior && prev_interior && ix4 == prev_ix4 &&
+            iy4 == prev_iy4 + 8) {
+          const int32_t d = sx4 - (prev_sx4 + 8 * beta);
+          if (d == 0) {
+            CopyHorzOverlap7Rows(horz_out);
+            start_k = 0;
+          } else if (beta == 0 && d > -1024 && d < 1024) {
+            bool reuse = false;
+            if (hmode == 0) {
+              reuse = (((sx4 ^ prev_sx4) >> WARPEDDIFF_PREC_BITS) == 0);
+            } else if (hmode == 1) {
+              uint32_t b0, s0, b1, s1;
+              SmallStepBaseSplit<false>(sx4, alpha_recip, b0, s0);
+              SmallStepBaseSplit<false>(prev_sx4, alpha_recip, b1, s1);
+              reuse = (b0 == b1 && s0 == s1);
+            } else if (hmode == 2) {
+              uint32_t b0, s0, b1, s1;
+              SmallStepBaseSplit<true>(sx4, alpha_recip, b0, s0);
+              SmallStepBaseSplit<true>(prev_sx4, alpha_recip, b1, s1);
+              reuse = (b0 == b1 && s0 == s1);
+            }
+            if (reuse) {
+              CopyHorzOverlap7Rows(horz_out);
+              start_k = 0;
+            }
           }
+        }
+
+#define CALL_HORIZ(HM, BZ, CL)                                                 \
+  WarpHorizBranchless<HM, BZ, CL>(ref, horz_out, stride, ix4, iy4, sx4, alpha, \
+                                  beta, alpha_recip, start_k, end_k, height,   \
+                                  round_const, reduce_bits_horiz)
+        if (interior) {
+          if (beta != 0) {
+            if (hmode == 1)
+              CALL_HORIZ(SmallShearMode::kSmallPos, false, false);
+            else if (hmode == 2)
+              CALL_HORIZ(SmallShearMode::kSmallNeg, false, false);
+            else if (hmode == 3)
+              CALL_HORIZ(SmallShearMode::kLarge, false, false);
+            else
+              CALL_HORIZ(SmallShearMode::kZero, false, false);
+          } else {
+            if (hmode == 0)
+              CALL_HORIZ(SmallShearMode::kZero, true, false);
+            else if (hmode == 1)
+              CALL_HORIZ(SmallShearMode::kSmallPos, true, false);
+            else if (hmode == 2)
+              CALL_HORIZ(SmallShearMode::kSmallNeg, true, false);
+            else
+              CALL_HORIZ(SmallShearMode::kLarge, true, false);
+          }
+          prev_interior = (end_k == 8);
+          prev_ix4 = ix4;
+          prev_iy4 = iy4;
+          prev_sx4 = sx4;
         } else {
-          if constexpr (HorizFilter == HorizontalFilterCoeffs::kAlpha0) {
-            WarpHorizontalFilterTemplate<HorizInnerCoeffUpdate,
-                                         HorizontalFilterCoeffs::kAlpha0>(
-                ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height,
-                height, i, round_const, reduce_bits_horiz);
-          } else if constexpr (HorizFilter == HorizontalFilterCoeffs::kBeta0) {
-            WarpHorizontalFilterTemplate<HorizInnerCoeffUpdate,
-                                         HorizontalFilterCoeffs::kBeta0>(
-                ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height,
-                height, i, round_const, reduce_bits_horiz);
-          } else {
-            WarpHorizontalFilterTemplate<HorizInnerCoeffUpdate,
-                                         HorizontalFilterCoeffs::kDefault>(
-                ref, horz_out, stride, ix4, iy4, sx4, alpha, beta, p_height,
-                height, i, round_const, reduce_bits_horiz);
-          }
+          if (hmode == 0)
+            CALL_HORIZ(SmallShearMode::kZero, false, true);
+          else if (hmode == 1)
+            CALL_HORIZ(SmallShearMode::kSmallPos, false, true);
+          else if (hmode == 2)
+            CALL_HORIZ(SmallShearMode::kSmallNeg, false, true);
+          else
+            CALL_HORIZ(SmallShearMode::kLarge, false, true);
+          prev_interior = false;
+        }
+#undef CALL_HORIZ
+      } else {
+        prev_interior = false;
+        if (ix4 <= -7) {
+          WarpHorizontalFilterOutOfBoundsSet(ref, height, stride, p_height, i,
+                                             iy4, const4, const5, 0, horz_out);
+        } else if (ix4 >= width + 6) {
+          WarpHorizontalFilterOutOfBoundsSet(ref, height, stride, p_height, i,
+                                             iy4, const4, const5, width - 1,
+                                             horz_out);
+        } else {
+          WarpHorizontalFilterOutOfBoundsPad(
+              ref, stride, ix4, iy4, sx4, alpha, beta, p_height, width, height,
+              i, round_const, reduce_bits_horiz, horz_out);
         }
       }
 
-      // Vertical filter
-      WarpVerticalFilterTemplate<VertInnerCoeffUpdate, VertFilter>(
-          pred, horz_out, conv_params, gamma, delta, p_height, p_stride,
-          p_width, i, j, sy4, reduce_bits_vert, res_add_const_1, round_bits,
-          res_sub_round_const, wt);
+#define CALL_VERT(VM, DZ)                                               \
+  WarpVertBranchless<VM, DZ, IsCompound>(                               \
+      pred, horz_out, conv_params, gamma, delta, gamma_recip, p_height, \
+      p_stride, p_width, i, j, sy4, reduce_bits_vert, res_add_const_1,  \
+      round_bits, res_sub_round_const, wt)
+      if (delta != 0) {
+        if (vmode == 1)
+          CALL_VERT(SmallShearMode::kSmallPos, false);
+        else if (vmode == 2)
+          CALL_VERT(SmallShearMode::kSmallNeg, false);
+        else if (vmode == 3)
+          CALL_VERT(SmallShearMode::kLarge, false);
+        else
+          CALL_VERT(SmallShearMode::kZero, false);
+      } else {
+        if (vmode == 0)
+          CALL_VERT(SmallShearMode::kZero, true);
+        else if (vmode == 1)
+          CALL_VERT(SmallShearMode::kSmallPos, true);
+        else if (vmode == 2)
+          CALL_VERT(SmallShearMode::kSmallNeg, true);
+        else
+          CALL_VERT(SmallShearMode::kLarge, true);
+      }
+#undef CALL_VERT
 
-      dst_x += dst_x_stride_j;
-      dst_y += dst_y_stride_j;
+      dst_x += dst_x_stride_i;
+      dst_y += dst_y_stride_i;
     }
-    dst_x_row += dst_x_stride_i;
-    dst_y_row += dst_y_stride_i;
+    dst_x_col += dst_x_stride_j;
+    dst_y_col += dst_y_stride_j;
   }
 }
 
-template <bool HorizInnerCoeffUpdate, HorizontalFilterCoeffs HorizFilter>
-HWY_ATTR inline void WarpAffineHorizDispatched(
+HWY_ATTR AOM_WARP_HOT void WarpAffine(
     const int32_t *HWY_RESTRICT mat, const uint8_t *HWY_RESTRICT ref, int width,
     int height, int stride, uint8_t *HWY_RESTRICT pred, int p_col, int p_row,
     int p_width, int p_height, int p_stride, int subsampling_x,
     int subsampling_y, ConvolveParams *HWY_RESTRICT conv_params, int16_t alpha,
     int16_t beta, int16_t gamma, int16_t delta) {
-  if (gamma == 0 && delta == 0) {
-    WarpAffineTemplate<HorizInnerCoeffUpdate, HorizFilter, false,
-                       VerticalFilterCoeffs::kGamma0>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
-  } else if (gamma == 0 && delta != 0) {
-    WarpAffineTemplate<HorizInnerCoeffUpdate, HorizFilter, true,
-                       VerticalFilterCoeffs::kGamma0>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
-  } else if (gamma != 0 && delta == 0) {
-    WarpAffineTemplate<HorizInnerCoeffUpdate, HorizFilter, false,
-                       VerticalFilterCoeffs::kDelta0>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
+  if (conv_params->is_compound) {
+    WarpAffineRun<true>(mat, ref, width, height, stride, pred, p_col, p_row,
+                        p_width, p_height, p_stride, subsampling_x,
+                        subsampling_y, conv_params, alpha, beta, gamma, delta);
   } else {
-    WarpAffineTemplate<HorizInnerCoeffUpdate, HorizFilter, true,
-                       VerticalFilterCoeffs::kDefault>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
-  }
-}
-
-HWY_ATTR void WarpAffine(const int32_t *HWY_RESTRICT mat,
-                         const uint8_t *HWY_RESTRICT ref, int width, int height,
-                         int stride, uint8_t *HWY_RESTRICT pred, int p_col,
-                         int p_row, int p_width, int p_height, int p_stride,
-                         int subsampling_x, int subsampling_y,
-                         ConvolveParams *HWY_RESTRICT conv_params,
-                         int16_t alpha, int16_t beta, int16_t gamma,
-                         int16_t delta) {
-  if (alpha == 0 && beta == 0) {
-    WarpAffineHorizDispatched<false, HorizontalFilterCoeffs::kAlpha0>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
-  } else if (alpha == 0 && beta != 0) {
-    WarpAffineHorizDispatched<true, HorizontalFilterCoeffs::kAlpha0>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
-  } else if (alpha != 0 && beta == 0) {
-    WarpAffineHorizDispatched<false, HorizontalFilterCoeffs::kBeta0>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
-  } else {
-    WarpAffineHorizDispatched<true, HorizontalFilterCoeffs::kDefault>(
-        mat, ref, width, height, stride, pred, p_col, p_row, p_width, p_height,
-        p_stride, subsampling_x, subsampling_y, conv_params, alpha, beta, gamma,
-        delta);
+    WarpAffineRun<false>(mat, ref, width, height, stride, pred, p_col, p_row,
+                         p_width, p_height, p_stride, subsampling_x,
+                         subsampling_y, conv_params, alpha, beta, gamma, delta);
   }
 }
 
@@ -1668,7 +1702,7 @@ HWY_ATTR void WarpAffine(const int32_t *HWY_RESTRICT mat,
       int subsampling_x, int subsampling_y,                                  \
       ConvolveParams *HWY_RESTRICT conv_params, int16_t alpha, int16_t beta, \
       int16_t gamma, int16_t delta);                                         \
-  HWY_ATTR void av1_warp_affine_##suffix(                                    \
+  HWY_ATTR AOM_WARP_HOT void av1_warp_affine_##suffix(                       \
       const int32_t *HWY_RESTRICT mat, const uint8_t *HWY_RESTRICT ref,      \
       int width, int height, int stride, uint8_t *HWY_RESTRICT pred,         \
       int p_col, int p_row, int p_width, int p_height, int p_stride,         \
