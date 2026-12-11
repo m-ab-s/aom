@@ -154,60 +154,71 @@ int64_t av1_block_error_lp_avx2(const int16_t *coeff, const int16_t *dqcoeff,
 
 int64_t av1_block_error_avx2(const tran_low_t *coeff, const tran_low_t *dqcoeff,
                              intptr_t block_size, int64_t *ssz) {
-  __m256i sse_reg, ssz_reg, coeff_reg, dqcoeff_reg;
-  __m256i exp_dqcoeff_lo, exp_dqcoeff_hi, exp_coeff_lo, exp_coeff_hi;
-  __m256i sse_reg_64hi, ssz_reg_64hi;
-  __m128i sse_reg128, ssz_reg128;
-  int64_t sse;
-  int i;
-  const __m256i zero_reg = _mm256_setzero_si256();
+  const __m256i zero = _mm256_setzero_si256();
+  __m256i sse_reg = zero;
+  __m256i ssz_reg = zero;
+  intptr_t i = 0;
 
-  // init sse and ssz registerd to zero
-  sse_reg = _mm256_setzero_si256();
-  ssz_reg = _mm256_setzero_si256();
-
-  for (i = 0; i < block_size; i += 16) {
-    // load 32 bytes from coeff and dqcoeff
-    read_coeff(coeff, i, &coeff_reg);
-    read_coeff(dqcoeff, i, &dqcoeff_reg);
-    // dqcoeff - coeff
-    dqcoeff_reg = _mm256_sub_epi16(dqcoeff_reg, coeff_reg);
-    // madd (dqcoeff - coeff)
-    dqcoeff_reg = _mm256_madd_epi16(dqcoeff_reg, dqcoeff_reg);
-    // madd coeff
-    coeff_reg = _mm256_madd_epi16(coeff_reg, coeff_reg);
-    // expand each double word of madd (dqcoeff - coeff) to quad word
-    exp_dqcoeff_lo = _mm256_unpacklo_epi32(dqcoeff_reg, zero_reg);
-    exp_dqcoeff_hi = _mm256_unpackhi_epi32(dqcoeff_reg, zero_reg);
-    // expand each double word of madd (coeff) to quad word
-    exp_coeff_lo = _mm256_unpacklo_epi32(coeff_reg, zero_reg);
-    exp_coeff_hi = _mm256_unpackhi_epi32(coeff_reg, zero_reg);
-    // add each quad word of madd (dqcoeff - coeff) and madd (coeff)
-    sse_reg = _mm256_add_epi64(sse_reg, exp_dqcoeff_lo);
-    ssz_reg = _mm256_add_epi64(ssz_reg, exp_coeff_lo);
-    sse_reg = _mm256_add_epi64(sse_reg, exp_dqcoeff_hi);
-    ssz_reg = _mm256_add_epi64(ssz_reg, exp_coeff_hi);
+  // Process 32 coefficients per iteration and add the two madd results in
+  // 32 bits before widening to 64 bits. This cannot overflow unless all four
+  // int16 inputs to a 32-bit lane are -32768: otherwise the sum is at most
+  // 2^31 + 2 * 32767^2 < 2^32.
+  for (; i + 32 <= block_size; i += 32) {
+    __m256i c0, c1, dq0, dq1;
+    read_coeff(coeff, i, &c0);
+    read_coeff(coeff, i + 16, &c1);
+    read_coeff(dqcoeff, i, &dq0);
+    read_coeff(dqcoeff, i + 16, &dq1);
+    const __m256i c2 =
+        _mm256_add_epi32(_mm256_madd_epi16(c0, c0), _mm256_madd_epi16(c1, c1));
+    const __m256i c2_sum = _mm256_add_epi64(_mm256_unpacklo_epi32(c2, zero),
+                                            _mm256_unpackhi_epi32(c2, zero));
+    ssz_reg = _mm256_add_epi64(ssz_reg, c2_sum);
+    const __m256i dq_any = _mm256_or_si256(dq0, dq1);
+    if (_mm256_testz_si256(dq_any, dq_any)) {
+      // All dqcoeffs are zero, so (dqcoeff - coeff)^2 == coeff^2. This also
+      // holds for the int16 wraparound of 0 - (-32768).
+      sse_reg = _mm256_add_epi64(sse_reg, c2_sum);
+    } else {
+      const __m256i d0 = _mm256_sub_epi16(dq0, c0);
+      const __m256i d1 = _mm256_sub_epi16(dq1, c1);
+      const __m256i d2 = _mm256_add_epi32(_mm256_madd_epi16(d0, d0),
+                                          _mm256_madd_epi16(d1, d1));
+      sse_reg = _mm256_add_epi64(sse_reg, _mm256_unpacklo_epi32(d2, zero));
+      sse_reg = _mm256_add_epi64(sse_reg, _mm256_unpackhi_epi32(d2, zero));
+    }
   }
-  // save the higher 64 bit of each 128 bit lane
-  sse_reg_64hi = _mm256_srli_si256(sse_reg, 8);
-  ssz_reg_64hi = _mm256_srli_si256(ssz_reg, 8);
-  // add the higher 64 bit to the low 64 bit
-  sse_reg = _mm256_add_epi64(sse_reg, sse_reg_64hi);
-  ssz_reg = _mm256_add_epi64(ssz_reg, ssz_reg_64hi);
+  // Remaining 16 coefficients, if any.
+  for (; i < block_size; i += 16) {
+    __m256i c0, dq0;
+    read_coeff(coeff, i, &c0);
+    read_coeff(dqcoeff, i, &dq0);
+    const __m256i d0 = _mm256_sub_epi16(dq0, c0);
+    const __m256i d2 = _mm256_madd_epi16(d0, d0);
+    const __m256i c2 = _mm256_madd_epi16(c0, c0);
+    sse_reg = _mm256_add_epi64(sse_reg, _mm256_unpacklo_epi32(d2, zero));
+    sse_reg = _mm256_add_epi64(sse_reg, _mm256_unpackhi_epi32(d2, zero));
+    ssz_reg = _mm256_add_epi64(ssz_reg, _mm256_unpacklo_epi32(c2, zero));
+    ssz_reg = _mm256_add_epi64(ssz_reg, _mm256_unpackhi_epi32(c2, zero));
+  }
 
-  // add each 64 bit from each of the 128 bit lane of the 256 bit
-  sse_reg128 = _mm_add_epi64(_mm256_castsi256_si128(sse_reg),
-                             _mm256_extractf128_si256(sse_reg, 1));
-
-  ssz_reg128 = _mm_add_epi64(_mm256_castsi256_si128(ssz_reg),
-                             _mm256_extractf128_si256(ssz_reg, 1));
-
-  // store the results
-  _mm_storel_epi64((__m128i *)(&sse), sse_reg128);
-
-  _mm_storel_epi64((__m128i *)(ssz), ssz_reg128);
-  _mm256_zeroupper();
+  // Add the high 64 bits of each 128-bit lane to the low 64 bits, then add
+  // the two 128-bit lanes.
+  sse_reg = _mm256_add_epi64(sse_reg, _mm256_srli_si256(sse_reg, 8));
+  ssz_reg = _mm256_add_epi64(ssz_reg, _mm256_srli_si256(ssz_reg, 8));
+  const __m128i sse128 = _mm_add_epi64(_mm256_castsi256_si128(sse_reg),
+                                       _mm256_extracti128_si256(sse_reg, 1));
+  const __m128i ssz128 = _mm_add_epi64(_mm256_castsi256_si128(ssz_reg),
+                                       _mm256_extracti128_si256(ssz_reg, 1));
+#if AOM_ARCH_X86_64
+  *ssz = _mm_cvtsi128_si64(ssz128);
+  return _mm_cvtsi128_si64(sse128);
+#else
+  _mm_storel_epi64((__m128i *)ssz, ssz128);
+  int64_t sse;
+  _mm_storel_epi64((__m128i *)&sse, sse128);
   return sse;
+#endif  // AOM_ARCH_X86_64
 }
 
 // Gather 8 quantization matrix weights indexed by scan_ptr[0..7] into two
