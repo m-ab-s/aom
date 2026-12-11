@@ -1397,6 +1397,17 @@ static inline __m256i load_shuffled_u8_to_epi16(const uint8_t *ptr) {
   return _mm256_cvtepu8_epi16(shuffled);
 }
 
+// Equivalent to calling load_shuffled_u8_to_epi16() on ptr and ptr + 16, but
+// uses a single 32-byte load and an in-lane dword shuffle.
+static inline void load_shuffled_u8_32_to_epi16(const uint8_t *ptr,
+                                                __m256i *out_a,
+                                                __m256i *out_b) {
+  const __m256i raw = yy_loadu_256(ptr);
+  const __m256i shuffled = _mm256_shuffle_epi32(raw, _MM_SHUFFLE(3, 1, 2, 0));
+  *out_a = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(shuffled));
+  *out_b = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(shuffled, 1));
+}
+
 static inline __m256i load_shuffled_u8_dual8_to_epi16(const uint8_t *ptrA,
                                                       const uint8_t *ptrB) {
   const __m128i rawA = _mm_loadl_epi64((const __m128i *)ptrA);
@@ -1597,8 +1608,9 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
         __m256i sum32_B = _mm256_setzero_si256();
         for (; i < next_i; ++i) {
           for (j = 0; j <= width - 32; j += 32) {
-            const __m256i d_A = load_shuffled_u8_to_epi16(dat + j);
-            const __m256i s_A = load_shuffled_u8_to_epi16(src + j);
+            __m256i d_A, d_B, s_A, s_B;
+            load_shuffled_u8_32_to_epi16(dat + j, &d_A, &d_B);
+            load_shuffled_u8_32_to_epi16(src + j, &s_A, &s_B);
             const __m256i flt0_A = _mm256_packs_epi32(
                 yy_loadu_256(flt0 + j), yy_loadu_256(flt0 + j + 8));
             const __m256i flt1_A = _mm256_packs_epi32(
@@ -1607,8 +1619,6 @@ int64_t av1_lowbd_pixel_proj_error_avx2(
                 &d_A, &s_A, &flt0_A, &flt1_A, &xq_coeff, &rounding, shift);
             sum32_A = _mm256_add_epi32(sum32_A, _mm256_madd_epi16(e_A, e_A));
 
-            const __m256i d_B = load_shuffled_u8_to_epi16(dat + j + 16);
-            const __m256i s_B = load_shuffled_u8_to_epi16(src + j + 16);
             const __m256i flt0_B = _mm256_packs_epi32(
                 yy_loadu_256(flt0 + j + 16), yy_loadu_256(flt0 + j + 24));
             const __m256i flt1_B = _mm256_packs_epi32(
