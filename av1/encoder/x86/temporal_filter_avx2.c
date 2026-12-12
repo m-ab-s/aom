@@ -541,6 +541,8 @@ void av1_apply_temporal_filter_avx2(
   if (!frame_sse || !luma_sse_sum) {
     aom_free(frame_sse);
     aom_free(luma_sse_sum);
+    // Assert that the aom_internal_error() call does a long jump.
+    assert(mbd->error_info->setjmp);
     aom_internal_error(mbd->error_info, AOM_CODEC_MEM_ERROR,
                        "Error allocating temporal filter data");
   }
