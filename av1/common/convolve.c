@@ -25,7 +25,7 @@
 
 void av1_convolve_horiz_rs_c(const uint8_t *src, int src_stride, uint8_t *dst,
                              int dst_stride, int w, int h,
-                             const int16_t *x_filters, int x0_qn,
+                             const InterpKernel *x_filters, int x0_qn,
                              int x_step_qn) {
   src -= UPSCALE_NORMATIVE_TAPS / 2 - 1;
   for (int y = 0; y < h; ++y) {
@@ -35,8 +35,7 @@ void av1_convolve_horiz_rs_c(const uint8_t *src, int src_stride, uint8_t *dst,
       const int x_filter_idx =
           (x_qn & RS_SCALE_SUBPEL_MASK) >> RS_SCALE_EXTRA_BITS;
       assert(x_filter_idx <= RS_SUBPEL_MASK);
-      const int16_t *const x_filter =
-          &x_filters[x_filter_idx * UPSCALE_NORMATIVE_TAPS];
+      const int16_t *const x_filter = x_filters[x_filter_idx];
       int sum = 0;
       for (int k = 0; k < UPSCALE_NORMATIVE_TAPS; ++k)
         sum += src_x[k] * x_filter[k];
@@ -51,7 +50,7 @@ void av1_convolve_horiz_rs_c(const uint8_t *src, int src_stride, uint8_t *dst,
 #if CONFIG_AV1_HIGHBITDEPTH
 void av1_highbd_convolve_horiz_rs_c(const uint16_t *src, int src_stride,
                                     uint16_t *dst, int dst_stride, int w, int h,
-                                    const int16_t *x_filters, int x0_qn,
+                                    const InterpKernel *x_filters, int x0_qn,
                                     int x_step_qn, int bd) {
   src -= UPSCALE_NORMATIVE_TAPS / 2 - 1;
   for (int y = 0; y < h; ++y) {
@@ -61,8 +60,7 @@ void av1_highbd_convolve_horiz_rs_c(const uint16_t *src, int src_stride,
       const int x_filter_idx =
           (x_qn & RS_SCALE_SUBPEL_MASK) >> RS_SCALE_EXTRA_BITS;
       assert(x_filter_idx <= RS_SUBPEL_MASK);
-      const int16_t *const x_filter =
-          &x_filters[x_filter_idx * UPSCALE_NORMATIVE_TAPS];
+      const int16_t *const x_filter = x_filters[x_filter_idx];
       int sum = 0;
       for (int k = 0; k < UPSCALE_NORMATIVE_TAPS; ++k)
         sum += src_x[k] * x_filter[k];

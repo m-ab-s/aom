@@ -24,7 +24,7 @@
 // affect the running of the decoder.
 void av1_convolve_horiz_rs_sse4_1(const uint8_t *src, int src_stride,
                                   uint8_t *dst, int dst_stride, int w, int h,
-                                  const int16_t *x_filters, int x0_qn,
+                                  const InterpKernel *x_filters, int x0_qn,
                                   int x_step_qn) {
   assert(UPSCALE_NORMATIVE_TAPS == 8);
 
@@ -51,14 +51,10 @@ void av1_convolve_horiz_rs_sse4_1(const uint8_t *src, int src_stride,
     assert(x_filter_idx2 <= RS_SUBPEL_MASK);
     assert(x_filter_idx3 <= RS_SUBPEL_MASK);
 
-    const int16_t *const x_filter0 =
-        &x_filters[x_filter_idx0 * UPSCALE_NORMATIVE_TAPS];
-    const int16_t *const x_filter1 =
-        &x_filters[x_filter_idx1 * UPSCALE_NORMATIVE_TAPS];
-    const int16_t *const x_filter2 =
-        &x_filters[x_filter_idx2 * UPSCALE_NORMATIVE_TAPS];
-    const int16_t *const x_filter3 =
-        &x_filters[x_filter_idx3 * UPSCALE_NORMATIVE_TAPS];
+    const int16_t *const x_filter0 = x_filters[x_filter_idx0];
+    const int16_t *const x_filter1 = x_filters[x_filter_idx1];
+    const int16_t *const x_filter2 = x_filters[x_filter_idx2];
+    const int16_t *const x_filter3 = x_filters[x_filter_idx3];
 
     const __m128i fil0_16 = xx_loadu_128(x_filter0);
     const __m128i fil1_16 = xx_loadu_128(x_filter1);
@@ -133,7 +129,7 @@ void av1_convolve_horiz_rs_sse4_1(const uint8_t *src, int src_stride,
 // affect the running of the decoder.
 void av1_highbd_convolve_horiz_rs_sse4_1(const uint16_t *src, int src_stride,
                                          uint16_t *dst, int dst_stride, int w,
-                                         int h, const int16_t *x_filters,
+                                         int h, const InterpKernel *x_filters,
                                          int x0_qn, int x_step_qn, int bd) {
   assert(UPSCALE_NORMATIVE_TAPS == 8);
   assert(bd == 8 || bd == 10 || bd == 12);
@@ -162,14 +158,10 @@ void av1_highbd_convolve_horiz_rs_sse4_1(const uint16_t *src, int src_stride,
     assert(x_filter_idx2 <= RS_SUBPEL_MASK);
     assert(x_filter_idx3 <= RS_SUBPEL_MASK);
 
-    const int16_t *const x_filter0 =
-        &x_filters[x_filter_idx0 * UPSCALE_NORMATIVE_TAPS];
-    const int16_t *const x_filter1 =
-        &x_filters[x_filter_idx1 * UPSCALE_NORMATIVE_TAPS];
-    const int16_t *const x_filter2 =
-        &x_filters[x_filter_idx2 * UPSCALE_NORMATIVE_TAPS];
-    const int16_t *const x_filter3 =
-        &x_filters[x_filter_idx3 * UPSCALE_NORMATIVE_TAPS];
+    const int16_t *const x_filter0 = x_filters[x_filter_idx0];
+    const int16_t *const x_filter1 = x_filters[x_filter_idx1];
+    const int16_t *const x_filter2 = x_filters[x_filter_idx2];
+    const int16_t *const x_filter3 = x_filters[x_filter_idx3];
 
     const __m128i fil0_16 = xx_loadu_128(x_filter0);
     const __m128i fil1_16 = xx_loadu_128(x_filter1);

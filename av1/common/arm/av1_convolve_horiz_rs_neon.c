@@ -62,10 +62,10 @@ static inline uint8x8_t convolve8_8(const int16x8_t s0, const int16x8_t s1,
 
 void av1_convolve_horiz_rs_neon(const uint8_t *src, int src_stride,
                                 uint8_t *dst, int dst_stride, int w, int h,
-                                const int16_t *x_filter, int x0_qn,
+                                const InterpKernel *x_filters, int x0_qn,
                                 int x_step_qn) {
   if ((w == 4 && h % 4 != 0) || (w % 8 == 0 && h % 8 != 0) || w % 8 != 0) {
-    av1_convolve_horiz_rs_c(src, src_stride, dst, dst_stride, w, h, x_filter,
+    av1_convolve_horiz_rs_c(src, src_stride, dst, dst_stride, w, h, x_filters,
                             x0_qn, x_step_qn);
     return;
   }
@@ -82,10 +82,9 @@ void av1_convolve_horiz_rs_neon(const uint8_t *src, int src_stride,
       for (int r = 0; r < 4; ++r) {
         const uint8_t *const s = &src[x_qn >> RS_SCALE_SUBPEL_BITS];
 
-        const ptrdiff_t filter_offset =
-            UPSCALE_NORMATIVE_TAPS *
-            ((x_qn & RS_SCALE_SUBPEL_MASK) >> RS_SCALE_EXTRA_BITS);
-        const int16x8_t filter = vld1q_s16(x_filter + filter_offset);
+        const int x_filter_idx =
+            (x_qn & RS_SCALE_SUBPEL_MASK) >> RS_SCALE_EXTRA_BITS;
+        const int16x8_t filter = vld1q_s16(x_filters[x_filter_idx]);
 
         uint8x8_t t0, t1, t2, t3;
         load_u8_8x4(s, src_stride, &t0, &t1, &t2, &t3);
@@ -132,10 +131,9 @@ void av1_convolve_horiz_rs_neon(const uint8_t *src, int src_stride,
         for (int r = 0; r < 8; ++r) {
           const uint8_t *const s = &src[x_qn >> RS_SCALE_SUBPEL_BITS];
 
-          const ptrdiff_t filter_offset =
-              UPSCALE_NORMATIVE_TAPS *
-              ((x_qn & RS_SCALE_SUBPEL_MASK) >> RS_SCALE_EXTRA_BITS);
-          const int16x8_t filter = vld1q_s16(x_filter + filter_offset);
+          const int x_filter_idx =
+              (x_qn & RS_SCALE_SUBPEL_MASK) >> RS_SCALE_EXTRA_BITS;
+          const int16x8_t filter = vld1q_s16(x_filters[x_filter_idx]);
 
           uint8x8_t t0, t1, t2, t3, t4, t5, t6, t7;
           load_u8_8x8(s, src_stride, &t0, &t1, &t2, &t3, &t4, &t5, &t6, &t7);

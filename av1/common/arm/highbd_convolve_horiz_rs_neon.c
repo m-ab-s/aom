@@ -26,7 +26,7 @@
 
 void av1_highbd_convolve_horiz_rs_neon(const uint16_t *src, int src_stride,
                                        uint16_t *dst, int dst_stride, int w,
-                                       int h, const int16_t *x_filters,
+                                       int h, const InterpKernel *x_filters,
                                        int x0_qn, int x_step_qn, int bd) {
   const int horiz_offset = UPSCALE_NORMATIVE_TAPS / 2 - 1;
 

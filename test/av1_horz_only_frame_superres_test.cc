@@ -259,7 +259,7 @@ class ConvolveHorizRSTestBase : public ::testing::Test {
 
 using LowBDConvolveHorizRsFunc = void (*)(const uint8_t *src, int src_stride,
                                           uint8_t *dst, int dst_stride, int w,
-                                          int h, const int16_t *x_filters,
+                                          int h, const InterpKernel *x_filters,
                                           const int x0_qn, const int x_step_qn);
 
 // Test parameter list:
@@ -293,11 +293,11 @@ class LowBDConvolveHorizRSTest
 
     if (ref) {
       av1_convolve_horiz_rs_c(src, src_stride, dst, dst_stride, width_dst,
-                              height, &av1_resize_filter_normative[0][0], x0_qn,
+                              height, av1_resize_filter_normative, x0_qn,
                               x_step_qn);
     } else {
       tst_fun_(src, src_stride, dst, dst_stride, width_dst, height,
-               &av1_resize_filter_normative[0][0], x0_qn, x_step_qn);
+               av1_resize_filter_normative, x0_qn, x_step_qn);
     }
   }
 
@@ -324,7 +324,7 @@ INSTANTIATE_TEST_SUITE_P(SSE4_1, LowBDConvolveHorizRSTest,
 #if CONFIG_AV1_HIGHBITDEPTH
 using HighBDConvolveHorizRsFunc = void (*)(const uint16_t *src, int src_stride,
                                            uint16_t *dst, int dst_stride, int w,
-                                           int h, const int16_t *x_filters,
+                                           int h, const InterpKernel *x_filters,
                                            const int x0_qn, const int x_step_qn,
                                            int bd);
 
@@ -360,10 +360,10 @@ class HighBDConvolveHorizRSTest
     if (ref) {
       av1_highbd_convolve_horiz_rs_c(
           src, src_stride, dst, dst_stride, width_dst, height,
-          &av1_resize_filter_normative[0][0], x0_qn, x_step_qn, bd_);
+          av1_resize_filter_normative, x0_qn, x_step_qn, bd_);
     } else {
       tst_fun_(src, src_stride, dst, dst_stride, width_dst, height,
-               &av1_resize_filter_normative[0][0], x0_qn, x_step_qn, bd_);
+               av1_resize_filter_normative, x0_qn, x_step_qn, bd_);
     }
   }
 

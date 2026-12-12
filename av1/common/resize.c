@@ -656,8 +656,7 @@ static bool upscale_normative_rect(const uint8_t *const input, int height,
   }
 
   av1_convolve_horiz_rs(input - 1, in_stride, output, out_stride, width2,
-                        height2, &av1_resize_filter_normative[0][0], x0_qn,
-                        x_step_qn);
+                        height2, av1_resize_filter_normative, x0_qn, x_step_qn);
 
   // Restore the left/right border pixels
   if (pad_left) {
@@ -1011,8 +1010,8 @@ static bool highbd_upscale_normative_rect(const uint8_t *const input,
 
   av1_highbd_convolve_horiz_rs(CONVERT_TO_SHORTPTR(input - 1), in_stride,
                                CONVERT_TO_SHORTPTR(output), out_stride, width2,
-                               height2, &av1_resize_filter_normative[0][0],
-                               x0_qn, x_step_qn, bd);
+                               height2, av1_resize_filter_normative, x0_qn,
+                               x_step_qn, bd);
 
   // Restore the left/right border pixels
   if (pad_left) {
