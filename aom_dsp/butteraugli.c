@@ -27,52 +27,56 @@ int aom_calc_butteraugli(const YV12_BUFFER_CONFIG *source,
   const int ss_x = source->subsampling_x;
   const int ss_y = source->subsampling_y;
 
-  const struct YuvConstants *yuv_constants;
+  // libyuv's ARGB is BGRA in memory, whereas JxlButteraugliCompute with
+  // 4-channel JXL_TYPE_UINT8 expects RGBA in memory (libyuv's ABGR). Use the
+  // mirrored kYvu*Constants matrices and swap U and V, matching libyuv's
+  // {I,J,H}{420,422,444}ToABGR helpers.
+  const struct YuvConstants *yvu_constants;
   if (matrix_coefficients == AOM_CICP_MC_BT_709) {
     if (color_range == AOM_CR_FULL_RANGE) return 0;
-    yuv_constants = &kYuvH709Constants;
+    yvu_constants = &kYvuH709Constants;
   } else {
-    yuv_constants = color_range == AOM_CR_FULL_RANGE ? &kYuvJPEGConstants
-                                                     : &kYuvI601Constants;
+    yvu_constants = color_range == AOM_CR_FULL_RANGE ? &kYvuJPEGConstants
+                                                     : &kYvuI601Constants;
   }
 
-  const int stride_argb = width * 4;
-  const size_t buffer_size = (size_t)height * stride_argb;
-  uint8_t *src_argb = (uint8_t *)aom_malloc(buffer_size);
-  uint8_t *distorted_argb = (uint8_t *)aom_malloc(buffer_size);
-  if (!src_argb || !distorted_argb) {
-    aom_free(src_argb);
-    aom_free(distorted_argb);
+  const int stride_rgba = width * 4;
+  const size_t buffer_size = (size_t)height * stride_rgba;
+  uint8_t *src_rgba = (uint8_t *)aom_malloc(buffer_size);
+  uint8_t *distorted_rgba = (uint8_t *)aom_malloc(buffer_size);
+  if (!src_rgba || !distorted_rgba) {
+    aom_free(src_rgba);
+    aom_free(distorted_rgba);
     return 0;
   }
 
   if (ss_x == 1 && ss_y == 1) {
-    I420ToARGBMatrix(source->y_buffer, source->y_stride, source->u_buffer,
-                     source->uv_stride, source->v_buffer, source->uv_stride,
-                     src_argb, stride_argb, yuv_constants, width, height);
+    I420ToARGBMatrix(source->y_buffer, source->y_stride, source->v_buffer,
+                     source->uv_stride, source->u_buffer, source->uv_stride,
+                     src_rgba, stride_rgba, yvu_constants, width, height);
     I420ToARGBMatrix(distorted->y_buffer, distorted->y_stride,
-                     distorted->u_buffer, distorted->uv_stride,
-                     distorted->v_buffer, distorted->uv_stride, distorted_argb,
-                     stride_argb, yuv_constants, width, height);
+                     distorted->v_buffer, distorted->uv_stride,
+                     distorted->u_buffer, distorted->uv_stride, distorted_rgba,
+                     stride_rgba, yvu_constants, width, height);
   } else if (ss_x == 1 && ss_y == 0) {
-    I422ToARGBMatrix(source->y_buffer, source->y_stride, source->u_buffer,
-                     source->uv_stride, source->v_buffer, source->uv_stride,
-                     src_argb, stride_argb, yuv_constants, width, height);
+    I422ToARGBMatrix(source->y_buffer, source->y_stride, source->v_buffer,
+                     source->uv_stride, source->u_buffer, source->uv_stride,
+                     src_rgba, stride_rgba, yvu_constants, width, height);
     I422ToARGBMatrix(distorted->y_buffer, distorted->y_stride,
-                     distorted->u_buffer, distorted->uv_stride,
-                     distorted->v_buffer, distorted->uv_stride, distorted_argb,
-                     stride_argb, yuv_constants, width, height);
+                     distorted->v_buffer, distorted->uv_stride,
+                     distorted->u_buffer, distorted->uv_stride, distorted_rgba,
+                     stride_rgba, yvu_constants, width, height);
   } else if (ss_x == 0 && ss_y == 0) {
-    I444ToARGBMatrix(source->y_buffer, source->y_stride, source->u_buffer,
-                     source->uv_stride, source->v_buffer, source->uv_stride,
-                     src_argb, stride_argb, yuv_constants, width, height);
+    I444ToARGBMatrix(source->y_buffer, source->y_stride, source->v_buffer,
+                     source->uv_stride, source->u_buffer, source->uv_stride,
+                     src_rgba, stride_rgba, yvu_constants, width, height);
     I444ToARGBMatrix(distorted->y_buffer, distorted->y_stride,
-                     distorted->u_buffer, distorted->uv_stride,
-                     distorted->v_buffer, distorted->uv_stride, distorted_argb,
-                     stride_argb, yuv_constants, width, height);
+                     distorted->v_buffer, distorted->uv_stride,
+                     distorted->u_buffer, distorted->uv_stride, distorted_rgba,
+                     stride_rgba, yvu_constants, width, height);
   } else {
-    aom_free(src_argb);
-    aom_free(distorted_argb);
+    aom_free(src_rgba);
+    aom_free(distorted_rgba);
     return 0;
   }
 
@@ -81,8 +85,8 @@ int aom_calc_butteraugli(const YV12_BUFFER_CONFIG *source,
   JxlButteraugliApiSetHFAsymmetry(api, 0.8f);
 
   JxlButteraugliResult *result = JxlButteraugliCompute(
-      api, width, height, &pixel_format, src_argb, buffer_size, &pixel_format,
-      distorted_argb, buffer_size);
+      api, width, height, &pixel_format, src_rgba, buffer_size, &pixel_format,
+      distorted_rgba, buffer_size);
 
   const float *distmap = NULL;
   uint32_t row_stride;
@@ -90,8 +94,8 @@ int aom_calc_butteraugli(const YV12_BUFFER_CONFIG *source,
   if (distmap == NULL) {
     JxlButteraugliApiDestroy(api);
     JxlButteraugliResultDestroy(result);
-    aom_free(src_argb);
-    aom_free(distorted_argb);
+    aom_free(src_rgba);
+    aom_free(distorted_rgba);
     return 0;
   }
 
@@ -103,7 +107,7 @@ int aom_calc_butteraugli(const YV12_BUFFER_CONFIG *source,
 
   JxlButteraugliApiDestroy(api);
   JxlButteraugliResultDestroy(result);
-  aom_free(src_argb);
-  aom_free(distorted_argb);
+  aom_free(src_rgba);
+  aom_free(distorted_rgba);
   return 1;
 }
