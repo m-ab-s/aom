@@ -868,8 +868,11 @@ void av1_scale_references(AV1_COMP *cpi, const InterpFilter filter,
       // For RTC-SVC: if force_zero_mode_spatial_ref is enabled, check if the
       // motion search can be skipped for the references: last, golden,
       // altref. If so, we can skip scaling that reference.
+      // Check use_nonrd_pick_mode here since skip_mvsearch_* is set before
+      // speed features update and may be stale after a speed change to RD mode.
       if (cpi->ppi->use_svc && cpi->svc.force_zero_mode_spatial_ref &&
-          cpi->ppi->rtc_ref.set_ref_frame_config) {
+          cpi->ppi->rtc_ref.set_ref_frame_config &&
+          cpi->sf.rt_sf.use_nonrd_pick_mode) {
         if (ref_frame == LAST_FRAME && cpi->svc.skip_mvsearch_last) continue;
         if (ref_frame == GOLDEN_FRAME && cpi->svc.skip_mvsearch_gf) continue;
         if (ref_frame == ALTREF_FRAME && cpi->svc.skip_mvsearch_altref)

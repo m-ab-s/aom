@@ -3706,6 +3706,117 @@ TEST(EncodeAPI, FreezeInternalStateSVC) {
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
 
+// Regression test for b/596461545: stale svc->skip_mvsearch_* when cpu-used
+// transitions from non-RD (>= 7) to RD (<= 6) on spatial SVC.
+// av1_scale_references() must still scale lower-resolution spatial references
+// on the RD path so motion search does not read out of bounds.
+TEST(EncodeAPI, SvcSpeedChangeIssue596461545) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  const unsigned int kWidth = 640;
+  const unsigned int kHeight = 360;
+  aom_image_t *image =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, /*align=*/1);
+  ASSERT_NE(image, nullptr);
+  FillImageRandom(image);
+
+  auto run_encode = [&](aom_codec_ctx_t *enc, int sid, int tid,
+                        const aom_svc_ref_frame_config_t &ref_cfg, int speed,
+                        aom_codec_pts_t pts, aom_enc_frame_flags_t flags) {
+    aom_svc_layer_id_t layer_id = {};
+    layer_id.spatial_layer_id = sid;
+    layer_id.temporal_layer_id = tid;
+    ASSERT_EQ(aom_codec_control(enc, AV1E_SET_SVC_LAYER_ID, &layer_id),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(enc, AV1E_SET_SVC_REF_FRAME_CONFIG, &ref_cfg),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(enc, AOME_SET_CPUUSED, speed), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_encode(enc, image, pts, /*duration=*/3000, flags),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (aom_codec_get_cx_data(enc, &iter) != nullptr) {
+    }
+  };
+
+  auto init_l2t2 = [&](aom_codec_ctx_t *enc) {
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+              AOM_CODEC_OK);
+    cfg.g_w = kWidth;
+    cfg.g_h = kHeight;
+    cfg.g_threads = 4;
+    cfg.g_timebase.num = 1;
+    cfg.g_timebase.den = 90000;
+    cfg.rc_target_bitrate = 600;
+    cfg.g_lag_in_frames = 0;
+    cfg.rc_end_usage = AOM_CBR;
+    cfg.kf_mode = AOM_KF_DISABLED;
+    cfg.rc_min_quantizer = 10;
+    cfg.rc_max_quantizer = 56;
+    ASSERT_EQ(aom_codec_enc_init(enc, iface, &cfg, AOM_CODEC_USE_PSNR),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(enc, AV1E_SET_ENABLE_ORDER_HINT, 0),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(enc, AV1E_SET_ROW_MT, 1), AOM_CODEC_OK);
+
+    aom_svc_params_t svc_params = {};
+    svc_params.number_spatial_layers = 2;
+    svc_params.number_temporal_layers = 2;
+    for (int i = 0; i < 4; ++i) {
+      svc_params.min_quantizers[i] = 10;
+      svc_params.max_quantizers[i] = 56;
+    }
+    svc_params.framerate_factor[0] = 2;
+    svc_params.framerate_factor[1] = 1;
+    svc_params.scaling_factor_num[0] = 1;
+    svc_params.scaling_factor_den[0] = 2;
+    svc_params.scaling_factor_num[1] = 1;
+    svc_params.scaling_factor_den[1] = 1;
+    svc_params.layer_target_bitrate[0] = 120;
+    svc_params.layer_target_bitrate[1] = 200;
+    svc_params.layer_target_bitrate[2] = 240;
+    svc_params.layer_target_bitrate[3] = 400;
+    ASSERT_EQ(aom_codec_control(enc, AV1E_SET_SVC_PARAMS, &svc_params),
+              AOM_CODEC_OK);
+  };
+
+  aom_svc_ref_frame_config_t ref_s0_kf = {};
+  ref_s0_kf.refresh[0] = 1;
+
+  aom_svc_ref_frame_config_t ref_s1_from_s0 = {};
+  ref_s1_from_s0.ref_idx[0] = 0;
+  ref_s1_from_s0.reference[0] = 1;
+  ref_s1_from_s0.ref_idx[3] = 1;
+  ref_s1_from_s0.refresh[1] = 1;
+
+  // Frozen speed-7 probe followed by speed-6 encode on S1.
+  {
+    aom_codec_ctx_t enc;
+    ASSERT_NO_FATAL_FAILURE(init_l2t2(&enc));
+    ASSERT_NO_FATAL_FAILURE(run_encode(&enc, 0, 0, ref_s0_kf, /*speed=*/5,
+                                       /*pts=*/0, AOM_EFLAG_FORCE_KF));
+    ASSERT_NO_FATAL_FAILURE(
+        run_encode(&enc, 1, 0, ref_s1_from_s0, /*speed=*/7, /*pts=*/0,
+                   AOM_EFLAG_FREEZE_INTERNAL_STATE | AOM_EFLAG_CALCULATE_PSNR));
+    ASSERT_NO_FATAL_FAILURE(run_encode(&enc, 1, 0, ref_s1_from_s0, /*speed=*/6,
+                                       /*pts=*/0, AOM_EFLAG_CALCULATE_PSNR));
+    ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  }
+
+  // Cross-layer speed change without freeze (S0 @ speed 7, S1 @ speed 6).
+  {
+    aom_codec_ctx_t enc;
+    ASSERT_NO_FATAL_FAILURE(init_l2t2(&enc));
+    ASSERT_NO_FATAL_FAILURE(run_encode(&enc, 0, 0, ref_s0_kf, /*speed=*/7,
+                                       /*pts=*/0, AOM_EFLAG_FORCE_KF));
+    ASSERT_NO_FATAL_FAILURE(
+        run_encode(&enc, 1, 0, ref_s1_from_s0, /*speed=*/6, /*pts=*/0, 0));
+    ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+  }
+
+  aom_img_free(image);
+}
+
 TEST(EncodeAPI, FreezeInternalStateTemporalLayers) {
   aom_codec_iface_t *iface = aom_codec_av1_cx();
   aom_codec_enc_cfg_t cfg;
