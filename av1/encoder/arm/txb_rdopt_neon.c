@@ -11,6 +11,7 @@
 
 #include <arm_neon.h>
 #include <assert.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -22,6 +23,7 @@
 
 #if AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN
 #include "aom_dsp/aom_dsp_common.h"
+#include "aom_dsp/arm/mem_neon.h"
 #include "aom_dsp/txfm_common.h"
 #include "aom_ports/bitops.h"
 #include "aom_ports/mem.h"
@@ -255,6 +257,701 @@ static inline int txb_neon_eob_cost(
     cost += get_br_cost(level, coeff_costs->lps_cost[ctx]);
   }
   return cost + av1_cost_literal(1);
+}
+
+static const DECLARE_ALIGNED(16, uint8_t, kTxbNeonPo16_2d_eq[5][16]) = {
+  { 0, 0, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2 },
+  { 0, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+  { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+  { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+  { TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+};
+
+static const DECLARE_ALIGNED(16, uint8_t, kTxbNeonPo16_2d_lt[3][16]) = {
+  { 0, TXB_NEON_TBL_OFF1, 0, 0, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2 },
+  { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, 0, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+  { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+};
+
+static const DECLARE_ALIGNED(16, uint8_t, kTxbNeonPo16_2d_gt[5][16]) = {
+  { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1 },
+  { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+    TXB_NEON_TBL_OFF1 },
+  { 0, 0, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2 },
+  { 0, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+  { TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+    TXB_NEON_TBL_OFF2 },
+};
+
+// Packed tx_info keeps leaf kernels within 8 AAPCS64 argument registers:
+//   bits  0.. 7: TX_SIZE (tx_size)
+//   bits  8..15: bhl
+//   bits 16..23: TX_CLASS (tx_class)
+//   bits 24..29: n_cols (1..32, active columns in scan order)
+//   bit  30:     top_half_only (1 when rows 0..15 of bhl==5 are active)
+#define TXB_INFO_TX_SIZE_MASK 0xFFU
+#define TXB_INFO_BHL_SHIFT 8
+#define TXB_INFO_BHL_MASK 0xFFU
+#define TXB_INFO_TX_CLASS_SHIFT 16
+#define TXB_INFO_TX_CLASS_MASK 0xFFU
+#define TXB_INFO_N_COLS_SHIFT 24
+#define TXB_INFO_N_COLS_MASK 0x3FU
+#define TXB_INFO_TOP_HALF_SHIFT 30
+#define TXB_INFO_TOP_HALF_MASK 0x1U
+
+#define TXB_INFO_PACK(tx_size, bhl, tx_class, n_cols, top_half_only) \
+  ((uint32_t)(tx_size) | ((uint32_t)(bhl) << TXB_INFO_BHL_SHIFT) |   \
+   ((uint32_t)(tx_class) << TXB_INFO_TX_CLASS_SHIFT) |               \
+   ((uint32_t)(n_cols) << TXB_INFO_N_COLS_SHIFT) |                   \
+   ((uint32_t)(top_half_only) << TXB_INFO_TOP_HALF_SHIFT))
+
+static inline TX_SIZE txb_info_tx_size(const uint32_t tx_info) {
+  return (TX_SIZE)(tx_info & TXB_INFO_TX_SIZE_MASK);
+}
+
+static inline int txb_info_bhl(const uint32_t tx_info) {
+  return (int)((tx_info >> TXB_INFO_BHL_SHIFT) & TXB_INFO_BHL_MASK);
+}
+
+static inline TX_CLASS txb_info_tx_class(const uint32_t tx_info) {
+  return (TX_CLASS)((tx_info >> TXB_INFO_TX_CLASS_SHIFT) &
+                    TXB_INFO_TX_CLASS_MASK);
+}
+
+static inline int txb_info_n_cols(const uint32_t tx_info) {
+  return (int)((tx_info >> TXB_INFO_N_COLS_SHIFT) & TXB_INFO_N_COLS_MASK);
+}
+
+static inline bool txb_info_top_half_only(const uint32_t tx_info) {
+  return ((tx_info >> TXB_INFO_TOP_HALF_SHIFT) & TXB_INFO_TOP_HALF_MASK) != 0;
+}
+
+static inline void txb_neon_2d_ctx_offsets(const TX_SIZE tx_size,
+                                           int *const off0, int *const off1,
+                                           int *const off2) {
+  const int real_w = tx_size_wide[tx_size];
+  const int real_h = tx_size_high[tx_size];
+  if (real_w == real_h) {
+    *off0 = TXB_NEON_CTX_2D_NEAR;
+    *off1 = TXB_NEON_CTX_2D_MID;
+    *off2 = TXB_NEON_CTX_2D_FAR;
+  } else if (real_w < real_h) {
+    *off0 = TXB_NEON_CTX_2D_MID;
+    *off1 = TXB_NEON_CTX_2D_RECT_LT;
+    *off2 = TXB_NEON_CTX_2D_FAR;
+  } else {
+    *off0 = TXB_NEON_CTX_2D_MID;
+    *off1 = TXB_NEON_CTX_2D_RECT_GT;
+    *off2 = TXB_NEON_CTX_2D_FAR;
+  }
+}
+
+static inline uint8x16_t txb_neon_vshr1_u8x16_2d(const uint8x16_t v) {
+  return vreinterpretq_u8_u64(vshrq_n_u64(vreinterpretq_u64_u8(v), 8));
+}
+
+static inline uint64_t txb_neon_lookup16_ac(
+    const uint8x16_t min_lvl, const uint8x16_t count, const uint8x16_t po_x4,
+    const int16_t *const restrict iscan, const int16x8_t v_eob_m1,
+    const uint8x16_t v3, const TxbNeonTbl *const tbl, const int pos,
+    uint16x8_t *const acc_lo, uint16x8_t *const acc_hi) {
+  const int16x8_t iscan0 = vld1q_s16(&iscan[pos]);
+  const int16x8_t iscan1 = vld1q_s16(&iscan[pos + 8]);
+  const uint16x8_t m0 = vcgtq_s16(v_eob_m1, iscan0);
+  const uint16x8_t m1 = vcgtq_s16(v_eob_m1, iscan1);
+  const uint8x16_t active_mask =
+      vuzp1q_u8(vreinterpretq_u8_u16(m0), vreinterpretq_u8_u16(m1));
+  uint8x16_t lo, hi;
+  const uint64_t br_mask = txb_neon_lookup16_mask(
+      min_lvl, count, po_x4, active_mask, v3, tbl, &lo, &hi);
+  *acc_lo = vpadalq_u8(*acc_lo, lo);
+  *acc_hi = vpadalq_u8(*acc_hi, hi);
+  return br_mask;
+}
+
+// Out-of-line so the cold BR drain sites across high-eob loops share one
+// copy without inflating L1I footprint. Fits within 8 AAPCS64 register args.
+static AOM_NOINLINE int txb_neon_add_br16(
+    uint64_t br_mask, const int pos, const tran_low_t *const restrict qcoeff,
+    const uint8_t *const restrict levels, const int bhl,
+    const TX_CLASS tx_class, const int (*const lps_cost)[16],
+    const bool allow_br7) {
+  assert(br_mask != 0);
+  br_mask &= 0x8888888888888888ULL;
+  const int stride = (1 << bhl) + TX_PAD_HOR;
+  const int row_mask = (1 << bhl) - 1;
+  int br_cost = 0;
+  do {
+    const int lane = aom_ctzll(br_mask) >> 2;
+    const int coeff_idx = pos + lane;
+    const int col = coeff_idx >> bhl;
+    const int row = coeff_idx & row_mask;
+    const uint8_t *const lv_ptr = levels + col * stride + row;
+    const int lv0 = lv_ptr[0];
+    int mag, br_base;
+    assert(tx_class == TX_CLASS_2D);
+    (void)tx_class;
+    mag = lv_ptr[1] + lv_ptr[stride] + lv_ptr[stride + 1];
+    br_base = (allow_br7 && ((row | col) < 2)) ? TXB_NEON_BR_CTX_NEAR
+                                               : TXB_NEON_BR_CTX_FAR;
+    const int br_ctx = AOMMIN((mag + 1) >> 1, 6) + br_base;
+    if (lv0 < MAX_BASE_BR_RANGE) {
+      br_cost += lps_cost[br_ctx][lv0 - 1 - NUM_BASE_LEVELS];
+    } else {
+      const int level = abs(qcoeff[coeff_idx]);
+      br_cost += get_br_cost(level, lps_cost[br_ctx]);
+    }
+    br_mask &= br_mask - 1;
+  } while (br_mask != 0);
+  return br_cost;
+}
+
+static inline int txb_neon_active_cols(const TX_CLASS tx_class, const int bhl,
+                                       const int width, const int height,
+                                       const int active_eob,
+                                       bool *const top_half_only) {
+  assert(bhl >= 2 && bhl <= 5);
+  assert(active_eob >= 1 && active_eob <= width * height);
+  *top_half_only = false;
+  assert(tx_class == TX_CLASS_2D);
+  (void)tx_class;
+  const int tri_full = (height * (height + 1)) >> 1;
+  if (active_eob <= tri_full) {
+    static const uint16_t kTri[32] = {
+      1,   3,   6,   10,  15,  21,  28,  36,  45,  55,  66,
+      78,  91,  105, 120, 136, 153, 171, 190, 210, 231, 253,
+      276, 300, 325, 351, 378, 406, 435, 465, 496, 528,
+    };
+    int d = (active_eob > kTri[15]) ? 16 : 0;
+    if (active_eob > kTri[d + 7]) d += 8;
+    if (active_eob > kTri[d + 3]) d += 4;
+    if (active_eob > kTri[d + 1]) d += 2;
+    if (active_eob > kTri[d]) d += 1;
+    if (bhl == 5) {
+      const int tri_half =
+          (width >= 16) ? (int)kTri[15]
+                        : (((width * (width + 1)) >> 1) + (16 - width) * width);
+      if (active_eob <= tri_half) *top_half_only = true;
+    }
+    return AOMMIN(d + 1, width);
+  }
+  if (width > height) {
+    const int extra = active_eob - tri_full;
+    const int d = height + ((extra - 1) >> bhl);
+    return AOMMIN(d + 1, width);
+  }
+  return width;
+}
+
+static inline bool txb_neon_high_eob_meta(const TX_SIZE tx_size, const int bhl,
+                                          const TX_CLASS tx_class,
+                                          const int width, const int height,
+                                          const int eob,
+                                          uint32_t *const meta_out) {
+  *meta_out = 0;
+  if (eob < av1_cost_coeffs_neon_min_eob(tx_size, tx_class)) return false;
+  bool top_half_only = false;
+  const int n_cols = txb_neon_active_cols(tx_class, bhl, width, height, eob - 1,
+                                          &top_half_only);
+  *meta_out = TXB_INFO_PACK(tx_size, bhl, tx_class, n_cols, top_half_only);
+  return true;
+}
+
+// Kept out-of-line to avoid register spills in
+// cost_coeffs_txb_high_eob_neon_work.
+static AOM_NOINLINE int cost_coeffs_txb_high_eob_neon_bhl5(
+    const tran_low_t *const restrict qcoeff,
+    const SCAN_ORDER *const restrict scan_order, const int eob,
+    const uint8_t *const restrict levels, const uint32_t tx_info,
+    const LV_MAP_COEFF_COST *const coeff_costs, int cost,
+    const TxbNeonTbl *const tbl) {
+  const TX_SIZE tx_size = txb_info_tx_size(tx_info);
+  const int n_cols = txb_info_n_cols(tx_info);
+  const bool top_half_only = txb_info_top_half_only(tx_info);
+  assert(txb_info_tx_class(tx_info) == TX_CLASS_2D);
+  assert(txb_info_bhl(tx_info) == 5);
+  // min_eob = 24 guarantees >= 7 active columns, so peeling pos = 0 is valid
+  // and drops the loop-carried dc_mask register.
+  assert(n_cols >= 7 && n_cols <= 32);
+  const int16_t *const restrict iscan = scan_order->iscan;
+  const int (*const lps_cost)[16] = coeff_costs->lps_cost;
+  const int stride = 32 + TX_PAD_HOR;
+
+  const int real_w = tx_size_wide[tx_size];
+  const int real_h = tx_size_high[tx_size];
+  const uint8x16_t v3 = vdupq_n_u8(3);
+  const uint8x16_t v4 = vdupq_n_u8(4);
+  const uint8x16_t zeros = vdupq_n_u8(0);
+  const int16x8_t v_eob_m1 = vdupq_n_s16((int16_t)(eob - 1));
+  uint16x8_t acc_lo;
+  uint16x8_t acc_hi;
+
+  const uint8_t *lv_ptr = levels;
+
+  const uint8_t (*p_po)[16];
+  const uint8_t (*p_po_end)[16];
+  if (real_w == real_h) {
+    p_po = kTxbNeonPo16_2d_eq;
+    p_po_end = &kTxbNeonPo16_2d_eq[4];
+  } else if (real_w < real_h) {
+    p_po = kTxbNeonPo16_2d_lt;
+    p_po_end = &kTxbNeonPo16_2d_lt[2];
+  } else {
+    p_po = kTxbNeonPo16_2d_gt;
+    p_po_end = &kTxbNeonPo16_2d_gt[4];
+  }
+
+  int col = 0;
+  uint8x16_t v_c0, v_c1, s12_c0, s01_c1, s12_c1;
+  bool run_top_tail = false;
+
+  if (top_half_only) {
+    // When active_eob <= tri_half, only col == 0 row 16 can be non-zero
+    // (eob == 137 on 32x32), so col 0 reads aligned lv + 16 while cols >= 1
+    // use single 16B loads + zero-extended shifts (no +73/+74 STF stalls).
+    v_c0 = vminq_u8(vld1q_u8(lv_ptr), v3);
+    const uint8x16_t v_c0_hi = vminq_u8(vld1q_u8(lv_ptr + 16), v3);
+    s12_c0 = vaddq_u8(vextq_u8(v_c0, v_c0_hi, 1), vextq_u8(v_c0, v_c0_hi, 2));
+
+    v_c1 = vminq_u8(vld1q_u8(lv_ptr + stride), v3);
+    const uint8x16_t v_c1_r1 = vextq_u8(v_c1, zeros, 1);
+    const uint8x16_t v_c1_r2 = vextq_u8(v_c1_r1, zeros, 1);
+    s01_c1 = vaddq_u8(v_c1, v_c1_r1);
+    s12_c1 = vaddq_u8(v_c1_r1, v_c1_r2);
+
+    const uint8x16_t dc_mask = vld1q_u8(kTxbNeonDcMask);
+    const uint8x16_t v_c2 = vminq_u8(vld1q_u8(lv_ptr + 2 * stride), v3);
+    const uint8x16_t v_c2_r1 = vextq_u8(v_c2, zeros, 1);
+    const uint8x16_t v_c2_r2 = vextq_u8(v_c2_r1, zeros, 1);
+    const uint8x16_t sum = vaddq_u8(s12_c0, vaddq_u8(s01_c1, v_c2));
+    const uint8x16_t cnt = vminq_u8(vrshrq_n_u8(sum, 1), v4);
+    uint8x16_t seed_lo, seed_hi;
+    const uint64_t br_mask =
+        txb_neon_lookup16_raw(v_c0, cnt, vld1q_u8(p_po[0]), iscan, v_eob_m1,
+                              dc_mask, v3, tbl, 0, &seed_lo, &seed_hi);
+    acc_lo = vpaddlq_u8(seed_lo);
+    acc_hi = vpaddlq_u8(seed_hi);
+    if (br_mask != 0) {
+      cost += txb_neon_add_br16(br_mask, 0, qcoeff, levels, 5, TX_CLASS_2D,
+                                lps_cost, /*allow_br7=*/true);
+    }
+    s12_c0 = s12_c1;
+    s01_c1 = vaddq_u8(v_c2, v_c2_r1);
+    s12_c1 = vaddq_u8(v_c2_r1, v_c2_r2);
+    v_c0 = v_c1;
+    v_c1 = v_c2;
+    ++p_po;
+    lv_ptr += stride;
+    col = 1;
+    run_top_tail = true;
+  } else {
+    const int width = get_txb_wide(tx_size);
+    const int active_eob = eob - 1;
+    int n_cols_bot;
+    if (width >= 32) {
+      n_cols_bot = (active_eob <= 528) ? (n_cols - 15) : 32;
+    } else if (width == 16) {
+      n_cols_bot = AOMMIN(((eob - 137) >> 4) + 1, n_cols);
+    } else {
+      assert(width == 8);
+      n_cols_bot = AOMMIN(((eob - 101) >> 3) + 1, n_cols);
+    }
+    assert(n_cols_bot >= 1 && n_cols_bot <= n_cols);
+
+    uint8x16_t v0_c0 = vminq_u8(vld1q_u8(lv_ptr), v3);
+    uint8x16_t v1_c0 = vminq_u8(vld1q_u8(lv_ptr + 16), v3);
+    uint8x16_t v0_c1 = vminq_u8(vld1q_u8(lv_ptr + stride), v3);
+    uint8x16_t v1_c1 = vminq_u8(vld1q_u8(lv_ptr + stride + 16), v3);
+    const uint8x16_t s01_lo_c0 = vaddq_u8(v0_c0, vextq_u8(v0_c0, v1_c0, 1));
+    const uint8x16_t s01_hi_c0 = vaddq_u8(v1_c0, vextq_u8(v1_c0, zeros, 1));
+    uint8x16_t s12_lo_c0 = vextq_u8(s01_lo_c0, s01_hi_c0, 1);
+    uint8x16_t s12_hi_c0 = vextq_u8(s01_hi_c0, zeros, 1);
+    uint8x16_t s01_lo_c1 = vaddq_u8(v0_c1, vextq_u8(v0_c1, v1_c1, 1));
+    uint8x16_t s01_hi_c1 = vaddq_u8(v1_c1, vextq_u8(v1_c1, zeros, 1));
+    uint8x16_t po_hi =
+        vdupq_n_u8((real_w > real_h) ? TXB_NEON_TBL_OFF1 : TXB_NEON_TBL_OFF2);
+    const uint8x16_t po_40 = vdupq_n_u8(TXB_NEON_TBL_OFF2);
+    const uint8x16_t dc_mask = vld1q_u8(kTxbNeonDcMask);
+
+    do {
+      const int pos = col << 5;
+      const uint8x16_t v0_c2 = vminq_u8(vld1q_u8(lv_ptr + 2 * stride), v3);
+      const uint8x16_t v1_c2 = vminq_u8(vld1q_u8(lv_ptr + 2 * stride + 16), v3);
+      const uint8x16_t sum_lo = vaddq_u8(s12_lo_c0, vaddq_u8(s01_lo_c1, v0_c2));
+      const uint8x16_t sum_hi = vaddq_u8(s12_hi_c0, vaddq_u8(s01_hi_c1, v1_c2));
+      const uint8x16_t cnt_lo = vminq_u8(vrshrq_n_u8(sum_lo, 1), v4);
+      const uint8x16_t cnt_hi = vminq_u8(vrshrq_n_u8(sum_hi, 1), v4);
+      uint64_t m0, m1;
+      if (col == 0) {
+        uint8x16_t seed_lo, seed_hi;
+        m0 = txb_neon_lookup16_raw(v0_c0, cnt_lo, vld1q_u8(p_po[0]), iscan,
+                                   v_eob_m1, dc_mask, v3, tbl, 0, &seed_lo,
+                                   &seed_hi);
+        acc_lo = vpaddlq_u8(seed_lo);
+        acc_hi = vpaddlq_u8(seed_hi);
+        m1 = txb_neon_lookup16_ac(v1_c0, cnt_hi, po_hi, iscan, v_eob_m1, v3,
+                                  tbl, 16, &acc_lo, &acc_hi);
+      } else {
+        m0 = txb_neon_lookup16_ac(v0_c0, cnt_lo, vld1q_u8(*p_po), iscan,
+                                  v_eob_m1, v3, tbl, pos, &acc_lo, &acc_hi);
+        m1 = txb_neon_lookup16_ac(v1_c0, cnt_hi, po_hi, iscan, v_eob_m1, v3,
+                                  tbl, pos + 16, &acc_lo, &acc_hi);
+        po_hi = po_40;
+      }
+      if ((m0 | m1) != 0) {
+        if (m0 != 0) {
+          cost += txb_neon_add_br16(m0, pos, qcoeff, levels, 5, TX_CLASS_2D,
+                                    lps_cost, col <= 1);
+        }
+        if (m1 != 0) {
+          cost += txb_neon_add_br16(m1, pos + 16, qcoeff, levels, 5,
+                                    TX_CLASS_2D, lps_cost, /*allow_br7=*/false);
+        }
+      }
+      s12_lo_c0 = vextq_u8(s01_lo_c1, s01_hi_c1, 1);
+      s12_hi_c0 = vextq_u8(s01_hi_c1, zeros, 1);
+      s01_lo_c1 = vaddq_u8(v0_c2, vextq_u8(v0_c2, v1_c2, 1));
+      s01_hi_c1 = vaddq_u8(v1_c2, vextq_u8(v1_c2, zeros, 1));
+      v0_c0 = v0_c1;
+      v0_c1 = v0_c2;
+      v1_c0 = v1_c1;
+      v1_c1 = v1_c2;
+      p_po += (p_po < p_po_end);
+      lv_ptr += stride;
+      ++col;
+    } while (col < n_cols_bot);
+
+    if (col < n_cols) {
+      v_c0 = v0_c0;
+      v_c1 = v0_c1;
+      s12_c0 = s12_lo_c0;
+      s01_c1 = s01_lo_c1;
+      s12_c1 = vextq_u8(s01_lo_c1, zeros, 1);
+      run_top_tail = true;
+    }
+  }
+
+  if (run_top_tail) {
+    do {
+      const int pos = col << 5;
+      const uint8x16_t v_c2 = vminq_u8(vld1q_u8(lv_ptr + 2 * stride), v3);
+      const uint8x16_t v_c2_r1 = vextq_u8(v_c2, zeros, 1);
+      const uint8x16_t v_c2_r2 = vextq_u8(v_c2_r1, zeros, 1);
+      const uint8x16_t sum = vaddq_u8(s12_c0, vaddq_u8(s01_c1, v_c2));
+      const uint8x16_t cnt = vminq_u8(vrshrq_n_u8(sum, 1), v4);
+      const uint64_t br_mask =
+          txb_neon_lookup16_ac(v_c0, cnt, vld1q_u8(*p_po), iscan, v_eob_m1, v3,
+                               tbl, pos, &acc_lo, &acc_hi);
+      if (br_mask != 0) {
+        cost += txb_neon_add_br16(br_mask, pos, qcoeff, levels, 5, TX_CLASS_2D,
+                                  lps_cost, col == 1);
+      }
+      s12_c0 = s12_c1;
+      s01_c1 = vaddq_u8(v_c2, v_c2_r1);
+      s12_c1 = vaddq_u8(v_c2_r1, v_c2_r2);
+      v_c0 = v_c1;
+      v_c1 = v_c2;
+      p_po += (p_po < p_po_end);
+      lv_ptr += stride;
+      ++col;
+    } while (col < n_cols);
+  }
+
+  return cost + (int)vaddlvq_u16(acc_lo) + ((int)vaddlvq_u16(acc_hi) << 8);
+}
+
+// Kept out-of-line to keep stack frame and I-cache footprint small in callers.
+static AOM_NOINLINE int cost_coeffs_txb_high_eob_neon_2d(
+    const tran_low_t *const restrict qcoeff,
+    const SCAN_ORDER *const restrict scan_order, const int eob,
+    const uint8_t *const restrict levels, const uint32_t tx_info,
+    const LV_MAP_COEFF_COST *const coeff_costs, int cost,
+    const TxbNeonTbl *const tbl) {
+  const TX_SIZE tx_size = txb_info_tx_size(tx_info);
+  const int bhl = txb_info_bhl(tx_info);
+  const int n_cols = txb_info_n_cols(tx_info);
+  assert(txb_info_tx_class(tx_info) == TX_CLASS_2D);
+  assert(bhl >= 2 && bhl <= 4);
+  assert(n_cols >= 1 && n_cols <= 32);
+  const int16_t *const restrict iscan = scan_order->iscan;
+  const int (*const lps_cost)[16] = coeff_costs->lps_cost;
+  const int stride = (1 << bhl) + TX_PAD_HOR;
+
+  const int real_w = tx_size_wide[tx_size];
+  const int real_h = tx_size_high[tx_size];
+  const uint8x16_t v3 = vdupq_n_u8(3);
+  const uint8x16_t v4 = vdupq_n_u8(4);
+  const uint8x16_t zeros = vdupq_n_u8(0);
+  const int16x8_t v_eob_m1 = vdupq_n_s16((int16_t)(eob - 1));
+  const uint8x16_t dc_mask = vld1q_u8(kTxbNeonDcMask);
+
+  uint16x8_t acc_lo;
+  uint16x8_t acc_hi;
+
+  const int total = n_cols << bhl;
+  assert(total > 16);
+  const uint8_t *lv_ptr = levels;
+
+  switch (bhl) {
+    case 4: {
+      assert(total >= 64 && (total & 15) == 0);
+      const uint8_t (*p_po)[16];
+      const uint8_t (*p_po_end)[16];
+      if (real_w == real_h) {
+        p_po = kTxbNeonPo16_2d_eq;
+        p_po_end = &kTxbNeonPo16_2d_eq[4];
+      } else if (real_w < real_h) {
+        p_po = kTxbNeonPo16_2d_lt;
+        p_po_end = &kTxbNeonPo16_2d_lt[2];
+      } else {
+        p_po = kTxbNeonPo16_2d_gt;
+        p_po_end = &kTxbNeonPo16_2d_gt[4];
+      }
+      uint8x16_t v_c0 = vminq_u8(vld1q_u8(lv_ptr), v3);
+      uint8x16_t v_c1 = vminq_u8(vld1q_u8(lv_ptr + stride), v3);
+      const uint8x16_t s01_c0 = vaddq_u8(v_c0, vextq_u8(v_c0, zeros, 1));
+      uint8x16_t s12_c0 = vextq_u8(s01_c0, zeros, 1);
+      uint8x16_t s01_c1 = vaddq_u8(v_c1, vextq_u8(v_c1, zeros, 1));
+      int pos = 0;
+      do {
+        const uint8x16_t v_c2 = vminq_u8(vld1q_u8(lv_ptr + 2 * stride), v3);
+        const uint8x16_t sum = vaddq_u8(s12_c0, vaddq_u8(s01_c1, v_c2));
+        const uint8x16_t cnt = vminq_u8(vrshrq_n_u8(sum, 1), v4);
+        uint64_t br_mask;
+        if (pos == 0) {
+          uint8x16_t seed_lo, seed_hi;
+          br_mask = txb_neon_lookup16_raw(v_c0, cnt, vld1q_u8(p_po[0]), iscan,
+                                          v_eob_m1, dc_mask, v3, tbl, 0,
+                                          &seed_lo, &seed_hi);
+          acc_lo = vpaddlq_u8(seed_lo);
+          acc_hi = vpaddlq_u8(seed_hi);
+          ++p_po;
+        } else {
+          br_mask =
+              txb_neon_lookup16_ac(v_c0, cnt, vld1q_u8(*p_po), iscan, v_eob_m1,
+                                   v3, tbl, pos, &acc_lo, &acc_hi);
+          p_po += (p_po < p_po_end);
+        }
+        if (br_mask != 0) {
+          cost += txb_neon_add_br16(br_mask, pos, qcoeff, levels, 4,
+                                    TX_CLASS_2D, lps_cost, pos < 32);
+        }
+        s12_c0 = vextq_u8(s01_c1, zeros, 1);
+        s01_c1 = vaddq_u8(v_c2, vextq_u8(v_c2, zeros, 1));
+        v_c0 = v_c1;
+        v_c1 = v_c2;
+        lv_ptr += stride;
+        pos += 16;
+      } while (pos != total);
+      break;
+    }
+    case 3: {
+      static const DECLARE_ALIGNED(16, uint8_t, kPo8_2d_eq[2][16]) = {
+        { 0, 0, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, 0,
+          TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2 },
+        { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2 },
+      };
+      static const DECLARE_ALIGNED(16, uint8_t, kPo8_2d_lt[2][16]) = {
+        { 0, TXB_NEON_TBL_OFF1, 0, 0, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF1, 0, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2 },
+        { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2 },
+      };
+      static const DECLARE_ALIGNED(16, uint8_t, kPo8_2d_gt[2][16]) = {
+        { TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1, TXB_NEON_TBL_OFF1,
+          TXB_NEON_TBL_OFF1 },
+        { 0, 0, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, 0,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2, TXB_NEON_TBL_OFF2,
+          TXB_NEON_TBL_OFF2 },
+      };
+      const uint8_t (*p_po)[16];
+      if (real_w == real_h) {
+        p_po = kPo8_2d_eq;
+      } else if (real_w < real_h) {
+        p_po = kPo8_2d_lt;
+      } else {
+        p_po = kPo8_2d_gt;
+      }
+      uint8x16_t v01 = vminq_u8(load_u8_8x2(lv_ptr, stride), v3);
+      const uint8x16_t s01_01 = vaddq_u8(v01, txb_neon_vshr1_u8x16_2d(v01));
+      uint8x16_t s12_01 = txb_neon_vshr1_u8x16_2d(s01_01);
+      uint8x16_t prev_s01 = s01_01;
+      uint8x16_t po = vld1q_u8(p_po[0]);
+      const uint8x16_t po_40 = vdupq_n_u8(TXB_NEON_TBL_OFF2);
+      int pos = 0;
+      do {
+        const uint8x16_t v23 =
+            vminq_u8(load_u8_8x2(lv_ptr + 2 * stride, stride), v3);
+        const uint8x16_t s01_23 = vaddq_u8(v23, txb_neon_vshr1_u8x16_2d(v23));
+        const uint8x16_t s01_12 = vextq_u8(prev_s01, s01_23, 8);
+        const uint8x16_t sum = vaddq_u8(s12_01, vaddq_u8(s01_12, v23));
+        const uint8x16_t cnt = vminq_u8(vrshrq_n_u8(sum, 1), v4);
+        uint64_t br_mask;
+        if (pos == 0) {
+          uint8x16_t seed_lo, seed_hi;
+          br_mask =
+              txb_neon_lookup16_raw(v01, cnt, po, iscan, v_eob_m1, dc_mask, v3,
+                                    tbl, 0, &seed_lo, &seed_hi);
+          acc_lo = vpaddlq_u8(seed_lo);
+          acc_hi = vpaddlq_u8(seed_hi);
+          po = vld1q_u8(p_po[1]);
+        } else {
+          br_mask = txb_neon_lookup16_ac(v01, cnt, po, iscan, v_eob_m1, v3, tbl,
+                                         pos, &acc_lo, &acc_hi);
+          po = po_40;
+        }
+        if (br_mask != 0) {
+          cost += txb_neon_add_br16(br_mask, pos, qcoeff, levels, 3,
+                                    TX_CLASS_2D, lps_cost, pos == 0);
+        }
+        s12_01 = txb_neon_vshr1_u8x16_2d(s01_23);
+        prev_s01 = s01_23;
+        v01 = v23;
+        lv_ptr += 2 * stride;
+        pos += 16;
+      } while (pos < total);
+      break;
+    }
+    default: {
+      assert(bhl == 2);
+      // TX_4X4 dispatches to cost_coeffs_txb_4x4_*_neon.
+      assert(real_w > real_h);
+      assert(total >= 24);
+      static const DECLARE_ALIGNED(16, uint8_t, kPo4_2d_gt[16]) = {
+        0,
+        TXB_NEON_TBL_OFF1,
+        TXB_NEON_TBL_OFF1,
+        TXB_NEON_TBL_OFF1,
+        TXB_NEON_TBL_OFF1,
+        TXB_NEON_TBL_OFF1,
+        TXB_NEON_TBL_OFF1,
+        TXB_NEON_TBL_OFF1,
+        0,
+        0,
+        TXB_NEON_TBL_OFF2,
+        TXB_NEON_TBL_OFF2,
+        0,
+        TXB_NEON_TBL_OFF2,
+        TXB_NEON_TBL_OFF2,
+        TXB_NEON_TBL_OFF2,
+      };
+      uint8x16_t v01 =
+          vminq_u8(vreinterpretq_u8_u32(vuzp1q_u32(
+                       vreinterpretq_u32_u8(vld1q_u8(lv_ptr)),
+                       vreinterpretq_u32_u8(vld1q_u8(lv_ptr + 2 * stride)))),
+                   v3);
+      uint8x16_t s01_01 = vaddq_u8(v01, txb_neon_vshr1_u8x16_4x4(v01));
+      uint8x16_t po = vld1q_u8(kPo4_2d_gt);
+      const uint8x16_t po_40 = vdupq_n_u8(TXB_NEON_TBL_OFF2);
+      int pos = 0;
+      do {
+        const uint8x16_t v23 =
+            vminq_u8(vreinterpretq_u8_u32(vuzp1q_u32(
+                         vreinterpretq_u32_u8(vld1q_u8(lv_ptr + 4 * stride)),
+                         vreinterpretq_u32_u8(vld1q_u8(lv_ptr + 6 * stride)))),
+                     v3);
+        const uint8x16_t s01_23 = vaddq_u8(v23, txb_neon_vshr1_u8x16_4x4(v23));
+        const uint8x16_t s12_01 = txb_neon_vshr1_u8x16_4x4(s01_01);
+        const uint8x16_t s01_12 = vreinterpretq_u8_u32(vextq_u32(
+            vreinterpretq_u32_u8(s01_01), vreinterpretq_u32_u8(s01_23), 1));
+        const uint8x16_t c2 = vreinterpretq_u8_u32(
+            vextq_u32(vreinterpretq_u32_u8(v01), vreinterpretq_u32_u8(v23), 2));
+        const uint8x16_t sum = vaddq_u8(s12_01, vaddq_u8(s01_12, c2));
+        const uint8x16_t cnt = vminq_u8(vrshrq_n_u8(sum, 1), v4);
+        uint64_t br_mask;
+        if (pos == 0) {
+          uint8x16_t seed_lo, seed_hi;
+          br_mask =
+              txb_neon_lookup16_raw(v01, cnt, po, iscan, v_eob_m1, dc_mask, v3,
+                                    tbl, 0, &seed_lo, &seed_hi);
+          acc_lo = vpaddlq_u8(seed_lo);
+          acc_hi = vpaddlq_u8(seed_hi);
+          po = po_40;
+        } else {
+          br_mask = txb_neon_lookup16_ac(v01, cnt, po, iscan, v_eob_m1, v3, tbl,
+                                         pos, &acc_lo, &acc_hi);
+        }
+        if (br_mask != 0) {
+          cost += txb_neon_add_br16(br_mask, pos, qcoeff, levels, 2,
+                                    TX_CLASS_2D, lps_cost, pos == 0);
+        }
+        v01 = v23;
+        s01_01 = s01_23;
+        lv_ptr += 4 * stride;
+        pos += 16;
+      } while (pos < total);
+      break;
+    }
+  }
+
+  return cost + (int)vaddlvq_u16(acc_lo) + ((int)vaddlvq_u16(acc_hi) << 8);
 }
 static inline uint8x16_t txb_load_4x4_levels_neon(
     const tran_low_t *const restrict qcoeff) {
@@ -659,6 +1356,76 @@ static AOM_NOINLINE int cost_coeffs_txb_4x4_vqtbl_neon(
       txb_4x4_dc_cost(qcoeff, lv_raw, 0, TX_CLASS_2D, dc_sign_ctx, coeff_costs);
   return cost;
 }
+
+// Kept out-of-line to isolate levels_buf[TX_PAD_2D] from the table-check
+// frame.
+static AOM_NOINLINE int cost_coeffs_txb_high_eob_neon_work(
+    const tran_low_t *const restrict qcoeff, const TX_TYPE tx_type,
+    const uint32_t tx_info, const int dc_sign_ctx,
+    const LV_MAP_COEFF_COST *const coeff_costs, const int eob, int cost,
+    const TxbNeonTbl *const tbl) {
+  const TX_SIZE tx_size = txb_info_tx_size(tx_info);
+  const TX_CLASS tx_class = txb_info_tx_class(tx_info);
+  const int bhl = txb_info_bhl(tx_info);
+  const int n_cols = txb_info_n_cols(tx_info);
+  const int width = get_txb_wide(tx_size);
+  const int height = 1 << bhl;
+  const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type);
+  const int16_t *const scan = scan_order->scan;
+  assert(tx_size != TX_4X4);
+  DECLARE_ALIGNED(16, uint8_t, levels_buf[TX_PAD_2D]);
+  uint8_t *const levels = set_levels(levels_buf, height);
+
+  const int active_w = AOMMAX(n_cols, (scan[eob - 1] >> bhl) + 1);
+  const int align = (bhl == 2) ? 3 : ((bhl == 3) ? 1 : 0);
+  const int init_w = AOMMIN((active_w + align) & ~align, width);
+  av1_txb_init_levels_neon(qcoeff, init_w, height, levels);
+
+  cost +=
+      txb_neon_eob_cost(qcoeff, scan, eob, bhl, width, tx_class, coeff_costs);
+
+  // Compute DC cost alongside EOB cost so worker loops need no dc_sign_ctx or
+  // duplicate DC epilogues.
+  {
+    const tran_low_t v = qcoeff[0];
+    const int level = abs(v);
+    const int dc_ctx = 0;
+    cost += coeff_costs->base_cost[dc_ctx][AOMMIN(level, 3)];
+    cost += (v != 0) ? coeff_costs->dc_sign_cost[dc_sign_ctx][v < 0] : 0;
+    if (level > NUM_BASE_LEVELS) {
+      const int br_ctx = get_br_ctx(levels, 0, bhl, TX_CLASS_2D);
+      cost += get_br_cost(level, coeff_costs->lps_cost[br_ctx]);
+    }
+  }
+
+  if (bhl == 5) {
+    return cost_coeffs_txb_high_eob_neon_bhl5(qcoeff, scan_order, eob, levels,
+                                              tx_info, coeff_costs, cost, tbl);
+  }
+  return cost_coeffs_txb_high_eob_neon_2d(qcoeff, scan_order, eob, levels,
+                                          tx_info, coeff_costs, cost, tbl);
+}
+
+// Builds and bounds-checks the vqtbl4q table BEFORE allocating
+// levels_buf[TX_PAD_2D], so table overflow tail-calls
+// av1_cost_coeffs_txb_coeffs_c() with zero stack allocation or duplicate level
+// conversion.
+static AOM_NOINLINE int cost_coeffs_txb_high_eob_neon(
+    const tran_low_t *const restrict qcoeff, const TX_TYPE tx_type,
+    const uint32_t tx_info, const int dc_sign_ctx,
+    const LV_MAP_COEFF_COST *const coeff_costs, const int eob, int cost) {
+  const TX_SIZE tx_size = txb_info_tx_size(tx_info);
+  assert(txb_info_tx_class(tx_info) == TX_CLASS_2D);
+  int off0, off1, off2;
+  txb_neon_2d_ctx_offsets(tx_size, &off0, &off1, &off2);
+  TxbNeonTbl tbl;
+  if (txb_neon_build_tbl(coeff_costs->base_cost, off0, off1, off2, &tbl) < 0) {
+    return av1_cost_coeffs_txb_coeffs_c(qcoeff, tx_size, tx_type, dc_sign_ctx,
+                                        coeff_costs, eob, cost);
+  }
+  return cost_coeffs_txb_high_eob_neon_work(
+      qcoeff, tx_type, tx_info, dc_sign_ctx, coeff_costs, eob, cost, &tbl);
+}
 #endif  // AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN
 
 int av1_cost_coeffs_txb_coeffs_neon(
@@ -688,6 +1455,17 @@ int av1_cost_coeffs_txb_coeffs_neon(
     }
     return cost_coeffs_txb_4x4_direct_neon(qcoeff, tx_type, tx_class,
                                            dc_sign_ctx, coeff_costs, eob, cost);
+  }
+  if (eob > 15) {
+    const int bhl = get_txb_bhl(tx_size);
+    const int width = get_txb_wide(tx_size);
+    const int height = 1 << bhl;
+    uint32_t meta;
+    if (txb_neon_high_eob_meta(tx_size, bhl, tx_class, width, height, eob,
+                               &meta)) {
+      return cost_coeffs_txb_high_eob_neon(qcoeff, tx_type, meta, dc_sign_ctx,
+                                           coeff_costs, eob, cost);
+    }
   }
 #endif  // AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN
   return av1_cost_coeffs_txb_coeffs_c(qcoeff, tx_size, tx_type, dc_sign_ctx,

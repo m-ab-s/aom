@@ -13,6 +13,7 @@
 #define AOM_AV1_ENCODER_TXB_RDOPT_UTILS_H_
 
 #include <assert.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -460,6 +461,17 @@ static AOM_FORCE_INLINE int get_lower_levels_ctx_dc(const uint8_t *levels,
                   clip_max3[lvs2[0]] + clip_max3[lvs2[stride]] +
                   clip_max3[lvs2[stride * 2]];
   return nz_map_ctx_offset_1d[0] + AOMMIN((mag + 1) >> 1, 4);
+}
+
+// Minimum eob where AArch64 NEON high-eob vqtbl costing beats scalar C.
+static inline int av1_cost_coeffs_neon_min_eob(const TX_SIZE tx_size,
+                                               const TX_CLASS tx_class) {
+  if (tx_class != TX_CLASS_2D) return INT_MAX;
+  const int bhl = get_txb_bhl(tx_size);
+  if (bhl <= 2) return 16;
+  if (bhl == 3) return (tx_size == TX_8X8) ? 35 : 28;
+  if (bhl == 4) return 36;
+  return 24;
 }
 
 #endif  // AOM_AV1_ENCODER_TXB_RDOPT_UTILS_H_

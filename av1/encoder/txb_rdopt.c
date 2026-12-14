@@ -3341,8 +3341,9 @@ int av1_cost_coeffs_txb(const MACROBLOCK *x, const int plane, const int block,
   }
 #endif
 #if HAVE_NEON && AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN
-  if (tx_size == TX_4X4) {
-    if (eob == 4 && tx_class == TX_CLASS_2D) {
+  if (tx_size == TX_4X4 ||
+      eob >= av1_cost_coeffs_neon_min_eob(tx_size, tx_class)) {
+    if (tx_size == TX_4X4 && eob == 4 && tx_class == TX_CLASS_2D) {
       int fast_cost;
       if (cost_coeffs_eob4_2d_fast(qcoeff, get_scan(tx_size, tx_type)->scan,
                                    tx_size, 2, dc_sign_ctx, coeff_costs, cost,
