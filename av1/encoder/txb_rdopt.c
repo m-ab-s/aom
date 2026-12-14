@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "config/aom_config.h"
+#include "config/av1_rtcd.h"
+
 #include "av1/encoder/txb_rdopt.h"
 #include "av1/encoder/txb_rdopt_utils.h"
 #include "av1/encoder/rdopt_utils.h"
@@ -2941,12 +2944,13 @@ static AOM_NOINLINE int cost_coeffs_eob3(
   return cost;
 }
 
-// Kept out-of-line so av1_cost_coeffs_txb() keeps its eob <= 3 fast paths
-// compact.
-static AOM_NOINLINE int cost_coeffs_txb_coeffs_c(
+// Scalar fallback for eob > 3; kept out-of-line so av1_cost_coeffs_txb()
+// keeps its eob <= 3 fast paths compact without eob <= 3 branching here.
+static AOM_NOINLINE int cost_coeffs_txb_coeffs_c_gt3(
     const tran_low_t *const restrict qcoeff, const TX_SIZE tx_size,
     const TX_TYPE tx_type, const int dc_sign_ctx,
     const LV_MAP_COEFF_COST *const coeff_costs, const int eob, int cost) {
+  assert(qcoeff != NULL && coeff_costs != NULL);
   assert(tx_size < TX_SIZES_ALL);
   assert(tx_type < TX_TYPES);
   assert(dc_sign_ctx >= 0 && dc_sign_ctx < DC_SIGN_CONTEXTS);
@@ -3248,6 +3252,35 @@ int av1_cost_coeffs_txb_2d_c(const tran_low_t *const qcoeff,
                               dc_sign_cost[dc_sign_ctx]);
 }
 
+// Reference C implementation of transform coefficient costing for eob >= 1.
+int av1_cost_coeffs_txb_coeffs_c(
+    const tran_low_t *const qcoeff, const TX_SIZE tx_size,
+    const TX_TYPE tx_type, const int dc_sign_ctx,
+    const struct lv_map_coeff_cost *const coeff_costs, const int eob,
+    int cost) {
+  assert(qcoeff != NULL && coeff_costs != NULL);
+  assert(tx_size < TX_SIZES_ALL);
+  assert(tx_type < TX_TYPES);
+  assert(dc_sign_ctx >= 0 && dc_sign_ctx < DC_SIGN_CONTEXTS);
+  assert(eob >= 1 && eob <= get_txb_wide(tx_size) * get_txb_high(tx_size));
+  // av1_cost_coeffs_txb() handles eob <= 3 inline; only direct/test callers
+  // enter this branch.
+  if (UNLIKELY(eob <= 3)) {
+    const TX_CLASS tx_class = tx_type_to_class[tx_type];
+    if (eob == 1) {
+      return cost_coeffs_eob1(qcoeff, dc_sign_ctx, coeff_costs, cost);
+    }
+    if (eob == 2) {
+      return cost_coeffs_eob2(qcoeff, tx_size, tx_type, tx_class, dc_sign_ctx,
+                              coeff_costs, cost);
+    }
+    return cost_coeffs_eob3(qcoeff, tx_size, tx_type, tx_class, dc_sign_ctx,
+                            coeff_costs, cost);
+  }
+  return cost_coeffs_txb_coeffs_c_gt3(qcoeff, tx_size, tx_type, dc_sign_ctx,
+                                      coeff_costs, eob, cost);
+}
+
 int av1_cost_coeffs_txb(const MACROBLOCK *x, const int plane, const int block,
                         const TX_SIZE tx_size, const TX_TYPE tx_type,
                         const TXB_CTX *const txb_ctx, int reduced_tx_set_used) {
@@ -3287,8 +3320,8 @@ int av1_cost_coeffs_txb(const MACROBLOCK *x, const int plane, const int block,
                             coeff_costs, cost);
   }
 
-// Only AVX2 is specialized in av1_rtcd_defs.pl; update this guard if another
-// ISA specialization (e.g. NEON or SSE2) is added.
+// Only av1_cost_coeffs_txb_2d() is AVX2-only in av1_rtcd_defs.pl; update this
+// guard if another ISA specialization (e.g. NEON or SSE2) is added.
 #if HAVE_AVX2
   if (tx_class == TX_CLASS_2D) {
     const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type);
@@ -3307,8 +3340,22 @@ int av1_cost_coeffs_txb(const MACROBLOCK *x, const int plane, const int block,
                       coeff_costs->dc_sign_cost);
   }
 #endif
-  return cost_coeffs_txb_coeffs_c(qcoeff, tx_size, tx_type, dc_sign_ctx,
-                                  coeff_costs, eob, cost);
+#if HAVE_NEON && AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN
+  if (tx_size == TX_4X4) {
+    if (eob == 4 && tx_class == TX_CLASS_2D) {
+      int fast_cost;
+      if (cost_coeffs_eob4_2d_fast(qcoeff, get_scan(tx_size, tx_type)->scan,
+                                   tx_size, 2, dc_sign_ctx, coeff_costs, cost,
+                                   &fast_cost)) {
+        return fast_cost;
+      }
+    }
+    return av1_cost_coeffs_txb_coeffs(qcoeff, tx_size, tx_type, dc_sign_ctx,
+                                      coeff_costs, eob, cost);
+  }
+#endif  // HAVE_NEON && AOM_ARCH_AARCH64 && !CONFIG_BIG_ENDIAN
+  return cost_coeffs_txb_coeffs_c_gt3(qcoeff, tx_size, tx_type, dc_sign_ctx,
+                                      coeff_costs, eob, cost);
 }
 
 int av1_cost_coeffs_txb_laplacian(const MACROBLOCK *x, const int plane,

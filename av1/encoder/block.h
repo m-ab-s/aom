@@ -173,7 +173,7 @@ typedef struct macroblock_plane {
  *
  * Covers everything including txb_skip, eob, dc_sign,
  */
-typedef struct {
+typedef struct lv_map_coeff_cost {
   //! Cost to skip txfm for the current txfm block.
   int txb_skip_cost[TXB_SKIP_CONTEXTS][2];
   /*! \brief Cost for encoding the base_eob of a level.
