@@ -11,6 +11,7 @@
 
 #include <arm_neon.h>
 #include <assert.h>
+#include <stdint.h>
 
 #include "aom_dsp/arm/mem_neon.h"
 #include "aom_dsp/arm/transpose_neon.h"
@@ -186,6 +187,28 @@ static AOM_FORCE_INLINE int16_t cospi32_x4_val(int cos_bit) {
   return w4;
 }
 
+#ifndef NDEBUG
+static inline void assert_cospi32_x4_in_range(const int16x4_t in0,
+                                              const int16x4_t in1) {
+  const int16x4_t wrap =
+      vorr_s16(veor_s16(vadd_s16(in0, in1), vqadd_s16(in0, in1)),
+               veor_s16(vsub_s16(in0, in1), vqsub_s16(in0, in1)));
+  assert(vget_lane_u64(vreinterpret_u64_s16(wrap), 0) == 0);
+}
+
+static inline void assert_cospi32_x8_in_range(const int16x8_t in0,
+                                              const int16x8_t in1) {
+  const int16x8_t wrap =
+      vorrq_s16(veorq_s16(vaddq_s16(in0, in1), vqaddq_s16(in0, in1)),
+                veorq_s16(vsubq_s16(in0, in1), vqsubq_s16(in0, in1)));
+  const int16x4_t folded = vorr_s16(vget_low_s16(wrap), vget_high_s16(wrap));
+  assert(vget_lane_u64(vreinterpret_u64_s16(folded), 0) == 0);
+}
+#else
+#define assert_cospi32_x4_in_range(in0, in1) ((void)0)
+#define assert_cospi32_x8_in_range(in0, in1) ((void)0)
+#endif  // NDEBUG
+
 // vqrdmulh(x, +/-4 * c) == vrshrn(x * (+/-c), 13) for every int16_t x, matching
 // butterfly_s16_s32_*_{0112,0332} provided (in0 +/- in1) does not wrap int16_t.
 // Inputs are 8-bit residuals (|x| <= 255); the tightest safe site is
@@ -195,6 +218,7 @@ static AOM_FORCE_INLINE void butterfly_cospi32_x4_0112_neon(const int16x4_t vw4,
                                                             const int16x4_t in1,
                                                             int16x4_t *out0,
                                                             int16x4_t *out1) {
+  assert_cospi32_x4_in_range(in0, in1);
   *out0 = vqrdmulh_s16(vadd_s16(in0, in1), vw4);
   *out1 = vqrdmulh_s16(vsub_s16(in0, in1), vw4);
 }
@@ -202,6 +226,7 @@ static AOM_FORCE_INLINE void butterfly_cospi32_x4_0112_neon(const int16x4_t vw4,
 static AOM_FORCE_INLINE void butterfly_cospi32_x4_0332_neon(
     const int16x4_t vw4, const int16x4_t vnw4, const int16x4_t in0,
     const int16x4_t in1, int16x4_t *out0, int16x4_t *out1) {
+  assert_cospi32_x4_in_range(in0, in1);
   *out0 = vqrdmulh_s16(vsub_s16(in0, in1), vw4);
   *out1 = vqrdmulh_s16(vadd_s16(in0, in1), vnw4);
 }
@@ -211,6 +236,7 @@ static AOM_FORCE_INLINE void butterfly_cospi32_x8_0112_neon(const int16x8_t vw4,
                                                             const int16x8_t in1,
                                                             int16x8_t *out0,
                                                             int16x8_t *out1) {
+  assert_cospi32_x8_in_range(in0, in1);
   *out0 = vqrdmulhq_s16(vaddq_s16(in0, in1), vw4);
   *out1 = vqrdmulhq_s16(vsubq_s16(in0, in1), vw4);
 }
@@ -218,6 +244,7 @@ static AOM_FORCE_INLINE void butterfly_cospi32_x8_0112_neon(const int16x8_t vw4,
 static AOM_FORCE_INLINE void butterfly_cospi32_x8_0332_neon(
     const int16x8_t vw4, const int16x8_t vnw4, const int16x8_t in0,
     const int16x8_t in1, int16x8_t *out0, int16x8_t *out1) {
+  assert_cospi32_x8_in_range(in0, in1);
   *out0 = vqrdmulhq_s16(vsubq_s16(in0, in1), vw4);
   *out1 = vqrdmulhq_s16(vaddq_s16(in0, in1), vnw4);
 }
@@ -737,8 +764,9 @@ static AOM_FORCE_INLINE void fdct8x8_neon(const int16x8_t *input,
   fdct8x8_impl_neon(input, output, cos_bit, 0);
 }
 
-// Callers must satisfy 8 * max|input| <= INT16_MAX (e.g., |input| <= 1020
-// on col passes and <= 2885 on TX_8X16 row rect after right-shift by 2).
+// Uses non-widening 16-bit vqrdmulh for the final cospi32 butterfly; callers
+// must satisfy 8 * max|input| <= INT16_MAX so (in0 +/- in1) stays in int16_t
+// (col passes: |input| <= 1020; TX_8X16 row rect: <= 2885).
 static AOM_FORCE_INLINE void fdct8x8_safe_s16_neon(const int16x8_t *input,
                                                    int16x8_t *output,
                                                    int cos_bit) {
@@ -875,6 +903,10 @@ static AOM_FORCE_INLINE void fdct8x16_neon(const int16x8_t *input,
   fdct8x16_impl_neon(input, output, cos_bit, 0);
 }
 
+// Uses non-widening 16-bit vqrdmulh for the final cospi32 butterfly; callers
+// must satisfy 16 * max|input| <= INT16_MAX so (in0 +/- in1) stays in int16_t
+// (col passes: 16 * 1020 = 16320; row passes reach sums up to 46160 and use
+// widening fdct8x16_neon).
 static AOM_FORCE_INLINE void fdct8x16_safe_s16_neon(const int16x8_t *input,
                                                     int16x8_t *output,
                                                     int cos_bit) {
@@ -1005,6 +1037,10 @@ static AOM_FORCE_INLINE void fdct8x32_neon(const int16x8_t *input,
   fdct8x32_impl_neon(input, output, cos_bit, 0);
 }
 
+// Uses non-widening 16-bit vqrdmulh for the final cospi32 butterfly; callers
+// must satisfy 32 * max|input| <= INT16_MAX so (in0 +/- in1) stays in int16_t
+// (col passes: 32 * 1020 = 32640; row passes reach sums up to 46176 and use
+// widening fdct8x32_neon).
 static AOM_FORCE_INLINE void fdct8x32_safe_s16_neon(const int16x8_t *input,
                                                     int16x8_t *output,
                                                     int cos_bit) {
@@ -1272,6 +1308,10 @@ static AOM_FORCE_INLINE void fdct8x64_neon(const int16x8_t *input,
   fdct8x64_impl_neon(input, output, cos_bit, 0);
 }
 
+// Uses non-widening 16-bit vqrdmulh for the final cospi32 butterfly; callers
+// must satisfy 64 * max|input| <= INT16_MAX so (in0 +/- in1) stays in int16_t
+// (col passes: 64 * 255 = 16320; 64x16 row passes reach sums up to 46144 and
+// use widening fdct8x64_neon).
 static AOM_FORCE_INLINE void fdct8x64_safe_s16_neon(const int16x8_t *input,
                                                     int16x8_t *output,
                                                     int cos_bit) {

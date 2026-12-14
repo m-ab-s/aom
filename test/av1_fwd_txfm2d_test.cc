@@ -272,7 +272,7 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
         for (int cnt = 0; cnt < 500; ++cnt) {
           // Test both 32B-aligned and 16B-aligned offsets, full/tight stride,
           // extreme +/-max_val square-wave patterns maximizing Q15 cospi[32]
-          // butterfly inputs (cnt == 5..12), and random signed residuals.
+          // butterfly inputs (cnt == 5..21), and random signed residuals.
           const int input_offset = (cnt == 1 || (cnt & 2)) ? 8 : 0;
           int16_t *const input = input_buf + input_offset;
           if (cnt == 0) {
@@ -360,6 +360,80 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
             for (int r = 0; r < rows; ++r) {
               for (int c = 0; c < cols; ++c) {
                 input[r * input_stride + c] = (r & 16) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 13) {
+            // Negated quarter-period column step to stress negative cospi[32].
+            for (int r = 0; r < rows; ++r) {
+              const int m = AOMMIN(r, rows - 1 - r);
+              const int16_t val = (m < rows / 4) ? min_val : max_i16;
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = val;
+              }
+            }
+          } else if (cnt == 14) {
+            // Negated quarter-period row step to stress negative cospi[32].
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                const int m = AOMMIN(c, cols - 1 - c);
+                input[r * input_stride + c] =
+                    (m < cols / 4) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 15) {
+            // Negated eighth-period column band to stress negative col
+            // cospi[32].
+            for (int r = 0; r < rows; ++r) {
+              const int m = AOMMIN(r, rows - 1 - r);
+              const int16_t val =
+                  (m >= rows / 8 && m < 3 * rows / 8) ? max_i16 : min_val;
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = val;
+              }
+            }
+          } else if (cnt == 16) {
+            // Negated eighth-period row band to stress negative cospi[32].
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                const int m = AOMMIN(c, cols - 1 - c);
+                input[r * input_stride + c] =
+                    (m >= cols / 8 && m < 3 * cols / 8) ? max_i16 : min_val;
+              }
+            }
+          } else if (cnt == 17) {
+            for (int r = 0; r < rows; ++r) {
+              const int16_t val = ((r + 4) & 8) ? max_i16 : min_val;
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = val;
+              }
+            }
+          } else if (cnt == 18) {
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = ((c + 4) & 8) ? max_i16 : min_val;
+              }
+            }
+          } else if (cnt == 19) {
+            // Period-4 Nyquist column square wave to stress vsub cospi[32].
+            for (int r = 0; r < rows; ++r) {
+              const int16_t val = ((r + 1) & 2) ? max_i16 : min_val;
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = val;
+              }
+            }
+          } else if (cnt == 20) {
+            // Negated period-4 Nyquist row square wave to stress vsub.
+            for (int r = 0; r < rows; ++r) {
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = ((c + 1) & 2) ? min_val : max_i16;
+              }
+            }
+          } else if (cnt == 21) {
+            // Negated period-4 Nyquist column square wave for 64-pt vsub.
+            for (int r = 0; r < rows; ++r) {
+              const int16_t val = ((r + 1) & 2) ? min_val : max_i16;
+              for (int c = 0; c < cols; ++c) {
+                input[r * input_stride + c] = val;
               }
             }
           } else if (cnt & 1) {
