@@ -1066,6 +1066,8 @@ int y4m_input_open(y4m_input *y4m_ctx, FILE *file, char *skip_buffer,
     y4m_ctx->aux_buf_sz =
         y4m_ctx->aux_buf_read_sz + ((y4m_ctx->pic_w + 1) / 2) * y4m_ctx->pic_h;
     y4m_ctx->convert = y4m_convert_411_420jpeg;
+    fprintf(stderr, "Unsupported conversion from yuv 411\n");
+    return -1;
   } else if (strcmp(y4m_ctx->chroma_type, "444") == 0) {
     y4m_ctx->src_c_dec_h = 1;
     y4m_ctx->src_c_dec_v = 1;
