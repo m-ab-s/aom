@@ -1631,10 +1631,10 @@ TEST(EncodeTxbOptimize2dSharpnessTest, BoundaryThroughOptimizeTxb) {
   }
 }
 
-using CostCoeffsTxbFunc = int (*)(
-    const tran_low_t *const qcoeff, const TX_SIZE tx_size,
-    const TX_TYPE tx_type, const int dc_sign_ctx,
-    const struct lv_map_coeff_cost *const coeff_costs, const int eob, int cost);
+using CostCoeffsTxbFunc =
+    int (*)(const tran_low_t *const qcoeff, TX_SIZE tx_size, TX_TYPE tx_type,
+            int dc_sign_ctx, const struct lv_map_coeff_cost *const coeff_costs,
+            int eob, int cost);
 
 int RefGetBrCost(tran_low_t level, const int *coeff_lps) {
   if (level < 1 + NUM_BASE_LEVELS + COEFF_BASE_RANGE) {

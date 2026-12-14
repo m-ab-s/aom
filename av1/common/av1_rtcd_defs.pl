@@ -554,7 +554,7 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   specialize qw/av1_cost_coeffs_txb_2d avx2/;
   add_proto qw/int av1_optimize_txb_2d/, "int eob, int64_t rdmult, tran_low_t *const qcoeff, tran_low_t *const dqcoeff, struct OptimizeTxb2dParams *const params, TX_SIZE tx_size";
   specialize qw/av1_optimize_txb_2d avx2/;
-  add_proto qw/int av1_cost_coeffs_txb_coeffs/, "const tran_low_t *const qcoeff, const TX_SIZE tx_size, const TX_TYPE tx_type, const int dc_sign_ctx, const struct lv_map_coeff_cost *const coeff_costs, const int eob, int cost";
+  add_proto qw/int av1_cost_coeffs_txb_coeffs/, "const tran_low_t *const qcoeff, TX_SIZE tx_size, TX_TYPE tx_type, int dc_sign_ctx, const struct lv_map_coeff_cost *const coeff_costs, int eob, int cost";
   specialize qw/av1_cost_coeffs_txb_coeffs neon/;
 
   add_proto qw/uint64_t av1_wedge_sse_from_residuals/, "const int16_t *r1, const int16_t *d, const uint8_t *m, int N";
