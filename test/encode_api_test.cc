@@ -8608,4 +8608,92 @@ TEST(EncodeAPI, KfMaxDistZeroSpatialSvc) {
   }
 }
 
+// Regression test for multi-threaded bitstream packing when num_tiles exceeds
+// MAX_TILES (512) and when num_tg exceeds MAX_TILES or num_tiles.
+TEST(EncodeAPI, LargeTileCountMultiThread) {
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = 1600;
+  cfg.g_h = 1600;
+  cfg.g_threads = 8;
+  cfg.rc_end_usage = AOM_Q;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CQ_LEVEL, 30), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SUPERBLOCK_SIZE,
+                              AOM_SUPERBLOCK_SIZE_64X64),
+            AOM_CODEC_OK);
+
+#if CONFIG_AV1_DECODER
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), nullptr, 0),
+            AOM_CODEC_OK);
+#endif
+
+  aom_image_t *img = aom_img_alloc(nullptr, AOM_IMG_FMT_I420, 1600, 1600, 1);
+  ASSERT_NE(img, nullptr);
+  FillImageRandom(img);
+
+  // First encode with a smaller tile count to exercise buffer growth later.
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TILE_ROWS, 2), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TILE_COLUMNS, 2), AOM_CODEC_OK);
+  EncodeOne(&enc, img, 0, AOM_EFLAG_FORCE_KF);
+
+  // Now switch to 25x25 = 625 tiles (> MAX_TILES = 512) and test single TG,
+  // non-dividing num_tg > 512, and num_tg > num_tiles.
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TILE_ROWS, 6), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TILE_COLUMNS, 6), AOM_CODEC_OK);
+
+  const struct {
+    unsigned int num_tg;
+    int expected_tg;
+  } kCases[] = { { 1, 1 }, { 600, 313 }, { 700, 625 } };
+
+  aom_codec_pts_t pts = 1;
+  for (const auto &c : kCases) {
+    SCOPED_TRACE(c.num_tg);
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_NUM_TG, c.num_tg), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_encode(&enc, img, pts++, 1, AOM_EFLAG_FORCE_KF),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    const aom_codec_cx_pkt_t *pkt = nullptr;
+    bool got_frame = false;
+    while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        got_frame = true;
+#if CONFIG_AV1_DECODER
+        ASSERT_EQ(aom_codec_decode(
+                      &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                      pkt->data.frame.sz, nullptr),
+                  AOM_CODEC_OK);
+        aom_tile_info tile_info;
+        ASSERT_EQ(aom_codec_control(&dec, AOMD_GET_TILE_INFO, &tile_info),
+                  AOM_CODEC_OK);
+        // For uniform spacing, AOMD_GET_TILE_INFO reports 1 << log2_{rows,cols}
+        // (1 << 5 = 32 for 25 64x64 SBs per dimension; actual grid is 25x25 =
+        // 625 tiles).
+        EXPECT_EQ(tile_info.tile_rows, 32);
+        EXPECT_EQ(tile_info.tile_columns, 32);
+        EXPECT_EQ(tile_info.num_tile_groups, c.expected_tg);
+#endif
+      }
+    }
+    ASSERT_TRUE(got_frame);
+  }
+
+  // Lower g_threads to 1 before destroy to verify MT buffers are still freed.
+  cfg.g_threads = 1;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+
+#if CONFIG_AV1_DECODER
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+#endif
+  aom_img_free(img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
 }  // namespace

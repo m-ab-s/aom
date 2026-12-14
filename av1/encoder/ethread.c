@@ -3015,6 +3015,53 @@ static inline size_t get_bs_chunk_size(int tg_or_tile_size,
   return this_chunk_size;
 }
 
+static void pack_bs_mt_dealloc_buffers(AV1EncPackBSSync *pack_bs_sync) {
+  aom_free(pack_bs_sync->pack_bs_tile_order);
+  pack_bs_sync->pack_bs_tile_order = NULL;
+  aom_free(pack_bs_sync->pack_bs_params);
+  pack_bs_sync->pack_bs_params = NULL;
+  aom_free(pack_bs_sync->tile_size);
+  pack_bs_sync->tile_size = NULL;
+  aom_free(pack_bs_sync->tg_size_mi);
+  pack_bs_sync->tg_size_mi = NULL;
+  aom_free(pack_bs_sync->tg_buf_size);
+  pack_bs_sync->tg_buf_size = NULL;
+  pack_bs_sync->allocated_tiles = 0;
+}
+
+void av1_pack_bs_mt_dealloc(AV1EncPackBSSync *pack_bs_sync) {
+  assert(pack_bs_sync != NULL);
+#if CONFIG_MULTITHREAD
+  if (pack_bs_sync->mutex_ != NULL) {
+    pthread_mutex_destroy(pack_bs_sync->mutex_);
+    aom_free(pack_bs_sync->mutex_);
+    pack_bs_sync->mutex_ = NULL;
+  }
+#endif  // CONFIG_MULTITHREAD
+  pack_bs_mt_dealloc_buffers(pack_bs_sync);
+}
+
+static void pack_bs_mt_alloc(AV1EncPackBSSync *pack_bs_sync, AV1_COMMON *cm,
+                             int num_tiles) {
+  if (pack_bs_sync->allocated_tiles >= num_tiles) return;
+
+  pack_bs_mt_dealloc_buffers(pack_bs_sync);
+
+  CHECK_MEM_ERROR(
+      cm, pack_bs_sync->pack_bs_tile_order,
+      aom_malloc(num_tiles * sizeof(*pack_bs_sync->pack_bs_tile_order)));
+  CHECK_MEM_ERROR(
+      cm, pack_bs_sync->pack_bs_params,
+      aom_malloc(num_tiles * sizeof(*pack_bs_sync->pack_bs_params)));
+  CHECK_MEM_ERROR(cm, pack_bs_sync->tile_size,
+                  aom_malloc(num_tiles * sizeof(*pack_bs_sync->tile_size)));
+  CHECK_MEM_ERROR(cm, pack_bs_sync->tg_size_mi,
+                  aom_malloc(num_tiles * sizeof(*pack_bs_sync->tg_size_mi)));
+  CHECK_MEM_ERROR(cm, pack_bs_sync->tg_buf_size,
+                  aom_malloc(num_tiles * sizeof(*pack_bs_sync->tg_buf_size)));
+  pack_bs_sync->allocated_tiles = num_tiles;
+}
+
 // Initializes params required for pack bitstream tile.
 static void init_tile_pack_bs_params(AV1_COMP *const cpi, uint8_t *const dst,
                                      size_t dst_size,
@@ -3031,8 +3078,10 @@ static void init_tile_pack_bs_params(AV1_COMP *const cpi, uint8_t *const dst,
   const int tg_size_in_tiles = (num_tiles + num_tg_hdrs - 1) / num_tg_hdrs;
   uint8_t *tile_dst = dst;
   uint8_t *tile_data_curr = dst;
-  // Max tile group count can not be more than MAX_TILES.
-  int tg_size_mi[MAX_TILES] = { 0 };  // Size of tile group in mi units
+  AV1EncPackBSSync *const pack_bs_sync = &cpi->mt_info.pack_bs_sync;
+  // Max tile group count can not be more than num_tiles.
+  int *const tg_size_mi = pack_bs_sync->tg_size_mi;
+  av1_zero_array(tg_size_mi, num_tiles);
   int tile_idx;
   int tg_idx = 0;
   int tile_count_in_tg = 0;
@@ -3070,17 +3119,20 @@ static void init_tile_pack_bs_params(AV1_COMP *const cpi, uint8_t *const dst,
     }
   }
 
+  const int num_tg = tg_idx;
+  assert(num_tg > 0 && num_tg <= num_tiles);
   assert(dst_size > 0);
-  size_t tg_buf_size[MAX_TILES] = { 0 };
+  size_t *const tg_buf_size = pack_bs_sync->tg_buf_size;
+  av1_zero_array(tg_buf_size, num_tg);
   size_t max_buf_size = dst_size;
   size_t remain_buf_size = max_buf_size;
   const int frame_size_mi = cm->mi_params.mi_rows * cm->mi_params.mi_cols;
 
   tile_idx = 0;
   // Prepare obu, tile group and frame header of each tile group.
-  for (tg_idx = 0; tg_idx < cpi->num_tg; tg_idx++) {
+  for (tg_idx = 0; tg_idx < num_tg; tg_idx++) {
     PackBSParams *const pack_bs_params = &pack_bs_params_arr[tile_idx];
-    int is_last_tg = tg_idx == cpi->num_tg - 1;
+    int is_last_tg = tg_idx == num_tg - 1;
     // Prorate bitstream buffer size based on tile group size and available
     // buffer size. This buffer will be used to store headers and tile data.
     tg_buf_size[tg_idx] =
@@ -3306,11 +3358,18 @@ void av1_write_tile_obu_mt(AV1_COMP *const cpi, uint8_t *const dst,
                            uint32_t *const obu_header_size,
                            uint8_t **tile_data_start, const int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV1_COMMON *const cm = &cpi->common;
+  const int num_tiles = cm->tiles.cols * cm->tiles.rows;
+  assert(num_tiles > 0 && num_tiles <= MAX_TILE_ROWS * MAX_TILE_COLS);
 
-  PackBSParams pack_bs_params[MAX_TILES];
-  uint32_t tile_size[MAX_TILES] = { 0 };
+  AV1EncPackBSSync *const pack_bs_sync = &mt_info->pack_bs_sync;
+  pack_bs_mt_alloc(pack_bs_sync, cm, num_tiles);
 
-  for (int tile_idx = 0; tile_idx < MAX_TILES; tile_idx++)
+  PackBSParams *const pack_bs_params = pack_bs_sync->pack_bs_params;
+  uint32_t *const tile_size = pack_bs_sync->tile_size;
+  av1_zero_array(tile_size, num_tiles);
+
+  for (int tile_idx = 0; tile_idx < num_tiles; tile_idx++)
     pack_bs_params[tile_idx].total_size = &tile_size[tile_idx];
 
   init_tile_pack_bs_params(cpi, dst, dst_size, saved_wb, pack_bs_params,
@@ -3318,7 +3377,7 @@ void av1_write_tile_obu_mt(AV1_COMP *const cpi, uint8_t *const dst,
   prepare_pack_bs_workers(cpi, pack_bs_params, pack_bs_worker_hook,
                           num_workers);
   launch_workers(mt_info, num_workers);
-  sync_enc_workers(mt_info, &cpi->common, num_workers);
+  sync_enc_workers(mt_info, cm, num_workers);
   accumulate_pack_bs_data(cpi, pack_bs_params, dst, total_size, fh_info,
                           largest_tile_id, max_tile_size, obu_header_size,
                           tile_data_start, num_workers);

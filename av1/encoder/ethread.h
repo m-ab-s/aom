@@ -114,6 +114,8 @@ void av1_cdef_mse_calc_frame_mt(AV1_COMP *cpi);
 
 void av1_cdef_mt_dealloc(AV1CdefSync *cdef_sync);
 
+void av1_pack_bs_mt_dealloc(AV1EncPackBSSync *pack_bs_sync);
+
 void av1_write_tile_obu_mt(AV1_COMP *const cpi, uint8_t *const dst,
                            size_t dst_size, uint32_t *total_size,
                            struct aom_write_bit_buffer *saved_wb,

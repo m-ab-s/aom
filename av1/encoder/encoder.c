@@ -1838,7 +1838,6 @@ void av1_remove_compressor(AV1_COMP *cpi) {
   pthread_cond_t *const enc_row_mt_cond_ = mt_info->enc_row_mt.cond_;
   pthread_mutex_t *const gm_mt_mutex_ = mt_info->gm_sync.mutex_;
   pthread_mutex_t *const tpl_error_mutex_ = mt_info->tpl_row_mt.mutex_;
-  pthread_mutex_t *const pack_bs_mt_mutex_ = mt_info->pack_bs_sync.mutex_;
   if (enc_row_mt_mutex_ != NULL) {
     pthread_mutex_destroy(enc_row_mt_mutex_);
     aom_free(enc_row_mt_mutex_);
@@ -1855,11 +1854,8 @@ void av1_remove_compressor(AV1_COMP *cpi) {
     pthread_mutex_destroy(tpl_error_mutex_);
     aom_free(tpl_error_mutex_);
   }
-  if (pack_bs_mt_mutex_ != NULL) {
-    pthread_mutex_destroy(pack_bs_mt_mutex_);
-    aom_free(pack_bs_mt_mutex_);
-  }
 #endif
+  av1_pack_bs_mt_dealloc(&mt_info->pack_bs_sync);
   av1_row_mt_mem_dealloc(cpi);
 
   if (mt_info->num_workers > 1) {

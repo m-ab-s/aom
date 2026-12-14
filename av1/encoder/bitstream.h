@@ -75,7 +75,17 @@ typedef struct {
   pthread_mutex_t *mutex_;
 #endif
   // Tile order structure of pack bitstream multithreading.
-  PackBSTileOrder pack_bs_tile_order[MAX_TILES];
+  PackBSTileOrder *pack_bs_tile_order;
+  // Per-tile bitstream packing parameters.
+  PackBSParams *pack_bs_params;
+  // Per-tile bitstream size in bytes.
+  uint32_t *tile_size;
+  // Size of each tile group in mi units.
+  int *tg_size_mi;
+  // Available bitstream buffer size for each tile group in bytes.
+  size_t *tg_buf_size;
+  // Number of tiles allocated for the buffers above.
+  int allocated_tiles;
 
   // Index of next job to be processed.
   int next_job_idx;
