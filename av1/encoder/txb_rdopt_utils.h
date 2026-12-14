@@ -466,12 +466,20 @@ static AOM_FORCE_INLINE int get_lower_levels_ctx_dc(const uint8_t *levels,
 // Minimum eob where AArch64 NEON high-eob vqtbl costing beats scalar C.
 static inline int av1_cost_coeffs_neon_min_eob(const TX_SIZE tx_size,
                                                const TX_CLASS tx_class) {
-  if (tx_class != TX_CLASS_2D) return INT_MAX;
   const int bhl = get_txb_bhl(tx_size);
-  if (bhl <= 2) return 16;
-  if (bhl == 3) return (tx_size == TX_8X8) ? 35 : 28;
-  if (bhl == 4) return 36;
-  return 24;
+  if (tx_class == TX_CLASS_2D) {
+    if (bhl <= 2) return 16;
+    if (bhl == 3) return (tx_size == TX_8X8) ? 35 : 28;
+    if (bhl == 4) return 36;
+    return 24;
+  }
+  // 1D transform types are valid only up to 16x16; 32-pt sizes never enter.
+  const int width = get_txb_wide(tx_size);
+  if (bhl > 4 || width > 16) return INT_MAX;
+  if (tx_class == TX_CLASS_HORIZ) return (tx_size == TX_8X8) ? 20 : 16;
+  if (tx_size == TX_16X16) return 49;
+  if (bhl == 4) return 48;
+  return (tx_size == TX_16X8) ? 25 : 24;
 }
 
 #endif  // AOM_AV1_ENCODER_TXB_RDOPT_UTILS_H_
