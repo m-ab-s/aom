@@ -552,7 +552,7 @@ static AOM_FORCE_INLINE int all_ones_u8x8(uint8x8_t v) {
 
 static AOM_FORCE_INLINE int any_nonzero_u8x16(uint8x16_t v) {
 #if AOM_ARCH_AARCH64
-  return vmaxvq_u8(v) != 0;
+  return vmaxvq_u32(vreinterpretq_u32_u8(v)) != 0;
 #else
   const uint64x2_t v64 = vreinterpretq_u64_u8(v);
   return (vgetq_lane_u64(v64, 0) | vgetq_lane_u64(v64, 1)) != 0;
@@ -561,7 +561,7 @@ static AOM_FORCE_INLINE int any_nonzero_u8x16(uint8x16_t v) {
 
 static AOM_FORCE_INLINE int all_ones_u8x16(uint8x16_t v) {
 #if AOM_ARCH_AARCH64
-  return vminvq_u8(v) == 0xff;
+  return vminvq_u32(vreinterpretq_u32_u8(v)) == UINT32_MAX;
 #else
   const uint64x2_t v64 = vreinterpretq_u64_u8(v);
   return (vgetq_lane_u64(v64, 0) & vgetq_lane_u64(v64, 1)) == UINT64_MAX;
