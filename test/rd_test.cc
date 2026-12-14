@@ -97,11 +97,9 @@ TEST(RdTest, GetDeltaqOffsetUnitaryTest1) {
 using TileDataPtr = std::unique_ptr<TileDataEnc, decltype(&aom_free)>;
 
 TileDataPtr AllocateTileData() {
-  // TileDataEnc needs to be 16-byte aligned. Allocate it with 32-byte alignment
-  // to match how cpi->tile_data is allocated in av1_alloc_tile_data().
-  return TileDataPtr(
-      static_cast<TileDataEnc *>(aom_memalign(32, sizeof(TileDataEnc))),
-      aom_free);
+  return TileDataPtr(static_cast<TileDataEnc *>(aom_memalign(
+                         alignof(TileDataEnc), sizeof(TileDataEnc))),
+                     aom_free);
 }
 
 TEST(RdTest, InterModeDataFitConstantSse) {

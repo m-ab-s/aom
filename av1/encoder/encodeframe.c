@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <float.h>
 #include <math.h>
+#include <stdalign.h>
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -1561,9 +1562,10 @@ void av1_alloc_tile_data(AV1_COMP *cpi) {
   aom_free(cpi->tile_data);
   cpi->allocated_tiles = 0;
 
-  CHECK_MEM_ERROR(
-      cm, cpi->tile_data,
-      aom_memalign(32, tile_cols * tile_rows * sizeof(*cpi->tile_data)));
+  CHECK_MEM_ERROR(cm, cpi->tile_data,
+                  (TileDataEnc *)aom_memalign(
+                      alignof(TileDataEnc),
+                      tile_cols * tile_rows * sizeof(*cpi->tile_data)));
 
   cpi->allocated_tiles = tile_cols * tile_rows;
   for (int tile_row = 0; tile_row < tile_rows; ++tile_row) {
