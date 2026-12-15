@@ -923,8 +923,10 @@ void av1_estimate_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
       if (x->content_state_sb.source_sad_nonrd == kZeroSad &&
           x->source_variance == 0 && this_mode != DC_PRED)
         continue;
-      // Only test Intra for big blocks if spatial_variance is small.
-      else if (bsize > BLOCK_32X32 && x->source_variance > 50)
+      // Only test Intra for big blocks if spatial_variance is small, or if no
+      // inter mode was found.
+      else if (bsize > BLOCK_32X32 && x->source_variance > 50 &&
+               best_rdc->rdcost != INT64_MAX)
         continue;
     }
 

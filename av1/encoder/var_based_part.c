@@ -1660,7 +1660,8 @@ static void setup_planes(AV1_COMP *cpi, MACROBLOCK *x, unsigned int *y_sad,
   int use_alt_ref = cpi->ppi->rtc_ref.set_ref_frame_config ||
                     cpi->sf.rt_sf.use_nonrd_altref_frame ||
                     (cpi->sf.rt_sf.use_comp_ref_nonrd &&
-                     cpi->sf.rt_sf.ref_frame_comp_nonrd[2] == 1);
+                     cpi->sf.rt_sf.ref_frame_comp_nonrd[2] == 1) ||
+                    (!use_last_ref && !use_golden_ref);
 
   // Check if GOLDEN should be used as reference for partitioning.
   // Allow for spatial layers if lower layer has same resolution.
@@ -1850,7 +1851,8 @@ static inline bool set_force_zeromv_skip_for_sb(AV1_COMP *cpi, MACROBLOCK *x,
 }
 
 // Returns 0 to continue inter partitioning, 1 to fall back to key-frame
-// partitioning (no LAST ref / missing scaled LAST ref), or 2 for early exit.
+// partitioning (no usable ref / no LAST ref / missing scaled LAST ref), or 2
+// for early exit.
 // Outlined to keep inter SAD/MV prep off intra-only stack frames.
 static AOM_NOINLINE int choose_vbp_inter_prep(
     AV1_COMP *cpi, const TileInfo *const tile, MACROBLOCK *x, int mi_row,
@@ -1858,6 +1860,8 @@ static AOM_NOINLINE int choose_vbp_inter_prep(
     MV_REFERENCE_FRAME *ref_frame_partition, const uint8_t **dst_buf,
     int *dst_stride) {
   AV1_COMMON *const cm = &cpi->common;
+  if (!(cpi->ref_frame_flags & (AOM_LAST_FLAG | AOM_GOLD_FLAG | AOM_ALT_FLAG)))
+    return 1;
   bool scaled_ref_last = false;
   const YV12_BUFFER_CONFIG *yv12_last = get_ref_frame_yv12_buf(cm, LAST_FRAME);
   if (yv12_last == NULL) return 1;
@@ -1881,6 +1885,7 @@ static AOM_NOINLINE int choose_vbp_inter_prep(
                scaled_ref_last, yv12_last);
 
   MB_MODE_INFO *mi = xd->mi[0];
+  if (mi->ref_frame[0] == NONE_FRAME) return 1;
   // Use reference SB directly for zero mv.
   if (mi->mv[0].as_int != 0) {
     *dst_buf = xd->plane[AOM_PLANE_Y].dst.buf;
@@ -1903,10 +1908,11 @@ static AOM_NOINLINE int choose_vbp_inter_prep(
   // and exit, and force zeromv_last skip mode for nonrd_pickmode.
   // Only do this on the base segment (so the QP-boosted segment, if applied,
   // can still continue cleaning/ramping up the quality).
-  // Condition on color uv_sad is also added.
+  // Condition on color uv_sad is also added. With spatial layers LAST can be
+  // used here even when it is not a reference of the frame.
   if (cpi->sf.rt_sf.part_early_exit_zeromv && cpi->rc.frames_since_key > 30 &&
       segment_id == CR_SEGMENT_ID_BASE && *ref_frame_partition == LAST_FRAME &&
-      xd->mi[0]->mv[0].as_int == 0) {
+      (cpi->ref_frame_flags & AOM_LAST_FLAG) && xd->mi[0]->mv[0].as_int == 0) {
     // Exit here, if zero mv skip flag is set at SB level.
     if (set_force_zeromv_skip_for_sb(cpi, x, tile, uv_sad, mi_row, mi_col,
                                      y_sad, bsize))
@@ -2185,9 +2191,10 @@ int av1_choose_var_based_partitioning(AV1_COMP *cpi, const TileInfo *const tile,
   BLOCK_SIZE bsize = is_small_sb ? BLOCK_64X64 : BLOCK_128X128;
 
   // Force skip encoding for all superblocks on slide change for
-  // non_reference_frames.
+  // non_reference_frames. The skip copies LAST.
   if (cpi->sf.rt_sf.skip_encoding_non_reference_slide_change &&
-      cpi->rc.high_source_sad && cpi->ppi->rtc_ref.non_reference_frame) {
+      cpi->rc.high_source_sad && cpi->ppi->rtc_ref.non_reference_frame &&
+      (cpi->ref_frame_flags & AOM_LAST_FLAG)) {
     MB_MODE_INFO **mi = cm->mi_params.mi_grid_base +
                         get_mi_grid_idx(&cm->mi_params, mi_row, mi_col);
     av1_set_fixed_partitioning(cpi, tile, mi, mi_row, mi_col, bsize);

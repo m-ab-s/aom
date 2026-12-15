@@ -2253,19 +2253,19 @@ static inline void get_ref_frame_use_mask(AV1_COMP *cpi, MACROBLOCK *x,
 
   // When the ref_frame_config is used to set the reference frame structure
   // then the usage of alt_ref is determined by the ref_frame_flags
-  // (and not the speed feature use_nonrd_altref_frame).
+  // (and not the speed feature use_nonrd_altref_frame). Also use alt_ref when
+  // neither LAST nor GOLDEN is available.
+  const bool no_last_or_golden =
+      (cpi->ref_frame_flags & (AOM_LAST_FLAG | AOM_GOLD_FLAG)) == 0;
   int use_alt_ref_frame = cpi->ppi->rtc_ref.set_ref_frame_config ||
-                          cpi->sf.rt_sf.use_nonrd_altref_frame;
+                          cpi->sf.rt_sf.use_nonrd_altref_frame ||
+                          no_last_or_golden;
 
   int use_golden_ref_frame = 1;
-  int use_last_ref_frame = 1;
 
-  // When the ref_frame_config is used to set the reference frame structure:
-  // check if LAST is used as a reference. And only remove golden and altref
+  // Check if LAST is used as a reference. And only remove golden and altref
   // references below if last is used as a reference.
-  if (cpi->ppi->rtc_ref.set_ref_frame_config)
-    use_last_ref_frame =
-        cpi->ref_frame_flags & AOM_LAST_FLAG ? use_last_ref_frame : 0;
+  const bool use_last_ref_frame = (cpi->ref_frame_flags & AOM_LAST_FLAG) != 0;
 
   // frame_since_golden is not used when user sets the referene structure.
   if (!cpi->ppi->rtc_ref.set_ref_frame_config && use_last_ref_frame &&
@@ -2365,11 +2365,11 @@ static inline void get_ref_frame_use_mask(AV1_COMP *cpi, MACROBLOCK *x,
   use_ref_frame[ALTREF_FRAME] = use_alt_ref_frame;
   use_ref_frame[GOLDEN_FRAME] = use_golden_ref_frame;
   use_ref_frame[LAST_FRAME] = use_last_ref_frame;
-  // Keep this assert on, as only 3 references are used in nonrd_pickmode
-  // (LAST, GOLDEN, ALTREF), and if all 3 are not set by user then this
-  // frame must be an intra-only frame and hence should never enter the
-  // pickmode here for inter frames.
-  assert(use_last_ref_frame || use_golden_ref_frame || use_alt_ref_frame);
+  // Only LAST, GOLDEN and ALTREF are used in nonrd_pickmode. A block keeps at
+  // least one of them, unless the frame has none and only uses intra modes.
+  assert(!(cpi->ref_frame_flags &
+           (AOM_LAST_FLAG | AOM_GOLD_FLAG | AOM_ALT_FLAG)) ||
+         use_last_ref_frame || use_golden_ref_frame || use_alt_ref_frame);
 }
 
 static inline int is_filter_search_enabled_blk(AV1_COMP *cpi, MACROBLOCK *x,
@@ -3963,7 +3963,9 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
 #endif
   );
 
-  if (rt_sf->use_comp_ref_nonrd && is_comp_ref_allowed(bsize)) {
+  // All compound modes use LAST.
+  if (rt_sf->use_comp_ref_nonrd && is_comp_ref_allowed(bsize) &&
+      search_state.use_ref_frame_mask[LAST_FRAME]) {
     // Only search compound if bsize \gt BLOCK_16X16.
     if (bsize > BLOCK_16X16) {
       comp_use_zero_zeromv_only = rt_sf->check_only_zero_zeromv_on_large_blocks;
@@ -4129,34 +4131,36 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
     }
   }
 
-  // Restore mode data of best inter mode
-  mi->mode = best_pickmode->best_mode;
-  mi->motion_mode = best_pickmode->best_motion_mode;
-  mi->wm_params = best_pickmode->wm_params;
-  mi->num_proj_ref = best_pickmode->num_proj_ref;
-  mi->interp_filters = best_pickmode->best_pred_filter;
-  mi->tx_size = best_pickmode->best_tx_size;
-  memset(mi->inter_tx_size, mi->tx_size, sizeof(mi->inter_tx_size));
-  mi->ref_frame[0] = best_pickmode->best_ref_frame;
-  mi->ref_frame[1] = best_pickmode->best_second_ref_frame;
-  mi->mv[0].as_int = search_state
-                         .frame_mv_best[best_pickmode->best_mode]
-                                       [best_pickmode->best_ref_frame]
-                         .as_int;
-  mi->mv[1].as_int = 0;
-  if (best_pickmode->best_second_ref_frame > INTRA_FRAME) {
-    mi->mv[1].as_int = search_state
+  // Restore mode data of best inter mode, if one was found
+  if (search_state.best_rdc.rdcost != INT64_MAX) {
+    mi->mode = best_pickmode->best_mode;
+    mi->motion_mode = best_pickmode->best_motion_mode;
+    mi->wm_params = best_pickmode->wm_params;
+    mi->num_proj_ref = best_pickmode->num_proj_ref;
+    mi->interp_filters = best_pickmode->best_pred_filter;
+    mi->tx_size = best_pickmode->best_tx_size;
+    memset(mi->inter_tx_size, mi->tx_size, sizeof(mi->inter_tx_size));
+    mi->ref_frame[0] = best_pickmode->best_ref_frame;
+    mi->ref_frame[1] = best_pickmode->best_second_ref_frame;
+    mi->mv[0].as_int = search_state
                            .frame_mv_best[best_pickmode->best_mode]
-                                         [best_pickmode->best_second_ref_frame]
+                                         [best_pickmode->best_ref_frame]
                            .as_int;
-  }
-  // The chroma checks below predict from the planes of the best mode.
-  if (search_state.best_rdc.rdcost != INT64_MAX &&
-      (x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_U)] ||
-       x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_V)])) {
-    set_pred_ref_frames(cm, xd, &search_state, &sf_no_scale,
-                        best_pickmode->best_ref_frame,
-                        best_pickmode->best_second_ref_frame);
+    mi->mv[1].as_int = 0;
+    if (best_pickmode->best_second_ref_frame > INTRA_FRAME) {
+      mi->mv[1].as_int =
+          search_state
+              .frame_mv_best[best_pickmode->best_mode]
+                            [best_pickmode->best_second_ref_frame]
+              .as_int;
+    }
+    // The chroma checks below predict from the planes of the best mode.
+    if (x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_U)] ||
+        x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_V)]) {
+      set_pred_ref_frames(cm, xd, &search_state, &sf_no_scale,
+                          best_pickmode->best_ref_frame,
+                          best_pickmode->best_second_ref_frame);
+    }
   }
   // Perform intra prediction search, if the best SAD is above a certain
   // threshold.

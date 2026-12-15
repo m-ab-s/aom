@@ -8807,4 +8807,144 @@ TEST(EncodeAPI, LargeTileCountMultiThread) {
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
 
+struct RefFlagsFrame {
+  int temporal_layer_id;
+  aom_enc_frame_flags_t flags;
+  // Luma of a flat frame, or -1 for moving blocks.
+  int luma;
+  bool half_size = false;
+};
+
+constexpr aom_enc_frame_flags_t kNoRefLastGf =
+    AOM_EFLAG_NO_REF_LAST | AOM_EFLAG_NO_REF_GF;
+constexpr aom_enc_frame_flags_t kNoRefLastGfArf =
+    kNoRefLastGf | AOM_EFLAG_NO_REF_ARF;
+
+// Codes the frames with 2 temporal layers. Each one has to give a packet that
+// decodes, and is Intra-only if its flags leave no reference.
+void EncodeWithRefFlags(const std::vector<RefFlagsFrame> &frames,
+                        int speed = 10) {
+  aom_codec_enc_cfg_t cfg;
+  aom_codec_ctx_t enc;
+  constexpr unsigned int kWidth = 320;
+  constexpr unsigned int kHeight = 240;
+  ASSERT_NO_FATAL_FAILURE(
+      InitRealtimeCbrCyclicRefreshEncoder(kWidth, kHeight, &cfg, &enc));
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, speed), AOM_CODEC_OK);
+  // Lets screen content skip non reference frames on a slide change.
+  cfg.rc_dropframe_thresh = 1;
+  ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN),
+            AOM_CODEC_OK);
+  aom_svc_params_t svc_params = {};
+  svc_params.number_spatial_layers = 1;
+  svc_params.number_temporal_layers = 2;
+  svc_params.scaling_factor_num[0] = 1;
+  svc_params.scaling_factor_den[0] = 1;
+  for (int i = 0; i < 2; ++i) {
+    svc_params.max_quantizers[i] = 56;
+    svc_params.min_quantizers[i] = 2;
+    svc_params.framerate_factor[i] = 2 - i;
+    svc_params.layer_target_bitrate[i] = 250 * (i + 1);
+  }
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SVC_PARAMS, &svc_params),
+            AOM_CODEC_OK);
+#if CONFIG_AV1_DECODER
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), nullptr, 0),
+            AOM_CODEC_OK);
+#endif
+
+  aom_image_t *const img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 32);
+  ASSERT_NE(img, nullptr);
+  FillImage(img, 128);
+  int frame_index = 0;
+  for (const RefFlagsFrame &frame : frames) {
+    SCOPED_TRACE(frame_index);
+    if (frame.half_size) {
+      cfg.g_w = kWidth / 2;
+      cfg.g_h = kHeight / 2;
+      ASSERT_EQ(aom_codec_enc_config_set(&enc, &cfg), AOM_CODEC_OK);
+      ASSERT_EQ(aom_img_set_rect(img, 0, 0, cfg.g_w, cfg.g_h, 0), 0);
+    }
+    if (frame.luma < 0) {
+      FillMovingBlocks(img, 8 * frame_index);
+    } else {
+      memset(img->planes[0], frame.luma, img->stride[0] * kHeight);
+    }
+    aom_svc_layer_id_t layer_id = {};
+    layer_id.temporal_layer_id = frame.temporal_layer_id;
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SVC_LAYER_ID, &layer_id),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_encode(&enc, img, frame_index++, 1, frame.flags),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    const aom_codec_cx_pkt_t *pkt;
+    int num_packets = 0;
+    while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+      if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+      ++num_packets;
+      const bool is_key = (pkt->data.frame.flags & AOM_FRAME_IS_KEY) != 0;
+      const bool is_intra =
+          (pkt->data.frame.flags & AOM_FRAME_IS_INTRAONLY) != 0;
+      EXPECT_EQ(is_intra && !is_key, frame.flags == kNoRefLastGfArf);
+#if CONFIG_AV1_DECODER
+      ASSERT_EQ(aom_codec_decode(
+                    &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                    pkt->data.frame.sz, nullptr),
+                AOM_CODEC_OK);
+#endif
+    }
+    ASSERT_EQ(num_packets, 1);
+  }
+  aom_img_free(img);
+#if CONFIG_AV1_DECODER
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+#endif
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
+TEST(EncodeAPI, NoRefLastWithTemporalLayers) {
+  // The encoder sets up the references of the layers itself only when the flags
+  // of a frame are 0. Cover both cases.
+  for (const aom_enc_frame_flags_t first_flags :
+       { aom_enc_frame_flags_t{ AOM_EFLAG_NO_REF_LAST2 },
+         aom_enc_frame_flags_t{ 0 } }) {
+    SCOPED_TRACE(first_flags);
+    ASSERT_NO_FATAL_FAILURE(
+        EncodeWithRefFlags({ { 0, first_flags, -1 },
+                             { 0, AOM_EFLAG_NO_REF_LAST, -1 },
+                             { 0, kNoRefLastGf, -1 },
+                             { 0, kNoRefLastGfArf, -1 } }));
+  }
+}
+
+// Speed 6 uses the RD pickmode, with the same three references.
+TEST(EncodeAPI, NoRefLastGfArfSpeed6) {
+  ASSERT_NO_FATAL_FAILURE(EncodeWithRefFlags(
+      { { 0, 0, -1 }, { 1, 0, -1 }, { 0, kNoRefLastGfArf, -1 } }, /*speed=*/6));
+}
+
+// GOLDEN and ALTREF have the old size and are dropped, so this inter frame has
+// no reference left.
+TEST(EncodeAPI, NoRefLastOnResize) {
+  ASSERT_NO_FATAL_FAILURE(EncodeWithRefFlags(
+      { { 0, 0, -1 },
+        { 1, 0, -1 },
+        { 0, AOM_EFLAG_NO_REF_LAST, -1, /*half_size=*/true } }));
+}
+
+TEST(EncodeAPI, NoRefLastOnSlideChange) {
+  for (const aom_enc_frame_flags_t flags :
+       { aom_enc_frame_flags_t{ AOM_EFLAG_NO_REF_LAST }, kNoRefLastGfArf }) {
+    SCOPED_TRACE(flags);
+    ASSERT_NO_FATAL_FAILURE(EncodeWithRefFlags({ { 0, 0, 0 },
+                                                 { 1, 0, 0 },
+                                                 { 0, 0, 0 },
+                                                 { 1, 0, 0 },
+                                                 { 1, flags, 255 } }));
+  }
+}
+
 }  // namespace

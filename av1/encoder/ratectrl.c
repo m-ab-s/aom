@@ -3972,6 +3972,13 @@ void av1_get_one_pass_rt_params(AV1_COMP *cpi, FRAME_TYPE *const frame_type,
       // that hasn't been set yet.
       if (no_references_set) *frame_type = INTRA_ONLY_FRAME;
     }
+    // The one layer structure sets its own references and ignores these flags.
+    const int usable_refs = cpi->sf.rt_sf.use_real_time_ref_set
+                                ? AOM_LAST_FLAG | AOM_GOLD_FLAG | AOM_ALT_FLAG
+                                : AOM_REFFRAME_ALL;
+    if (!use_rtc_reference_structure_one_layer(cpi) &&
+        (cpi->ext_flags.ref_frame_flags & usable_refs) == 0)
+      *frame_type = INTRA_ONLY_FRAME;
   }
   if (cpi->active_map.enabled && cpi->rc.percent_blocks_inactive == 100) {
     rc->frame_source_sad = 0;

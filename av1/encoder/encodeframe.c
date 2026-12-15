@@ -681,7 +681,8 @@ static inline void encode_nonrd_sb(AV1_COMP *cpi, ThreadData *td,
       bsize_select = cm->seq_params->sb_size;
     }
     if (cpi->sf.rt_sf.skip_encoding_non_reference_slide_change &&
-        cpi->rc.high_source_sad && cpi->ppi->rtc_ref.non_reference_frame) {
+        cpi->rc.high_source_sad && cpi->ppi->rtc_ref.non_reference_frame &&
+        (cpi->ref_frame_flags & AOM_LAST_FLAG)) {
       bsize_select = cm->seq_params->sb_size;
       x->force_zeromv_skip_for_sb = 1;
     }
