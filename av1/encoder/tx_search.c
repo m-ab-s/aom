@@ -2550,19 +2550,31 @@ pack_multi_fast_meta(uint64_t meta, bool use_transform_domain_distortion,
 }
 
 static AOM_FORCE_INLINE int meta_plane(uint64_t meta) {
-  return (int)(meta & kTxMetaPlaneMask);
+  const int plane = (int)(meta & kTxMetaPlaneMask);
+  assert(plane >= 0 && plane < MAX_MB_PLANE);
+  return plane;
 }
 static AOM_FORCE_INLINE int meta_blk_row(uint64_t meta) {
-  return (int)((meta >> kTxMetaBlkRowShift) & kTxMetaBlkCoordMask);
+  const int blk_row = (int)((meta >> kTxMetaBlkRowShift) & kTxMetaBlkCoordMask);
+  assert(blk_row >= 0 && blk_row < MAX_MIB_SIZE);
+  return blk_row;
 }
 static AOM_FORCE_INLINE int meta_blk_col(uint64_t meta) {
-  return (int)((meta >> kTxMetaBlkColShift) & kTxMetaBlkCoordMask);
+  const int blk_col = (int)((meta >> kTxMetaBlkColShift) & kTxMetaBlkCoordMask);
+  assert(blk_col >= 0 && blk_col < MAX_MIB_SIZE);
+  return blk_col;
 }
 static AOM_FORCE_INLINE BLOCK_SIZE meta_plane_bsize(uint64_t meta) {
-  return (BLOCK_SIZE)((meta >> kTxMetaBsizeShift) & kTxMetaEnumMask);
+  const BLOCK_SIZE plane_bsize =
+      (BLOCK_SIZE)((meta >> kTxMetaBsizeShift) & kTxMetaEnumMask);
+  assert((unsigned int)plane_bsize < BLOCK_SIZES_ALL);
+  return plane_bsize;
 }
 static AOM_FORCE_INLINE TX_SIZE meta_tx_size(uint64_t meta) {
-  return (TX_SIZE)((meta >> kTxMetaTxSizeShift) & kTxMetaEnumMask);
+  const TX_SIZE tx_size =
+      (TX_SIZE)((meta >> kTxMetaTxSizeShift) & kTxMetaEnumMask);
+  assert((unsigned int)tx_size < TX_SIZES_ALL);
+  return tx_size;
 }
 static AOM_FORCE_INLINE FAST_TX_SEARCH_MODE meta_ftxs_mode(uint64_t meta) {
   return (FAST_TX_SEARCH_MODE)((meta >> kTxMetaFtxsShift) & kTxMetaFtxsMask);
@@ -2583,14 +2595,19 @@ static AOM_FORCE_INLINE int multi_fast_is_inter(uint64_t meta) {
   return (int)((meta >> kTxMultiFastIsInterShift) & 1);
 }
 static AOM_FORCE_INLINE int multi_fast_txb_skip_ctx(uint64_t meta) {
-  return (int)((meta >> kTxMultiFastSkipCtxShift) & kTxMultiFastSkipCtxMask);
+  const int skip_ctx =
+      (int)((meta >> kTxMultiFastSkipCtxShift) & kTxMultiFastSkipCtxMask);
+  assert(skip_ctx >= 0 && skip_ctx < TXB_SKIP_CONTEXTS);
+  return skip_ctx;
 }
 static AOM_FORCE_INLINE uint16_t multi_fast_allowed_mask(uint64_t meta) {
   return (uint16_t)((meta >> kTxMultiFastAllowedMaskShift) & 0xffffU);
 }
 static AOM_FORCE_INLINE int multi_fast_dc_sign_ctx(uint64_t meta) {
-  return (int)((meta >> kTxMultiFastDcSignCtxShift) &
-               kTxMultiFastDcSignCtxMask);
+  const int dc_sign_ctx =
+      (int)((meta >> kTxMultiFastDcSignCtxShift) & kTxMultiFastDcSignCtxMask);
+  assert(dc_sign_ctx >= 0 && dc_sign_ctx < DC_SIGN_CONTEXTS);
+  return dc_sign_ctx;
 }
 
 /*! \cond */
@@ -4308,6 +4325,7 @@ static int64_t uniform_txfm_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
 static AOM_NOINLINE void choose_tx_size_type_from_rd_multi(
     const AV1_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
     int64_t ref_best_rd, BLOCK_SIZE bs, TX_SIZE start_tx, int init_depth) {
+  assert(rd_stats->rate == INT_MAX);
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   uint8_t best_txk_type_map[MAX_MIB_SIZE * MAX_MIB_SIZE];
