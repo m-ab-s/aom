@@ -3248,6 +3248,8 @@ static unsigned int estimate_scroll_motion(
     int src_stride, int ref_stride, BLOCK_SIZE bsize, int pos_col, int pos_row,
     int *best_intmv_col, int *best_intmv_row, int sw_col, int sw_row) {
   const AV1_COMMON *const cm = &cpi->common;
+  // Assert that the aom_internal_error() call does a long jump.
+  assert(cm->error->setjmp);
   const int bw = block_size_wide[bsize];
   const int bh = block_size_high[bsize];
   const int full_search = 1;

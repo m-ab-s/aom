@@ -2279,6 +2279,8 @@ unsigned int av1_int_pro_motion_estimation(
     int use_larger_search) {
   const AV1_COMMON *const cm = &cpi->common;
   MACROBLOCKD *xd = &x->e_mbd;
+  // Assert that the aom_internal_error() call does a long jump.
+  assert(xd->error_info->setjmp);
   MB_MODE_INFO *mi = xd->mi[0];
   struct buf_2d backup_yv12[MAX_MB_PLANE] = { { 0, 0, 0, 0, 0 } };
   int idx;
