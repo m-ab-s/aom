@@ -1420,9 +1420,6 @@ static inline void update_best_site(unsigned int sad, const FULLPEL_MV *best_mv,
 }
 
 // Compound diamond search when second_pred is active.
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("no-tree-slp-vectorize")))
-#endif
 static int diamond_search_sad_compound(
     FULLPEL_MV start_mv, unsigned int start_mv_sad,
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
@@ -1711,17 +1708,6 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
   return bestsad;
 }
 
-// Disable GCC's basic-block SLP vectorizer for this function. With SLP enabled
-// (observed in GCC 13-15 at -O3), GCC vectorizes the four strided
-// `s[k].offset + best_address` pointer additions in `diamond_search_sad_core()`
-// into an SSE2 gather/sign-extend sequence and two 16-byte stores to
-// `block_offset`, causing store-to-load forwarding stalls on the four 8-byte
-// scalar pointer loads in `sdx4df()` (~0.7-1.6% end-to-end slowdown in --good
-// mode). Disabling SLP emits straightforward scalar pointer setup (matching
-// Clang).
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("no-tree-slp-vectorize")))
-#endif
 int av1_diamond_search_sad_c(FULLPEL_MV start_mv, unsigned int start_mv_sad,
                              const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                              int tot_steps, int *num00, FULLPEL_MV *best_mv,
