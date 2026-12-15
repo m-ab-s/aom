@@ -9,6 +9,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -1059,6 +1060,143 @@ TEST_P(AVxEncoderThreadAllIntraDeltaq3Test, DeterministicRowMT) {
 
 AV1_INSTANTIATE_TEST_SUITE(AVxEncoderThreadAllIntraDeltaq3Test,
                            ::testing::Values(::libaom_test::kAllIntra));
+
+#if CONFIG_AV1_HIGHBITDEPTH
+// Regression test: HBD --sharpness=3 inter encodes must not reuse a stale
+// per-bsize sub_block_energy_diff cache across blocks.
+TEST(AVxEncoderThreadHighbdSharpness3Test, HighbdSharpness3Determinism) {
+  struct ScopedHbdImage {
+    aom_image_t *img = nullptr;
+    ScopedHbdImage() = default;
+    ScopedHbdImage(const ScopedHbdImage &) = delete;
+    ScopedHbdImage &operator=(const ScopedHbdImage &) = delete;
+    ~ScopedHbdImage() {
+      if (img != nullptr) aom_img_free(img);
+    }
+  };
+  struct ScopedHbdCodec {
+    aom_codec_ctx_t ctx = {};
+    bool initialized = false;
+    ScopedHbdCodec() = default;
+    ScopedHbdCodec(const ScopedHbdCodec &) = delete;
+    ScopedHbdCodec &operator=(const ScopedHbdCodec &) = delete;
+    ~ScopedHbdCodec() {
+      if (initialized) {
+        EXPECT_EQ(aom_codec_destroy(&ctx), AOM_CODEC_OK);
+      }
+    }
+  };
+
+  constexpr int kWidth = 512;
+  constexpr int kHeight = 256;
+  constexpr int kFrames = 4;
+
+  auto encode_hbd = [&](unsigned int threads, unsigned int row_mt,
+                        std::vector<std::string> *md5s) {
+    aom_codec_iface_t *const iface = aom_codec_av1_cx();
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+              AOM_CODEC_OK);
+    cfg.g_w = kWidth;
+    cfg.g_h = kHeight;
+    cfg.g_threads = threads;
+    cfg.g_lag_in_frames = 0;
+    cfg.g_pass = AOM_RC_ONE_PASS;
+    cfg.g_bit_depth = AOM_BITS_10;
+    cfg.g_input_bit_depth = 10;
+    cfg.g_profile = 0;
+    cfg.rc_end_usage = AOM_Q;
+
+    ScopedHbdImage scoped_img;
+    scoped_img.img =
+        aom_img_alloc(nullptr, AOM_IMG_FMT_I42016, kWidth, kHeight, 32);
+    ASSERT_NE(scoped_img.img, nullptr);
+
+    ScopedHbdCodec enc;
+    ASSERT_EQ(
+        aom_codec_enc_init(&enc.ctx, iface, &cfg, AOM_CODEC_USE_HIGHBITDEPTH),
+        AOM_CODEC_OK);
+    enc.initialized = true;
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ROW_MT, row_mt),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CPUUSED, 4), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CQ_LEVEL, 44u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_SHARPNESS, 3u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_RESTORATION, 0u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(
+        aom_codec_control(&enc.ctx, AV1E_SET_SUPERBLOCK_SIZE,
+                          static_cast<unsigned int>(AOM_SUPERBLOCK_SIZE_64X64)),
+        AOM_CODEC_OK);
+    // Log2 tile counts: 2x1 -> 4x2 = 8 tiles of 128x128 (2x2 SBs each).
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_COLUMNS, 2u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_ROWS, 1u),
+              AOM_CODEC_OK);
+
+    auto collect = [&](const aom_image_t *frame, int64_t pts) {
+      ASSERT_EQ(aom_codec_encode(&enc.ctx, frame, pts, 1, 0), AOM_CODEC_OK);
+      aom_codec_iter_t iter = nullptr;
+      const aom_codec_cx_pkt_t *pkt = nullptr;
+      while ((pkt = aom_codec_get_cx_data(&enc.ctx, &iter)) != nullptr) {
+        if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+          ::libaom_test::MD5 md5;
+          md5.Add(static_cast<const uint8_t *>(pkt->data.frame.buf),
+                  pkt->data.frame.sz);
+          md5s->push_back(md5.Get());
+        }
+      }
+    };
+
+    for (int f = 0; f < kFrames; ++f) {
+      for (int plane = AOM_PLANE_Y; plane <= AOM_PLANE_V; ++plane) {
+        const int w = aom_img_plane_width(scoped_img.img, plane);
+        const int h = aom_img_plane_height(scoped_img.img, plane);
+        const int stride = scoped_img.img->stride[plane] / 2;
+        uint16_t *const buf =
+            reinterpret_cast<uint16_t *>(scoped_img.img->planes[plane]);
+        for (int r = 0; r < h; ++r) {
+          for (int c = 0; c < w; ++c) {
+            uint16_t val = 512;
+            if (plane == AOM_PLANE_Y) {
+              // Flat even tile cols leave sub_block_energy_diff == 0 at
+              // BLOCK_64X64; odd tile cols alternate 16-row flat and textured
+              // bands so stale cache hits change 1T vs MT / MT vs MT decisions.
+              const int tile_col = c >> 7;
+              if ((tile_col & 1) == 0) {
+                val = static_cast<uint16_t>(500 + f * 40);
+              } else if ((r & 16) == 0) {
+                val = static_cast<uint16_t>(480 + f * 40);
+              } else {
+                const int checker = ((r & 1) ^ (c & 1));
+                val = static_cast<uint16_t>((f > 0) ? (checker ? 860 : 160)
+                                                    : (checker ? 900 : 120));
+              }
+            }
+            buf[r * stride + c] = val;
+          }
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(collect(scoped_img.img, f));
+    }
+    ASSERT_NO_FATAL_FAILURE(collect(nullptr, 0));
+  };
+
+  for (unsigned int row_mt = 0; row_mt <= 1; ++row_mt) {
+    // row_mt=1 enables row-MT CDF averaging only when threads > 1, so compare
+    // 2T vs 4T.
+    const unsigned int ref_threads = row_mt ? 2u : 1u;
+    std::vector<std::string> ref;
+    ASSERT_NO_FATAL_FAILURE(encode_hbd(ref_threads, row_mt, &ref));
+    ASSERT_EQ(ref.size(), static_cast<size_t>(kFrames));
+    std::vector<std::string> md5s_4t;
+    ASSERT_NO_FATAL_FAILURE(encode_hbd(4u, row_mt, &md5s_4t));
+    EXPECT_EQ(ref, md5s_4t) << "row_mt=" << row_mt;
+  }
+}
+#endif  // CONFIG_AV1_HIGHBITDEPTH
 #endif  // !CONFIG_REALTIME_ONLY
 
 class AVxEncoderThreadLSTest : public AVxEncoderThreadTest {

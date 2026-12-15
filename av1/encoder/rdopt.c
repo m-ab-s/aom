@@ -6310,6 +6310,12 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
     x->warp_sample_info[i].num = -1;
   }
 
+#if CONFIG_AV1_HIGHBITDEPTH
+  // get_sub_block_energy_diff() caches its result keyed only on bsize.
+  // Invalidate it per block so a previous block's value is never reused.
+  x->sub_block_energy_bsize = BLOCK_INVALID;
+#endif
+
   // Ref frames that are selected by square partition blocks.
   int picked_ref_frames_mask = 0;
   if (sf->inter_sf.prune_ref_frame_for_rect_partitions &&
