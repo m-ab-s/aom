@@ -989,8 +989,9 @@ static AOM_FORCE_INLINE void aom_highbd_sadMxNx4d_avx2(
 }
 
 static AOM_FORCE_INLINE void aom_highbd_sadMxNx3d_avx2(
-    int M, int N, const uint8_t *src, int src_stride,
-    const uint8_t *const ref_array[4], int ref_stride, uint32_t sad_array[4]) {
+    int M, int N, const uint8_t *src, ptrdiff_t src_stride,
+    const uint8_t *const ref_array[4], ptrdiff_t ref_stride,
+    uint32_t sad_array[4]) {
   const uint16_t *srcp = CONVERT_TO_SHORTPTR(src);
   const uint16_t *r0 = CONVERT_TO_SHORTPTR(ref_array[0]);
   const uint16_t *r1 = CONVERT_TO_SHORTPTR(ref_array[1]);
