@@ -2518,7 +2518,7 @@ static AOM_FORCE_INLINE uint64_t pack_tx_search_meta(
   return ((uint64_t)(plane & kTxMetaPlaneMask)) |
          ((uint64_t)(blk_row & kTxMetaBlkCoordMask) << kTxMetaBlkRowShift) |
          ((uint64_t)(blk_col & kTxMetaBlkCoordMask) << kTxMetaBlkColShift) |
-         ((uint64_t)(plane_bsize & kTxMetaEnumMask) << kTxMetaBsizeShift) |
+         ((uint64_t)((int)plane_bsize & kTxMetaEnumMask) << kTxMetaBsizeShift) |
          ((uint64_t)(tx_size & kTxMetaEnumMask) << kTxMetaTxSizeShift) |
          ((uint64_t)(ftxs_mode & kTxMetaFtxsMask) << kTxMetaFtxsShift) |
          ((uint64_t)(need_txb_ctx ? 1 : 0) << kTxMetaNeedCtxShift);
