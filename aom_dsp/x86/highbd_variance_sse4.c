@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <smmintrin.h> /* SSE4.1 */
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -126,9 +127,10 @@ static inline __m128i load2_4x4_sse4_1(const uint16_t *p0, const uint16_t *p1) {
 static inline void subpel_var4x4_64_sse4_1(const uint8_t *src8, int src_stride,
                                            int xoffset, int yoffset,
                                            const uint8_t *dst8, int dst_stride,
-                                           const uint8_t *sec8, uint64_t *sse,
-                                           int64_t *sum) {
+                                           const uint8_t *sec8, bool has_sec,
+                                           uint64_t *sse, int64_t *sum) {
   assert(src8 != NULL && dst8 != NULL && sse != NULL && sum != NULL);
+  assert(!has_sec || sec8 != NULL);
   assert(xoffset >= 0 && xoffset < BIL_SUBPEL_SHIFTS);
   assert(yoffset >= 0 && yoffset < BIL_SUBPEL_SHIFTS);
   const uint16_t *const src = CONVERT_TO_SHORTPTR(src8);
@@ -168,7 +170,7 @@ static inline void subpel_var4x4_64_sse4_1(const uint8_t *src8, int src_stride,
     v1 = bil_pair_sse4_1(h23, _mm_alignr_epi8(h4, h23, 8), w2);
   }
 
-  if (sec8 != NULL) {
+  if (has_sec) {
     const uint16_t *const sec = CONVERT_TO_SHORTPTR(sec8);
     v0 = _mm_avg_epu16(v0, _mm_loadu_si128((const __m128i *)sec));
     v1 = _mm_avg_epu16(v1, _mm_loadu_si128((const __m128i *)(sec + 8)));
@@ -200,7 +202,7 @@ uint32_t aom_highbd_8_sub_pixel_variance4x4_sse4_1(
   uint64_t local_sse;
 
   subpel_var4x4_64_sse4_1(src, src_stride, xoffset, yoffset, dst, dst_stride,
-                          NULL, &local_sse, &sum);
+                          NULL, /*has_sec=*/false, &local_sse, &sum);
   *sse = (uint32_t)local_sse;
   diff = (int64_t)*sse - ((sum * sum) >> 4);
   return (diff >= 0) ? (uint32_t)diff : 0;
@@ -213,7 +215,7 @@ uint32_t aom_highbd_10_sub_pixel_variance4x4_sse4_1(
   uint64_t local_sse;
 
   subpel_var4x4_64_sse4_1(src, src_stride, xoffset, yoffset, dst, dst_stride,
-                          NULL, &local_sse, &sum);
+                          NULL, /*has_sec=*/false, &local_sse, &sum);
   *sse = (uint32_t)ROUND_POWER_OF_TWO(local_sse, 4);
   sum = ROUND_POWER_OF_TWO(sum, 2);
   diff = (int64_t)*sse - ((sum * sum) >> 4);
@@ -227,7 +229,7 @@ uint32_t aom_highbd_12_sub_pixel_variance4x4_sse4_1(
   uint64_t local_sse;
 
   subpel_var4x4_64_sse4_1(src, src_stride, xoffset, yoffset, dst, dst_stride,
-                          NULL, &local_sse, &sum);
+                          NULL, /*has_sec=*/false, &local_sse, &sum);
   *sse = (uint32_t)ROUND_POWER_OF_TWO(local_sse, 8);
   sum = ROUND_POWER_OF_TWO(sum, 4);
   diff = (int64_t)*sse - ((sum * sum) >> 4);
@@ -244,7 +246,7 @@ uint32_t aom_highbd_8_sub_pixel_avg_variance4x4_sse4_1(
   uint64_t local_sse;
 
   subpel_var4x4_64_sse4_1(src, src_stride, xoffset, yoffset, dst, dst_stride,
-                          second_pred, &local_sse, &sum);
+                          second_pred, /*has_sec=*/true, &local_sse, &sum);
   *sse = (uint32_t)local_sse;
   diff = (int64_t)*sse - ((sum * sum) >> 4);
   return (diff >= 0) ? (uint32_t)diff : 0;
@@ -258,7 +260,7 @@ uint32_t aom_highbd_10_sub_pixel_avg_variance4x4_sse4_1(
   uint64_t local_sse;
 
   subpel_var4x4_64_sse4_1(src, src_stride, xoffset, yoffset, dst, dst_stride,
-                          second_pred, &local_sse, &sum);
+                          second_pred, /*has_sec=*/true, &local_sse, &sum);
   *sse = (uint32_t)ROUND_POWER_OF_TWO(local_sse, 4);
   sum = ROUND_POWER_OF_TWO(sum, 2);
   diff = (int64_t)*sse - ((sum * sum) >> 4);
@@ -273,7 +275,7 @@ uint32_t aom_highbd_12_sub_pixel_avg_variance4x4_sse4_1(
   uint64_t local_sse;
 
   subpel_var4x4_64_sse4_1(src, src_stride, xoffset, yoffset, dst, dst_stride,
-                          second_pred, &local_sse, &sum);
+                          second_pred, /*has_sec=*/true, &local_sse, &sum);
   *sse = (uint32_t)ROUND_POWER_OF_TWO(local_sse, 8);
   sum = ROUND_POWER_OF_TWO(sum, 4);
   diff = (int64_t)*sse - ((sum * sum) >> 4);
