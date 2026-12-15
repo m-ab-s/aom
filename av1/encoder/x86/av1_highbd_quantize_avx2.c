@@ -198,7 +198,7 @@ void av1_highbd_quantize_fp_avx2(
   (void)quant_shift_ptr;
   assert(n_coeffs >= 16 && (n_coeffs & 15) == 0);
   assert(log_scale >= 0 && log_scale <= 2);
-  assert(quant_ptr[4] == quant_ptr[5]);
+  assert(quant_ptr[4] == quant_ptr[5] && quant_ptr[6] == quant_ptr[7]);
 
   switch (log_scale) {
     case 0:
