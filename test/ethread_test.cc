@@ -12,7 +12,11 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "config/aom_config.h"
+#include "aom/aom_codec.h"
+#include "aom/aom_encoder.h"
 #include "aom/aom_image.h"
+#include "aom/aomcx.h"
 #include "gtest/gtest.h"
 #include "test/codec_factory.h"
 #include "test/encode_test_driver.h"
@@ -644,7 +648,236 @@ AV1_INSTANTIATE_TEST_SUITE(AVxEncoderThreadRTCostUpdTest,
                            ::testing::Values(7, 10), ::testing::Values(0, 1),
                            ::testing::Values(0, 1), ::testing::Values(1));
 
+struct ScopedCostUpdImage {
+  aom_image_t *img = nullptr;
+  ScopedCostUpdImage() = default;
+  ScopedCostUpdImage(const ScopedCostUpdImage &) = delete;
+  ScopedCostUpdImage &operator=(const ScopedCostUpdImage &) = delete;
+  ~ScopedCostUpdImage() {
+    if (img != nullptr) aom_img_free(img);
+  }
+};
+
+struct ScopedCostUpdCodec {
+  aom_codec_ctx_t ctx = {};
+  bool initialized = false;
+  ScopedCostUpdCodec() = default;
+  ScopedCostUpdCodec(const ScopedCostUpdCodec &) = delete;
+  ScopedCostUpdCodec &operator=(const ScopedCostUpdCodec &) = delete;
+  ~ScopedCostUpdCodec() {
+    if (initialized) {
+      EXPECT_EQ(aom_codec_destroy(&ctx), AOM_CODEC_OK);
+    }
+  }
+};
+
+void FillCostUpdPatternImage8(aom_image_t *img, int frame_idx) {
+  for (int plane = AOM_PLANE_Y; plane <= AOM_PLANE_V; ++plane) {
+    const int w = aom_img_plane_width(img, plane);
+    const int h = aom_img_plane_height(img, plane);
+    const int stride = img->stride[plane];
+    uint8_t *const buf = img->planes[plane];
+    const int tile_shift = (plane == AOM_PLANE_Y) ? 7 : 6;
+    for (int r = 0; r < h; ++r) {
+      for (int c = 0; c < w; ++c) {
+        const uint64_t raw = static_cast<uint64_t>(r) * 73856093ULL ^
+                             static_cast<uint64_t>(c) * 19349663ULL ^
+                             static_cast<uint64_t>(frame_idx) * 83492791ULL ^
+                             static_cast<uint64_t>(plane) * 2654435761ULL;
+        const uint64_t mixed =
+            ((raw ^ (raw >> 16)) & 0xffffffffULL) * 0x85ebca6bULL;
+        const int tile_x = c >> tile_shift;
+        // Alternate noisy and smooth tile columns so Worker 0 ends on a
+        // different cost distribution than 1T's last tile.
+        buf[r * stride + c] =
+            (tile_x & 1)
+                ? static_cast<uint8_t>((mixed >> 16) & 0xffu)
+                : static_cast<uint8_t>((r * 3 + c + frame_idx * 17) & 0xffu);
+      }
+    }
+  }
+}
+
+constexpr unsigned int kCostUpdSb = 0u;
+constexpr unsigned int kCostUpdOff = 3u;
+
+struct CostUpdFrameResult {
+  std::string md5;
+  aom_codec_frame_flags_t flags = 0;
+
+  bool operator==(const CostUpdFrameResult &other) const {
+    return md5 == other.md5 && flags == other.flags;
+  }
+};
+
+struct CostUpdTestConfig {
+  unsigned int usage = AOM_USAGE_REALTIME;
+  int cpu_used = 7;
+  int num_frames = 6;
+  int off_start_frame = 3;
+  bool disable_restoration = false;
+};
+
+void EncodeCostUpdFrameCollect(aom_codec_ctx_t *enc, const aom_image_t *img,
+                               int64_t pts, aom_enc_frame_flags_t flags,
+                               std::vector<CostUpdFrameResult> *results) {
+  ASSERT_EQ(aom_codec_encode(enc, img, pts, 1, flags), AOM_CODEC_OK);
+  aom_codec_iter_t iter = nullptr;
+  const aom_codec_cx_pkt_t *pkt = nullptr;
+  while ((pkt = aom_codec_get_cx_data(enc, &iter)) != nullptr) {
+    if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+      ::libaom_test::MD5 md5;
+      md5.Add(static_cast<const uint8_t *>(pkt->data.frame.buf),
+              pkt->data.frame.sz);
+      results->push_back({ md5.Get(), pkt->data.frame.flags });
+    }
+  }
+}
+
+template <typename PerFrameFn>
+void EncodeCostUpdSequence(const CostUpdTestConfig &test_cfg,
+                           unsigned int threads, unsigned int row_mt,
+                           PerFrameFn &&per_frame_fn,
+                           std::vector<CostUpdFrameResult> *results) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, test_cfg.usage),
+            AOM_CODEC_OK);
+  cfg.g_w = 512;
+  cfg.g_h = 256;
+  cfg.g_threads = threads;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_pass = AOM_RC_ONE_PASS;
+  cfg.g_error_resilient = 0;
+  cfg.rc_end_usage = AOM_Q;
+
+  ScopedCostUpdImage scoped_img;
+  scoped_img.img = aom_img_alloc(nullptr, AOM_IMG_FMT_I420, 512, 256, 1);
+  ASSERT_NE(scoped_img.img, nullptr);
+
+  ScopedCostUpdCodec enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc.ctx, iface, &cfg, 0), AOM_CODEC_OK);
+  enc.initialized = true;
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ROW_MT, row_mt), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CPUUSED, test_cfg.cpu_used),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CQ_LEVEL, 32u), AOM_CODEC_OK);
+  if (test_cfg.disable_restoration) {
+    // Match AVxEncoderThreadTest (aomedia:3446): at speed >= 5, loop
+    // restoration depends on num_workers > 1 unless disabled.
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_RESTORATION, 0u),
+              AOM_CODEC_OK);
+  }
+  ASSERT_EQ(
+      aom_codec_control(&enc.ctx, AV1E_SET_SUPERBLOCK_SIZE,
+                        static_cast<unsigned int>(AOM_SUPERBLOCK_SIZE_64X64)),
+      AOM_CODEC_OK);
+  // Log2 tile counts: 2x1 -> 4x2 = 8 tiles for 4 workers.
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_COLUMNS, 2u),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_ROWS, 1u), AOM_CODEC_OK);
+
+  for (int f = 0; f < test_cfg.num_frames; ++f) {
+    const unsigned int freq =
+        (f < test_cfg.off_start_frame) ? kCostUpdSb : kCostUpdOff;
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_COEFF_COST_UPD_FREQ, freq),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_MODE_COST_UPD_FREQ, freq),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_MV_COST_UPD_FREQ, freq),
+              AOM_CODEC_OK);
+    aom_enc_frame_flags_t flags = 0;
+    ASSERT_NO_FATAL_FAILURE(per_frame_fn(&enc.ctx, f, &flags));
+    FillCostUpdPatternImage8(scoped_img.img, f);
+    ASSERT_NO_FATAL_FAILURE(
+        EncodeCostUpdFrameCollect(&enc.ctx, scoped_img.img, f, flags, results));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeCostUpdFrameCollect(&enc.ctx, nullptr, 0, 0, results));
+}
+
+template <typename PerFrameFn, typename VerifyFramesFn>
+void VerifyCostUpdOffDeterminism(const CostUpdTestConfig &test_cfg,
+                                 PerFrameFn &&per_frame_fn,
+                                 VerifyFramesFn &&verify_frames_fn) {
+  for (unsigned int row_mt : { 0u, 1u }) {
+    // row_mt_enabled (row-MT CDF averaging and speed-feature overrides) only
+    // activates when threads > 1, so compare 1T vs 4T for row_mt=0 and
+    // 2T vs 4T for row_mt=1.
+    const unsigned int ref_threads = (row_mt == 1u) ? 2u : 1u;
+    std::vector<CostUpdFrameResult> ref;
+    ASSERT_NO_FATAL_FAILURE(EncodeCostUpdSequence(test_cfg, ref_threads, row_mt,
+                                                  per_frame_fn, &ref));
+    ASSERT_EQ(ref.size(), static_cast<size_t>(test_cfg.num_frames));
+    ASSERT_NO_FATAL_FAILURE(verify_frames_fn(ref));
+    // Repeat 4T runs because row_mt=1 divergence depends on worker scheduling.
+    for (int run = 0; run < 2; ++run) {
+      std::vector<CostUpdFrameResult> results_4t;
+      ASSERT_NO_FATAL_FAILURE(EncodeCostUpdSequence(test_cfg, 4u, row_mt,
+                                                    per_frame_fn, &results_4t));
+      EXPECT_EQ(ref, results_4t) << "row_mt=" << row_mt << " run=" << run;
+    }
+  }
+}
+
+TEST(AVxEncoderThreadCostUpdTest, CostUpdOffTransitionDeterminism) {
+  const CostUpdTestConfig test_cfg;
+  VerifyCostUpdOffDeterminism(
+      test_cfg, [](aom_codec_ctx_t *, int, aom_enc_frame_flags_t *) {},
+      [](const std::vector<CostUpdFrameResult> &) {});
+}
+
+TEST(AVxEncoderThreadCostUpdTest, IntraOnlyModeCostUpdOffDeterminism) {
+  CostUpdTestConfig test_cfg;
+  test_cfg.cpu_used = 6;
+  test_cfg.num_frames = 7;
+  // Frames 1-2 (COST_UPD_SB) dirty inter mode cost tables; frame 3 encodes an
+  // INTRA_ONLY_FRAME under COST_UPD_OFF without resetting frame_number, so
+  // !frame_is_intra_only(cm) must preserve COST_TABLE_DIRTY_MODE for frame 4.
+  VerifyCostUpdOffDeterminism(
+      test_cfg,
+      [](aom_codec_ctx_t *enc, int f, aom_enc_frame_flags_t *flags) {
+        aom_svc_ref_frame_config_t ref_cfg = {};
+        ref_cfg.refresh[0] = 1;
+        if (f != 0 && f != 3) {
+          ref_cfg.reference[0] = 1;
+        }
+        ASSERT_EQ(
+            aom_codec_control(enc, AV1E_SET_SVC_REF_FRAME_CONFIG, &ref_cfg),
+            AOM_CODEC_OK);
+        if (f == 0) *flags = AOM_EFLAG_FORCE_KF;
+      },
+      [](const std::vector<CostUpdFrameResult> &frames) {
+        EXPECT_NE(frames[3].flags & AOM_FRAME_IS_INTRAONLY, 0u);
+        EXPECT_EQ(frames[3].flags & AOM_FRAME_IS_KEY, 0u);
+        EXPECT_EQ(frames[4].flags & (AOM_FRAME_IS_KEY | AOM_FRAME_IS_INTRAONLY),
+                  0u);
+      });
+}
+
 #if !CONFIG_REALTIME_ONLY
+
+TEST(AVxEncoderThreadCostUpdTest, GoodModeCostUpdOffAcrossKeyframeDeterminism) {
+  CostUpdTestConfig test_cfg;
+  test_cfg.usage = AOM_USAGE_GOOD_QUALITY;
+  test_cfg.cpu_used = 6;
+  test_cfg.num_frames = 8;
+  test_cfg.off_start_frame = 5;
+  test_cfg.disable_restoration = true;
+  // Cross a keyframe at frame 2, dirty cost tables per-SB-row / SB-row-set on
+  // inter frames 3-4 (frame_number 1-2), then switch to COST_UPD_OFF on frames
+  // 5-7 (frame_number 3-5, where frame_number & 7 != 1).
+  VerifyCostUpdOffDeterminism(
+      test_cfg,
+      [](aom_codec_ctx_t *, int f, aom_enc_frame_flags_t *flags) {
+        if (f == 2) *flags = AOM_EFLAG_FORCE_KF;
+      },
+      [](const std::vector<CostUpdFrameResult> &frames) {
+        EXPECT_NE(frames[2].flags & AOM_FRAME_IS_KEY, 0u);
+        EXPECT_EQ(frames[5].flags & (AOM_FRAME_IS_KEY | AOM_FRAME_IS_INTRAONLY),
+                  0u);
+      });
+}
 
 // The AVxEncoderThreadTestLarge takes up ~14% of total run-time of the
 // Valgrind long tests. Exclude it; the smaller tests are still run.

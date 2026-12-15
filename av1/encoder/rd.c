@@ -12,6 +12,8 @@
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -885,31 +887,56 @@ void av1_initialize_rd_consts(AV1_COMP *cpi) {
 
   populate_unified_cost_update_freq(cpi->oxcf.cost_upd_freq, sf);
   const INTER_MODE_SPEED_FEATURES *const inter_sf = &cpi->sf.inter_sf;
-  // Frame level mv cost update
+  const bool force_integer_mv = cm->features.cur_frame_force_integer_mv;
+  const int num_planes = av1_num_planes(cm);
+  const bool is_intra_only = frame_is_intra_only(cm);
+  // Only INTERNAL_COST_UPD_OFF checks dirty bits: SB/SBROW levels reload from
+  // tile_ctx in workers, while nonrd SB/SBROW intentionally skips per-frame
+  // refresh. Keep MV_SUBPEL dirty when force_integer_mv leaves it unrefreshed.
+  const uint8_t needed_mv_dirty =
+      force_integer_mv ? COST_TABLE_DIRTY_MV_INT
+                       : (COST_TABLE_DIRTY_MV_INT | COST_TABLE_DIRTY_MV_SUBPEL);
   if (is_frame_level_cost_upd_freq_set(cm, inter_sf->mv_cost_upd_level,
-                                       use_nonrd_pick_mode, frames_since_key)) {
+                                       use_nonrd_pick_mode, frames_since_key) ||
+      (inter_sf->mv_cost_upd_level == INTERNAL_COST_UPD_OFF &&
+       (cpi->dirty_cost_tables & needed_mv_dirty))) {
     // Also build the table for the other precision. A later frame that skips
     // this update can switch to it in av1_pick_and_set_high_precision_mv().
-    if (!cm->features.cur_frame_force_integer_mv) {
+    if (!force_integer_mv) {
       av1_fill_mv_costs(&cm->fc->nmvc, 0, !cm->features.allow_high_precision_mv,
                         x->mv_costs);
     }
-    av1_fill_mv_costs(&cm->fc->nmvc, cm->features.cur_frame_force_integer_mv,
+    av1_fill_mv_costs(&cm->fc->nmvc, force_integer_mv,
                       cm->features.allow_high_precision_mv, x->mv_costs);
+    // av1_fill_mv_costs() returns early when mv_costs is NULL.
+    if (x->mv_costs != NULL) {
+      cpi->dirty_cost_tables &= (uint8_t)~needed_mv_dirty;
+    }
   }
 
   // Frame level coefficient cost update
+  const uint8_t needed_coeff_dirty =
+      COST_TABLE_DIRTY_COEFF_Y |
+      (num_planes > 1 ? COST_TABLE_DIRTY_COEFF_UV : 0);
   if (is_frame_level_cost_upd_freq_set(cm, inter_sf->coeff_cost_upd_level,
-                                       use_nonrd_pick_mode, frames_since_key))
-    av1_fill_coeff_costs(&x->coeff_costs, cm->fc, av1_num_planes(cm));
+                                       use_nonrd_pick_mode, frames_since_key) ||
+      (inter_sf->coeff_cost_upd_level == INTERNAL_COST_UPD_OFF &&
+       (cpi->dirty_cost_tables & needed_coeff_dirty))) {
+    av1_fill_coeff_costs(&x->coeff_costs, cm->fc, num_planes);
+    cpi->dirty_cost_tables &= (uint8_t)~needed_coeff_dirty;
+  }
 
   // Frame level mode cost update
   if (should_force_mode_cost_update(cpi) ||
       is_frame_level_cost_upd_freq_set(cm, inter_sf->mode_cost_upd_level,
-                                       use_nonrd_pick_mode, frames_since_key)) {
+                                       use_nonrd_pick_mode, frames_since_key) ||
+      (inter_sf->mode_cost_upd_level == INTERNAL_COST_UPD_OFF &&
+       (cpi->dirty_cost_tables & COST_TABLE_DIRTY_MODE))) {
     av1_fill_mode_rates(cm, &x->mode_costs, cm->fc);
-  } else if (!frame_is_intra_only(cm) &&
-             x->mode_costs.intra_only_skipped_inter_costs) {
+    if (!is_intra_only) {
+      cpi->dirty_cost_tables &= (uint8_t)~COST_TABLE_DIRTY_MODE;
+    }
+  } else if (!is_intra_only && x->mode_costs.intra_only_skipped_inter_costs) {
     const FRAME_CONTEXT *const default_fc =
         cm->default_frame_context->initialized ? cm->default_frame_context
                                                : cm->fc;

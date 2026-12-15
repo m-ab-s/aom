@@ -2767,6 +2767,29 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
   mt_info->pack_bs_mt_enabled = AOMMIN(mt_info->num_mod_workers[MOD_PACK_BS],
                                        cm->tiles.cols * cm->tiles.rows) > 1;
 
+  // Per-SB/SB-row cost updates in tile workers (av1_set_cost_upd_freq()) leave
+  // cpi->td.mb dependent on tile-to-worker scheduling. Mark dirty before
+  // launching workers so a later OFF transition (or worker error longjmp)
+  // triggers a deterministic rebuild from cm->fc.
+  if (!features->disable_cdf_update) {
+    if (cpi->sf.inter_sf.mv_cost_upd_level > INTERNAL_COST_UPD_TILE &&
+        !frame_is_intra_only(cm)) {
+      // Mark MV_SUBPEL dirty even under cur_frame_force_integer_mv because
+      // av1_fill_mv_costs(..., integer_mv=1) overwrites shared nmv_cost_alloc.
+      cpi->dirty_cost_tables |=
+          COST_TABLE_DIRTY_MV_INT | COST_TABLE_DIRTY_MV_SUBPEL;
+    }
+    if (cpi->sf.inter_sf.coeff_cost_upd_level > INTERNAL_COST_UPD_TILE) {
+      cpi->dirty_cost_tables |= COST_TABLE_DIRTY_COEFF_Y;
+      if (av1_num_planes(cm) > 1) {
+        cpi->dirty_cost_tables |= COST_TABLE_DIRTY_COEFF_UV;
+      }
+    }
+    if (cpi->sf.inter_sf.mode_cost_upd_level > INTERNAL_COST_UPD_TILE) {
+      cpi->dirty_cost_tables |= COST_TABLE_DIRTY_MODE;
+    }
+  }
+
   if (oxcf->row_mt && (mt_info->num_mod_workers[MOD_ENC] > 1)) {
     mt_info->row_mt_enabled = 1;
     enc_row_mt->sync_read_ptr = av1_row_mt_sync_read;

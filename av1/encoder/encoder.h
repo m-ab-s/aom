@@ -17,6 +17,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "config/aom_config.h"
@@ -3226,6 +3227,14 @@ typedef struct AV1_COMP {
    * The frame processing order within a GOP.
    */
   unsigned char gf_frame_index;
+
+  /*!
+   * Bitmask of COST_TABLE_DIRTY_* flags (rd.h). Tile workers' per-SB/SB-row
+   * cost updates leave cpi->td.mb scheduling-dependent; set in
+   * encode_frame_internal() before tile encoding starts and cleared in
+   * av1_initialize_rd_consts() once rebuilt from cm->fc.
+   */
+  uint8_t dirty_cost_tables;
 
 #if CONFIG_INTERNAL_STATS
   /*!\cond */

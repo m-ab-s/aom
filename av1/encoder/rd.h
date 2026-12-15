@@ -277,6 +277,17 @@ int av1_compute_rd_mult(const int qindex, const aom_bit_depth_t bit_depth,
 
 void av1_initialize_rd_consts(struct AV1_COMP *cpi);
 
+// Dirty flags for cost tables in cpi->td.mb updated per-SB/SB-row in tile
+// workers. MV_INT tracks nmv_cost and MV_SUBPEL tracks nmv_cost_hp (subpel
+// refreshes rebuild both).
+enum {
+  COST_TABLE_DIRTY_MV_INT = 1 << 0,
+  COST_TABLE_DIRTY_MV_SUBPEL = 1 << 1,
+  COST_TABLE_DIRTY_COEFF_Y = 1 << 2,
+  COST_TABLE_DIRTY_COEFF_UV = 1 << 3,
+  COST_TABLE_DIRTY_MODE = 1 << 4,
+};
+
 // Sets the multiplier to convert mv cost to l1 error during motion search.
 void av1_set_sad_per_bit(const struct AV1_COMP *cpi, int *sadperbit,
                          int qindex);
