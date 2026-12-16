@@ -1524,13 +1524,13 @@ static inline void sync_enc_workers(MultiThreadInfo *const mt_info,
     }
   }
 
-  if (had_error) aom_internal_error_copy(cm->error, &error_info);
-
   // Restore xd->error_info of the main thread back to cm->error so that the
   // multithreaded code, when executed using a single thread, has a valid
   // xd->error_info.
   MACROBLOCKD *const xd = &((EncWorkerData *)worker_main->data1)->td->mb.e_mbd;
   xd->error_info = cm->error;
+
+  if (had_error) aom_internal_error_copy(cm->error, &error_info);
 }
 
 static inline void accumulate_counters_enc_workers(AV1_COMP *cpi,
