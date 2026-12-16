@@ -3082,7 +3082,7 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   RestSearchCtxt rsc;
 
   // The buffers 'src_avg' and 'dgd_avg' are used to compute H and M buffers.
-  // These buffers are required for AVX2 (lowbd), NEON, and highbd SVE
+  // These buffers are required for NEON and highbd SVE
   // implementations of av1_compute_stats* (NEON_DOTPROD operates directly on
   // raw uint8_t samples for low bitdepth). The buffer size required is
   // calculated based on maximum width and height of the LRU (i.e., from
@@ -3092,15 +3092,12 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   rsc.dgd_avg = NULL;
   rsc.src_avg = NULL;
   bool allocate_buffers = false;
-#if HAVE_AVX2 || HAVE_NEON || HAVE_SVE
+#if HAVE_NEON || HAVE_SVE
   // The buffers allocated below are used during Wiener filter processing.
   // Hence, allocate the same when Wiener filter is enabled. Make sure to
   // allocate these buffers only for the SIMD extensions that make use of them
-  // (i.e. AVX2 and NEON for low bitdepth, and NEON and SVE for high bitdepth;
+  // (i.e. NEON for low bitdepth, and NEON and SVE for high bitdepth;
   // NEON_DOTPROD operates directly on raw uint8_t samples for low bitdepth).
-#if HAVE_AVX2
-  allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
-#elif HAVE_NEON || HAVE_SVE
 #if HAVE_NEON_DOTPROD && !CONFIG_RUNTIME_CPU_DETECT
   allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && highbd;
 #elif HAVE_NEON_DOTPROD && CONFIG_RUNTIME_CPU_DETECT
@@ -3115,7 +3112,6 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
 #else
   allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter;
 #endif
-#endif
   if (allocate_buffers) {
     const int buf_size = sizeof(*cpi->pick_lr_ctxt.dgd_avg) * 6 *
                          RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
@@ -3123,10 +3119,10 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
                     (int16_t *)aom_memalign(32, buf_size));
 
     rsc.dgd_avg = cpi->pick_lr_ctxt.dgd_avg;
-    // When LRU width isn't multiple of 16, the 256 bits load instruction used
-    // in AVX2 intrinsic can read data beyond valid LRU. Hence, in order to
-    // silence Valgrind warning this buffer is initialized with zero. Overhead
-    // due to this initialization is negligible since it is done at frame level.
+    // When LRU width isn't a multiple of 16, unpredicated 16-element vector
+    // loads in NEON and highbd SVE can read data beyond the valid LRU width.
+    // Initialize this buffer with zero to avoid uninitialized reads. Overhead
+    // is negligible since it is done at frame level.
     memset(rsc.dgd_avg, 0, buf_size);
     rsc.src_avg =
         rsc.dgd_avg + 3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;

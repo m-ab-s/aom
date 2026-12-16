@@ -213,6 +213,7 @@ class WienerTest : public ::testing::TestWithParam<WienerTestParam> {
   }
   void RunWienerTest(const int32_t wiener_win, int32_t run_times);
   void RunWienerTest_ExtremeValues(const int32_t wiener_win);
+  void RunWienerTest_BoundaryValues(const int32_t wiener_win);
 
  private:
   compute_stats_Func target_func_;
@@ -365,6 +366,59 @@ void WienerTest::RunWienerTest_ExtremeValues(const int32_t wiener_win) {
   }
 }
 
+void WienerTest::RunWienerTest_BoundaryValues(const int32_t wiener_win) {
+  static constexpr int kCases[][2] = {
+    { 1, 1 },     { 1, 3 },     { 15, 2 },    { 16, 4 },
+    { 17, 5 },    { 121, 33 },  { 122, 17 },  { 128, 16 },
+    { 255, 257 }, { 256, 256 }, { 257, 260 },
+  };
+  const int32_t wiener_halfwin = wiener_win >> 1;
+  const int32_t wiener_win2 = wiener_win * wiener_win;
+  DECLARE_ALIGNED(32, int64_t, M_ref[WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, H_ref[WIENER_WIN2 * WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, M_test[WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, H_test[WIENER_WIN2 * WIENER_WIN2]);
+  for (int i = 0; i < MAX_DATA_BLOCK * MAX_DATA_BLOCK; ++i) {
+    dgd_buf[i] = rng_.Rand8();
+    src_buf[i] = rng_.Rand8();
+  }
+  uint8_t *dgd = dgd_buf + wiener_halfwin * MAX_DATA_BLOCK + wiener_halfwin;
+  uint8_t *src = src_buf;
+  const int dgd_stride = MAX_DATA_BLOCK;
+  const int src_stride = MAX_DATA_BLOCK;
+  const int h_start = 16;
+  const int v_start = 16;
+  int16_t *dgd_avg = buf;
+  int16_t *src_avg =
+      buf + (3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX);
+
+  for (const auto &dims : kCases) {
+    const int h_end = h_start + dims[0];
+    const int v_end = v_start + dims[1];
+    for (int use_downsampled_stats = 0; use_downsampled_stats <= 1;
+         ++use_downsampled_stats) {
+      memset(M_test, 0x5A, sizeof(M_test));
+      memset(H_test, 0x5A, sizeof(H_test));
+      av1_compute_stats_c(wiener_win, dgd, src, dgd_avg, src_avg, h_start,
+                          h_end, v_start, v_end, dgd_stride, src_stride, M_ref,
+                          H_ref, use_downsampled_stats);
+      target_func_(wiener_win, dgd, src, dgd_avg, src_avg, h_start, h_end,
+                   v_start, v_end, dgd_stride, src_stride, M_test, H_test,
+                   use_downsampled_stats);
+      for (int i = 0; i < wiener_win2; ++i) {
+        ASSERT_EQ(M_ref[i], M_test[i])
+            << "win=" << wiener_win << " w=" << dims[0] << " h=" << dims[1]
+            << " ds=" << use_downsampled_stats << " M[" << i << "]";
+      }
+      for (int i = 0; i < wiener_win2 * wiener_win2; ++i) {
+        ASSERT_EQ(H_ref[i], H_test[i])
+            << "win=" << wiener_win << " w=" << dims[0] << " h=" << dims[1]
+            << " ds=" << use_downsampled_stats << " H[" << i << "]";
+      }
+    }
+  }
+}
+
 TEST_P(WienerTest, RandomValues) {
   RunWienerTest(WIENER_WIN, 1);
   RunWienerTest(WIENER_WIN_CHROMA, 1);
@@ -373,6 +427,11 @@ TEST_P(WienerTest, RandomValues) {
 TEST_P(WienerTest, ExtremeValues) {
   RunWienerTest_ExtremeValues(WIENER_WIN);
   RunWienerTest_ExtremeValues(WIENER_WIN_CHROMA);
+}
+
+TEST_P(WienerTest, BoundaryValues) {
+  RunWienerTest_BoundaryValues(WIENER_WIN);
+  RunWienerTest_BoundaryValues(WIENER_WIN_CHROMA);
 }
 
 TEST_P(WienerTest, DISABLED_Speed) {
