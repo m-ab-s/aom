@@ -10,6 +10,7 @@
  */
 
 #include <cinttypes>
+#include <cstring>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -397,6 +398,90 @@ INSTANTIATE_TEST_SUITE_P(AVX2, WienerTest,
 INSTANTIATE_TEST_SUITE_P(NEON, WienerTest,
                          ::testing::Values(av1_compute_stats_neon));
 #endif  // HAVE_NEON
+
+#if HAVE_NEON_DOTPROD
+
+INSTANTIATE_TEST_SUITE_P(NEON_DOTPROD, WienerTest,
+                         ::testing::Values(av1_compute_stats_neon_dotprod));
+
+TEST(NEON_DOTPROD_WienerTest, BoundaryValues) {
+  static const int kSizes[][2] = {
+    { 1, 1 },     { 1, 3 },     { 15, 2 },    { 16, 4 },    { 16, 6 },
+    { 17, 5 },    { 31, 7 },    { 121, 33 },  { 122, 17 },  { 128, 16 },
+    { 129, 130 }, { 255, 257 }, { 256, 256 }, { 257, 260 }, { 384, 383 },
+  };
+  static const int kWins[] = { WIENER_WIN_CHROMA, WIENER_WIN };
+  libaom_test::ACMRandom rng(libaom_test::ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(32, int64_t, M_ref[WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, H_ref[WIENER_WIN2 * WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, M_test[WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, H_test[WIENER_WIN2 * WIENER_WIN2]);
+  int64_t kCanary;
+  std::memset(&kCanary, 0x5A, sizeof(kCanary));
+
+  for (const auto &sz : kSizes) {
+    const int width = sz[0];
+    const int height = sz[1];
+    for (int win : kWins) {
+      const int hw = win >> 1;
+      const int win2 = win * win;
+      // Tightly sized buffers with zero slack on all four sides (and odd
+      // h_start = 3 for win = 7) so sanitizers catch any out-of-bounds read.
+      const int h_start = hw;
+      const int v_start = hw;
+      const int h_end = h_start + width;
+      const int v_end = v_start + height;
+      const int dgd_stride = h_end + hw;
+      const int src_stride = h_end;
+      std::vector<uint8_t> dgd_buf((v_end + hw) * dgd_stride);
+      std::vector<uint8_t> src_buf(v_end * src_stride);
+      for (int pattern = 0; pattern < 3; ++pattern) {
+        for (size_t i = 0; i < dgd_buf.size(); ++i) {
+          dgd_buf[i] = pattern == 0
+                           ? rng.Rand8()
+                           : static_cast<uint8_t>(
+                                 pattern == 1 ? ((i & 1) ? 255 : 0) : 255);
+        }
+        for (size_t i = 0; i < src_buf.size(); ++i) {
+          src_buf[i] = pattern == 0
+                           ? rng.Rand8()
+                           : static_cast<uint8_t>(
+                                 pattern == 1 ? ((i & 1) ? 255 : 0) : 255);
+        }
+        for (int ds = 0; ds <= 1; ++ds) {
+          std::memset(M_test, 0x5A, sizeof(M_test));
+          std::memset(H_test, 0x5A, sizeof(H_test));
+          av1_compute_stats_c(win, dgd_buf.data(), src_buf.data(), nullptr,
+                              nullptr, h_start, h_end, v_start, v_end,
+                              dgd_stride, src_stride, M_ref, H_ref, ds);
+          av1_compute_stats_neon_dotprod(win, dgd_buf.data(), src_buf.data(),
+                                         nullptr, nullptr, h_start, h_end,
+                                         v_start, v_end, dgd_stride, src_stride,
+                                         M_test, H_test, ds);
+          for (int i = 0; i < win2; ++i) {
+            ASSERT_EQ(M_test[i], M_ref[i])
+                << "M mismatch win=" << win << " ds=" << ds << " size=" << width
+                << "x" << height << " pattern=" << pattern << " idx=" << i;
+          }
+          for (int i = win2; i < WIENER_WIN2; ++i) {
+            ASSERT_EQ(M_test[i], kCanary)
+                << "M overrun win=" << win << " idx=" << i;
+          }
+          for (int i = 0; i < win2 * win2; ++i) {
+            ASSERT_EQ(H_test[i], H_ref[i])
+                << "H mismatch win=" << win << " ds=" << ds << " size=" << width
+                << "x" << height << " pattern=" << pattern << " idx=" << i;
+          }
+          for (int i = win2 * win2; i < WIENER_WIN2 * WIENER_WIN2; ++i) {
+            ASSERT_EQ(H_test[i], kCanary)
+                << "H overrun win=" << win << " idx=" << i;
+          }
+        }
+      }
+    }
+  }
+}
+#endif  // HAVE_NEON_DOTPROD
 
 #if HAVE_SVE
 

@@ -454,6 +454,7 @@ if(NOT CONFIG_EXCLUDE_SIMD_MISMATCH)
 endif()
 
 list(APPEND AOM_AV1_ENCODER_INTRIN_NEON_DOTPROD
+            "${AOM_ROOT}/av1/encoder/arm/pickrst_neon_dotprod.c"
             "${AOM_ROOT}/av1/encoder/arm/temporal_filter_neon_dotprod.c")
 
 list(APPEND AOM_AV1_ENCODER_INTRIN_SVE
@@ -717,6 +718,7 @@ if(CONFIG_REALTIME_ONLY)
                    "${AOM_ROOT}/av1/encoder/arm/temporal_filter_neon.c")
 
   list(REMOVE_ITEM AOM_AV1_ENCODER_INTRIN_NEON_DOTPROD
+                   "${AOM_ROOT}/av1/encoder/arm/pickrst_neon_dotprod.c"
                    "${AOM_ROOT}/av1/encoder/arm/temporal_filter_neon_dotprod.c")
 
   list(REMOVE_ITEM AOM_AV1_ENCODER_INTRIN_SVE
