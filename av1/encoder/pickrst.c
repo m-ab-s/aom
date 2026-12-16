@@ -633,7 +633,7 @@ static int64_t get_pixel_proj_error(const uint8_t *src8, int width, int height,
 }
 
 #define USE_SGRPROJ_REFINEMENT_SEARCH 1
-static int64_t finer_search_pixel_proj_error(
+static inline int64_t finer_search_pixel_proj_error_internal(
     const uint8_t *src8, int width, int height, int src_stride,
     const uint8_t *dat8, int dat_stride, int use_highbitdepth, int32_t *flt0,
     int flt0_stride, int32_t *flt1, int flt1_stride, int start_step, int *xqd,
@@ -641,7 +641,6 @@ static int64_t finer_search_pixel_proj_error(
   int64_t err = get_pixel_proj_error(
       src8, width, height, src_stride, dat8, dat_stride, use_highbitdepth, flt0,
       flt0_stride, flt1, flt1_stride, xqd, params);
-  (void)start_step;
 #if USE_SGRPROJ_REFINEMENT_SEARCH
   int64_t err2;
   int tap_min[] = { SGRPROJ_PRJ_MIN0, SGRPROJ_PRJ_MIN1 };
@@ -690,8 +689,42 @@ static int64_t finer_search_pixel_proj_error(
       } while (1);
     }
   }
+#else
+  (void)start_step;
 #endif  // USE_SGRPROJ_REFINEMENT_SEARCH
   return err;
+}
+
+// SIMD implementations may overwrite flt0/flt1 as scratch; their contents are
+// undefined on return.
+int64_t av1_lowbd_finer_search_pixel_proj_error_c(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, int32_t *flt0, int flt0_stride,
+    int32_t *flt1, int flt1_stride, int start_step, int *xqd,
+    const sgr_params_type *params) {
+  return finer_search_pixel_proj_error_internal(
+      src8, width, height, src_stride, dat8, dat_stride, 0, flt0, flt0_stride,
+      flt1, flt1_stride, start_step, xqd, params);
+}
+
+static int64_t finer_search_pixel_proj_error(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, int use_highbitdepth, int32_t *flt0,
+    int flt0_stride, int32_t *flt1, int flt1_stride, int start_step, int *xqd,
+    const sgr_params_type *params) {
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (use_highbitdepth) {
+    return finer_search_pixel_proj_error_internal(
+        src8, width, height, src_stride, dat8, dat_stride, use_highbitdepth,
+        flt0, flt0_stride, flt1, flt1_stride, start_step, xqd, params);
+  }
+#else
+  assert(!use_highbitdepth);
+  (void)use_highbitdepth;
+#endif
+  return av1_lowbd_finer_search_pixel_proj_error(
+      src8, width, height, src_stride, dat8, dat_stride, flt0, flt0_stride,
+      flt1, flt1_stride, start_step, xqd, params);
 }
 
 static int64_t signed_rounded_divide(int64_t dividend, int64_t divisor) {
@@ -1028,6 +1061,7 @@ static inline void compute_sgrproj_err(
                     use_highbitdepth, flt0, flt_stride, flt1, flt_stride, exq,
                     params);
   encode_xq(exq, exqd, params);
+  // flt0 and flt1 are dead after this call and may be overwritten as scratch.
   *err = finer_search_pixel_proj_error(
       src8, width, height, src_stride, dat8, dat_stride, use_highbitdepth, flt0,
       flt_stride, flt1, flt_stride, 2, exqd, params);

@@ -10,9 +10,15 @@
  */
 
 #include <arm_neon.h>
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
+
+#include "aom_dsp/aom_dsp_common.h"
 
 #include "aom_dsp/arm/mem_neon.h"
 #include "aom_dsp/arm/sum_neon.h"
@@ -2552,4 +2558,918 @@ void av1_calc_proj_params_neon(const uint8_t *src8, int width, int height,
     calc_proj_params_r1_neon(src8, width, height, src_stride, dat8, dat_stride,
                              flt1, flt1_stride, H, C);
   }
+}
+
+#if AOM_ARCH_AARCH64
+// Per-row lossless in-place int8-packed int16 NEON acceleration for
+// av1_lowbd_finer_search_pixel_proj_error.
+//
+// Packed row layout (stored in-place in flt1 for dual radius, or active flt
+// for single radius, whenever all row values satisfy |a|, |b|, |dat - src|
+// <= 127; outlier rows leave flt0/flt1 untouched):
+// - Dual:   48 B per 16-px chunk [16 a | 16 b | 16 ds] +
+//           3 * rem B tail [rem a | rem b | rem ds] (3 * width <= 4 *
+//           flt1_stride).
+// - Single: 32 B per 16-px chunk [16 a | 16 ds] +
+//           2 * rem B tail [rem a | rem ds] (2 * width <= 4 * flt_stride).
+//
+// Signed int16 bound & rounding equivalence:
+// With |xq0| * max_a + |xq1| * max_b <= kSgrS16MaxSum (31743), every term
+// r = xq0 * a + xq1 * b fits in [-31743, 31743], (r + 1024) <= INT16_MAX,
+// and vrsraq_n_s16(ds, r, 11) computes ds + floor((r + 1024) / 2048),
+// matching C ROUND_POWER_OF_TWO(v, 11) - src bit-exactly with |e| <= 142.
+static const int kSgrS16MaxSum =
+    INT16_MAX - (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1));
+
+static_assert(
+    (int64_t)RESTORATION_UNITPELS_VERT_MAX *
+            ((RESTORATION_UNITSIZE_MAX * 3 / 2) / 8) * 142 * 142 <=
+        INT32_MAX,
+    "s32 lane accumulators must not overflow across a restoration unit");
+
+static AOM_FORCE_INLINE void copy_pkt_row_neon(int8_t *dst, const int8_t *src,
+                                               int bytes) {
+  assert(bytes >= 32);
+  int i = 0;
+  for (; i <= bytes - 16; i += 16) {
+    vst1q_s8(dst + i, vld1q_s8(src + i));
+  }
+  for (; i < bytes; ++i) {
+    dst[i] = src[i];
+  }
+}
+
+// Marked AOM_NOINLINE so mixed and s32 evaluation paths share one compact
+// out-of-line helper for rare outlier rows whose values exceed [-127, 127].
+static AOM_NOINLINE int64_t eval_raw_row_dual_neon(const uint8_t *src,
+                                                   const uint8_t *dat,
+                                                   const int32_t *flt0,
+                                                   const int32_t *flt1,
+                                                   int width, const int xq[2]) {
+  int64_t sse = 0;
+  int64x2_t sse_s64 = vdupq_n_s64(0);
+  const int32x2_t xq_v = vld1_s32(xq);
+  const int32x4_t offset =
+      vdupq_n_s32(1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1));
+  int j = 0;
+  assert(width >= 16);
+  do {
+    const uint8x8_t d = vld1_u8(dat + j);
+    const uint8x8_t s = vld1_u8(src + j);
+    const int32x4_t flt0_0 = vld1q_s32(flt0 + j);
+    const int32x4_t flt0_1 = vld1q_s32(flt0 + j + 4);
+    const int32x4_t flt1_0 = vld1q_s32(flt1 + j);
+    const int32x4_t flt1_1 = vld1q_s32(flt1 + j + 4);
+
+    const int16x8_t u_s16 =
+        vreinterpretq_s16_u16(vshll_n_u8(d, SGRPROJ_RST_BITS));
+    const int32x4_t a0 = vsubw_s16(flt0_0, vget_low_s16(u_s16));
+    const int32x4_t a1 = vsubw_high_s16(flt0_1, u_s16);
+    const int32x4_t b0 = vsubw_s16(flt1_0, vget_low_s16(u_s16));
+    const int32x4_t b1 = vsubw_high_s16(flt1_1, u_s16);
+
+    int32x4_t v0 = vmlaq_lane_s32(offset, a0, xq_v, 0);
+    int32x4_t v1 = vmlaq_lane_s32(offset, a1, xq_v, 0);
+    v0 = vmlaq_lane_s32(v0, b0, xq_v, 1);
+    v1 = vmlaq_lane_s32(v1, b1, xq_v, 1);
+
+    const int16x8_t ds = vreinterpretq_s16_u16(vsubl_u8(d, s));
+    const int32x4_t e0 = vaddw_s16(
+        vshrq_n_s32(v0, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), vget_low_s16(ds));
+    const int32x4_t e1 = vaddw_high_s16(
+        vshrq_n_s32(v1, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), ds);
+
+    sse_s64 = vmlal_s32(sse_s64, vget_low_s32(e0), vget_low_s32(e0));
+    sse_s64 = vmlal_high_s32(sse_s64, e0, e0);
+    sse_s64 = vmlal_s32(sse_s64, vget_low_s32(e1), vget_low_s32(e1));
+    sse_s64 = vmlal_high_s32(sse_s64, e1, e1);
+    j += 8;
+  } while (j <= width - 8);
+  for (; j < width; ++j) {
+    const int32_t u = (int32_t)dat[j] << SGRPROJ_RST_BITS;
+    const int32_t v = (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1)) +
+                      xq[0] * (flt0[j] - u) + xq[1] * (flt1[j] - u);
+    const int32_t e =
+        (v >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS)) + dat[j] - src[j];
+    sse += (int64_t)e * e;
+  }
+  return sse + horizontal_add_s64x2(sse_s64);
+}
+
+// Marked AOM_NOINLINE so mixed single-radius evaluation shares one compact
+// out-of-line helper for rare outlier rows whose values exceed [-127, 127].
+static AOM_NOINLINE int64_t eval_raw_row_single_neon(const uint8_t *src,
+                                                     const uint8_t *dat,
+                                                     const int32_t *flt,
+                                                     int width, int xq_active) {
+  int64_t sse = 0;
+  int64x2_t sse_s64 = vdupq_n_s64(0);
+  const int32x2_t xq_v = vdup_n_s32(xq_active);
+  const int32x4_t offset =
+      vdupq_n_s32(1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1));
+  int j = 0;
+  assert(width >= 16);
+  do {
+    const uint8x8_t d = vld1_u8(dat + j);
+    const uint8x8_t s = vld1_u8(src + j);
+    const int32x4_t flt_0 = vld1q_s32(flt + j);
+    const int32x4_t flt_1 = vld1q_s32(flt + j + 4);
+
+    const int16x8_t u_s16 =
+        vreinterpretq_s16_u16(vshll_n_u8(d, SGRPROJ_RST_BITS));
+    const int32x4_t a0 = vsubw_s16(flt_0, vget_low_s16(u_s16));
+    const int32x4_t a1 = vsubw_high_s16(flt_1, u_s16);
+
+    const int32x4_t v0 = vmlaq_lane_s32(offset, a0, xq_v, 0);
+    const int32x4_t v1 = vmlaq_lane_s32(offset, a1, xq_v, 0);
+
+    const int16x8_t ds = vreinterpretq_s16_u16(vsubl_u8(d, s));
+    const int32x4_t e0 = vaddw_s16(
+        vshrq_n_s32(v0, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), vget_low_s16(ds));
+    const int32x4_t e1 = vaddw_high_s16(
+        vshrq_n_s32(v1, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), ds);
+
+    sse_s64 = vmlal_s32(sse_s64, vget_low_s32(e0), vget_low_s32(e0));
+    sse_s64 = vmlal_high_s32(sse_s64, e0, e0);
+    sse_s64 = vmlal_s32(sse_s64, vget_low_s32(e1), vget_low_s32(e1));
+    sse_s64 = vmlal_high_s32(sse_s64, e1, e1);
+    j += 8;
+  } while (j <= width - 8);
+  for (; j < width; ++j) {
+    const int32_t u = (int32_t)dat[j] << SGRPROJ_RST_BITS;
+    const int32_t v = (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1)) +
+                      xq_active * (flt[j] - u);
+    const int32_t e =
+        (v >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS)) + dat[j] - src[j];
+    sse += (int64_t)e * e;
+  }
+  return sse + horizontal_add_s64x2(sse_s64);
+}
+
+static int64_t pack_and_base_dual_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, const int32_t *flt0, int flt0_stride,
+    int32_t *flt1, int flt1_stride, const int xq[2], uint8_t *row_packed,
+    int *max_a_out, int *max_b_out, int *all_packed_out) {
+  int8_t row_pkt[3 * (RESTORATION_UNITSIZE_MAX * 3 / 2)];
+  const int n16 = width & ~15;
+  const int rem = width - n16;
+  const int32x2_t xq_v = vld1_s32(xq);
+  const int32x4_t offset =
+      vdupq_n_s32(1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1));
+  int64x2_t sse_s64_0 = vdupq_n_s64(0);
+  int64x2_t sse_s64_1 = vdupq_n_s64(0);
+  int64_t sse = 0;
+  int max_a = 0;
+  int max_b = 0;
+  int all_packed = 1;
+
+  assert(width >= 16 && height > 0);
+  assert(flt0 != flt1);
+  assert(n16 >= 16 && (n16 & 15) == 0);
+  for (int y = 0; y < height; ++y) {
+    const uint8_t *src = src8 + (ptrdiff_t)y * src_stride;
+    const uint8_t *dat = dat8 + (ptrdiff_t)y * dat_stride;
+    const int32_t *f0 = flt0 + (ptrdiff_t)y * flt0_stride;
+    int32_t *f1 = flt1 + (ptrdiff_t)y * flt1_stride;
+    int8_t *pkt_ptr = row_pkt;
+    uint16x8_t row_max_a_u16 = vdupq_n_u16(0);
+    uint16x8_t row_max_b_u16 = vdupq_n_u16(0);
+    uint16x8_t row_max_ds_u16 = vdupq_n_u16(0);
+
+    int j = 0;
+    do {
+      const uint8x16_t d_u8 = vld1q_u8(dat + j);
+      const uint8x16_t s_u8 = vld1q_u8(src + j);
+      const int16x8_t u_lo = vreinterpretq_s16_u16(
+          vshll_n_u8(vget_low_u8(d_u8), SGRPROJ_RST_BITS));
+      const int16x8_t u_hi =
+          vreinterpretq_s16_u16(vshll_high_n_u8(d_u8, SGRPROJ_RST_BITS));
+      const int16x8_t ds_lo =
+          vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(d_u8), vget_low_u8(s_u8)));
+      const int16x8_t ds_hi = vreinterpretq_s16_u16(vsubl_high_u8(d_u8, s_u8));
+
+      const int32x4_t f0_0 = vld1q_s32(f0 + j + 0);
+      const int32x4_t f0_1 = vld1q_s32(f0 + j + 4);
+      const int32x4_t f1_0 = vld1q_s32(f1 + j + 0);
+      const int32x4_t f1_1 = vld1q_s32(f1 + j + 4);
+      const int32x4_t a0 = vsubw_s16(f0_0, vget_low_s16(u_lo));
+      const int32x4_t a1 = vsubw_high_s16(f0_1, u_lo);
+      const int32x4_t b0 = vsubw_s16(f1_0, vget_low_s16(u_lo));
+      const int32x4_t b1 = vsubw_high_s16(f1_1, u_lo);
+
+      int32x4_t v0 = vmlaq_lane_s32(offset, a0, xq_v, 0);
+      int32x4_t v1 = vmlaq_lane_s32(offset, a1, xq_v, 0);
+      v0 = vmlaq_lane_s32(v0, b0, xq_v, 1);
+      v1 = vmlaq_lane_s32(v1, b1, xq_v, 1);
+      const int32x4_t e0 =
+          vaddw_s16(vshrq_n_s32(v0, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS),
+                    vget_low_s16(ds_lo));
+      const int32x4_t e1 = vaddw_high_s16(
+          vshrq_n_s32(v1, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), ds_lo);
+      sse_s64_0 = vmlal_s32(sse_s64_0, vget_low_s32(e0), vget_low_s32(e0));
+      sse_s64_0 = vmlal_high_s32(sse_s64_0, e0, e0);
+      sse_s64_1 = vmlal_s32(sse_s64_1, vget_low_s32(e1), vget_low_s32(e1));
+      sse_s64_1 = vmlal_high_s32(sse_s64_1, e1, e1);
+
+      const int32x4_t f0_2 = vld1q_s32(f0 + j + 8);
+      const int32x4_t f0_3 = vld1q_s32(f0 + j + 12);
+      const int32x4_t f1_2 = vld1q_s32(f1 + j + 8);
+      const int32x4_t f1_3 = vld1q_s32(f1 + j + 12);
+      const int32x4_t a2 = vsubw_s16(f0_2, vget_low_s16(u_hi));
+      const int32x4_t a3 = vsubw_high_s16(f0_3, u_hi);
+      const int32x4_t b2 = vsubw_s16(f1_2, vget_low_s16(u_hi));
+      const int32x4_t b3 = vsubw_high_s16(f1_3, u_hi);
+
+      int32x4_t v2 = vmlaq_lane_s32(offset, a2, xq_v, 0);
+      int32x4_t v3 = vmlaq_lane_s32(offset, a3, xq_v, 0);
+      v2 = vmlaq_lane_s32(v2, b2, xq_v, 1);
+      v3 = vmlaq_lane_s32(v3, b3, xq_v, 1);
+      const int32x4_t e2 =
+          vaddw_s16(vshrq_n_s32(v2, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS),
+                    vget_low_s16(ds_hi));
+      const int32x4_t e3 = vaddw_high_s16(
+          vshrq_n_s32(v3, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), ds_hi);
+      sse_s64_0 = vmlal_s32(sse_s64_0, vget_low_s32(e2), vget_low_s32(e2));
+      sse_s64_0 = vmlal_high_s32(sse_s64_0, e2, e2);
+      sse_s64_1 = vmlal_s32(sse_s64_1, vget_low_s32(e3), vget_low_s32(e3));
+      sse_s64_1 = vmlal_high_s32(sse_s64_1, e3, e3);
+
+      const int16x8_t a_s16_lo = vqmovn_high_s32(vqmovn_s32(a0), a1);
+      const int16x8_t a_s16_hi = vqmovn_high_s32(vqmovn_s32(a2), a3);
+      const int16x8_t b_s16_lo = vqmovn_high_s32(vqmovn_s32(b0), b1);
+      const int16x8_t b_s16_hi = vqmovn_high_s32(vqmovn_s32(b2), b3);
+
+      row_max_a_u16 = vmaxq_u16(
+          row_max_a_u16, vmaxq_u16(vreinterpretq_u16_s16(vabsq_s16(a_s16_lo)),
+                                   vreinterpretq_u16_s16(vabsq_s16(a_s16_hi))));
+      row_max_b_u16 = vmaxq_u16(
+          row_max_b_u16, vmaxq_u16(vreinterpretq_u16_s16(vabsq_s16(b_s16_lo)),
+                                   vreinterpretq_u16_s16(vabsq_s16(b_s16_hi))));
+      row_max_ds_u16 = vmaxq_u16(
+          row_max_ds_u16, vmaxq_u16(vreinterpretq_u16_s16(vabsq_s16(ds_lo)),
+                                    vreinterpretq_u16_s16(vabsq_s16(ds_hi))));
+
+      vst1q_s8(pkt_ptr + 0, vmovn_high_s16(vmovn_s16(a_s16_lo), a_s16_hi));
+      vst1q_s8(pkt_ptr + 16, vmovn_high_s16(vmovn_s16(b_s16_lo), b_s16_hi));
+      vst1q_s8(pkt_ptr + 32, vmovn_high_s16(vmovn_s16(ds_lo), ds_hi));
+      pkt_ptr += 48;
+      j += 16;
+    } while (j != n16);
+
+    int row_max_a = (int)vmaxvq_u16(row_max_a_u16);
+    int row_max_b = (int)vmaxvq_u16(row_max_b_u16);
+    int row_max_ds = (int)vmaxvq_u16(row_max_ds_u16);
+
+    if (rem > 0) {
+      int8_t *tail_a = pkt_ptr;
+      int8_t *tail_b = pkt_ptr + rem;
+      int8_t *tail_ds = pkt_ptr + 2 * rem;
+      for (int k = 0; k < rem; ++k) {
+        const int col = n16 + k;
+        const int32_t d = dat[col];
+        const int32_t s = src[col];
+        const int32_t u = d << SGRPROJ_RST_BITS;
+        const int32_t a = f0[col] - u;
+        const int32_t b = f1[col] - u;
+        const int32_t ds = d - s;
+        const int32_t v = (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1)) +
+                          xq[0] * a + xq[1] * b;
+        const int32_t e = (v >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS)) + ds;
+        sse += (int64_t)e * e;
+
+        const int abs_a = (a < -127 || a > 127) ? 128 : (a < 0 ? -a : a);
+        const int abs_b = (b < -127 || b > 127) ? 128 : (b < 0 ? -b : b);
+        const int abs_ds = (ds < -127 || ds > 127) ? 128 : (ds < 0 ? -ds : ds);
+        if (abs_a > row_max_a) row_max_a = abs_a;
+        if (abs_b > row_max_b) row_max_b = abs_b;
+        if (abs_ds > row_max_ds) row_max_ds = abs_ds;
+        tail_a[k] = (int8_t)(abs_a <= 127 ? a : 0);
+        tail_b[k] = (int8_t)(abs_b <= 127 ? b : 0);
+        tail_ds[k] = (int8_t)(abs_ds <= 127 ? ds : 0);
+      }
+    }
+
+    if (row_max_a <= 127 && row_max_b <= 127 && row_max_ds <= 127) {
+      copy_pkt_row_neon((int8_t *)f1, row_pkt, 3 * width);
+      row_packed[y] = 1;
+      if (row_max_a > max_a) max_a = row_max_a;
+      if (row_max_b > max_b) max_b = row_max_b;
+    } else {
+      row_packed[y] = 0;
+      all_packed = 0;
+    }
+  }
+
+  *max_a_out = max_a;
+  *max_b_out = max_b;
+  *all_packed_out = all_packed;
+  return sse + horizontal_add_s64x2(vaddq_s64(sse_s64_0, sse_s64_1));
+}
+
+static AOM_FORCE_INLINE int64_t eval_dual_packed_tail(const int8_t *pkt,
+                                                      int rem,
+                                                      const int xq[2]) {
+  int64_t sse = 0;
+  const int8_t *tail_a = pkt;
+  const int8_t *tail_b = pkt + rem;
+  const int8_t *tail_ds = pkt + 2 * rem;
+  for (int k = 0; k < rem; ++k) {
+    const int32_t v = (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1)) +
+                      xq[0] * tail_a[k] + xq[1] * tail_b[k];
+    const int32_t e = (v >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS)) + tail_ds[k];
+    sse += (int64_t)e * e;
+  }
+  return sse;
+}
+
+static AOM_FORCE_INLINE int64_t eval_dual_packed_row_s16_neon(
+    const int8_t *pkt, int n16, int rem, int16x8_t xq0_v, int16x8_t xq1_v,
+    const int xq[2], int32x4_t *sse_s32_0, int32x4_t *sse_s32_1) {
+  int j = 0;
+  assert(n16 >= 16 && (n16 & 15) == 0);
+  while (j != n16) {
+    const int8x16_t a_s8 = vld1q_s8(pkt + 0);
+    const int8x16_t b_s8 = vld1q_s8(pkt + 16);
+    const int8x16_t ds_s8 = vld1q_s8(pkt + 32);
+    pkt += 48;
+
+    const int16x8_t a_lo = vmovl_s8(vget_low_s8(a_s8));
+    const int16x8_t a_hi = vmovl_high_s8(a_s8);
+    const int16x8_t b_lo = vmovl_s8(vget_low_s8(b_s8));
+    const int16x8_t b_hi = vmovl_high_s8(b_s8);
+    const int16x8_t ds_lo = vmovl_s8(vget_low_s8(ds_s8));
+    const int16x8_t ds_hi = vmovl_high_s8(ds_s8);
+
+    int16x8_t r_lo = vmulq_s16(a_lo, xq0_v);
+    int16x8_t r_hi = vmulq_s16(a_hi, xq0_v);
+    r_lo = vmlaq_s16(r_lo, b_lo, xq1_v);
+    r_hi = vmlaq_s16(r_hi, b_hi, xq1_v);
+
+    const int16x8_t e_lo =
+        vrsraq_n_s16(ds_lo, r_lo, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+    const int16x8_t e_hi =
+        vrsraq_n_s16(ds_hi, r_hi, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+
+    *sse_s32_0 = vmlal_s16(*sse_s32_0, vget_low_s16(e_lo), vget_low_s16(e_lo));
+    *sse_s32_1 = vmlal_high_s16(*sse_s32_1, e_lo, e_lo);
+    *sse_s32_0 = vmlal_s16(*sse_s32_0, vget_low_s16(e_hi), vget_low_s16(e_hi));
+    *sse_s32_1 = vmlal_high_s16(*sse_s32_1, e_hi, e_hi);
+    j += 16;
+  }
+  return (rem > 0) ? eval_dual_packed_tail(pkt, rem, xq) : 0;
+}
+
+// Marked AOM_NOINLINE as cold fallback for rare !use_s16 or mixed outlier rows.
+static AOM_NOINLINE int64_t
+eval_dual_s32_neon(const uint8_t *src8, int width, int height, int src_stride,
+                   const uint8_t *dat8, int dat_stride, const int32_t *flt0,
+                   int flt0_stride, const int32_t *flt1, int flt1_stride,
+                   const uint8_t *row_packed, const int xq[2]) {
+  int64_t sse = 0;
+  int32x4_t sse_s32_0 = vdupq_n_s32(0);
+  int32x4_t sse_s32_1 = vdupq_n_s32(0);
+  const int n16 = width & ~15;
+  const int rem = width - n16;
+  const int16x4_t xq_s16 =
+      vset_lane_s16((int16_t)xq[1], vdup_n_s16((int16_t)xq[0]), 1);
+  const int32x4_t offset =
+      vdupq_n_s32(1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1));
+
+  assert(n16 >= 16 && (n16 & 15) == 0);
+  for (int y = 0; y < height; ++y) {
+    if (row_packed[y]) {
+      const int8_t *pkt = (const int8_t *)(flt1 + (ptrdiff_t)y * flt1_stride);
+      int j = 0;
+      while (j != n16) {
+        const int8x16_t a_s8 = vld1q_s8(pkt + 0);
+        const int8x16_t b_s8 = vld1q_s8(pkt + 16);
+        const int8x16_t ds_s8 = vld1q_s8(pkt + 32);
+        pkt += 48;
+
+        const int16x8_t a_lo = vmovl_s8(vget_low_s8(a_s8));
+        const int16x8_t a_hi = vmovl_high_s8(a_s8);
+        const int16x8_t b_lo = vmovl_s8(vget_low_s8(b_s8));
+        const int16x8_t b_hi = vmovl_high_s8(b_s8);
+        const int16x8_t ds_lo = vmovl_s8(vget_low_s8(ds_s8));
+        const int16x8_t ds_hi = vmovl_high_s8(ds_s8);
+
+        const int32x4_t v0 = vmlal_lane_s16(
+            vmlal_lane_s16(offset, vget_low_s16(a_lo), xq_s16, 0),
+            vget_low_s16(b_lo), xq_s16, 1);
+        const int32x4_t v1 = vmlal_high_lane_s16(
+            vmlal_high_lane_s16(offset, a_lo, xq_s16, 0), b_lo, xq_s16, 1);
+        const int32x4_t v2 = vmlal_lane_s16(
+            vmlal_lane_s16(offset, vget_low_s16(a_hi), xq_s16, 0),
+            vget_low_s16(b_hi), xq_s16, 1);
+        const int32x4_t v3 = vmlal_high_lane_s16(
+            vmlal_high_lane_s16(offset, a_hi, xq_s16, 0), b_hi, xq_s16, 1);
+
+        const int16x8_t vr_lo = vshrn_high_n_s32(
+            vshrn_n_s32(v0, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), v1,
+            SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+        const int16x8_t vr_hi = vshrn_high_n_s32(
+            vshrn_n_s32(v2, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), v3,
+            SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+
+        const int16x8_t e_lo = vaddq_s16(vr_lo, ds_lo);
+        const int16x8_t e_hi = vaddq_s16(vr_hi, ds_hi);
+        sse_s32_0 =
+            vmlal_s16(sse_s32_0, vget_low_s16(e_lo), vget_low_s16(e_lo));
+        sse_s32_1 = vmlal_high_s16(sse_s32_1, e_lo, e_lo);
+        sse_s32_0 =
+            vmlal_s16(sse_s32_0, vget_low_s16(e_hi), vget_low_s16(e_hi));
+        sse_s32_1 = vmlal_high_s16(sse_s32_1, e_hi, e_hi);
+        j += 16;
+      }
+      if (rem > 0) sse += eval_dual_packed_tail(pkt, rem, xq);
+    } else {
+      sse += eval_raw_row_dual_neon(
+          src8 + (ptrdiff_t)y * src_stride, dat8 + (ptrdiff_t)y * dat_stride,
+          flt0 + (ptrdiff_t)y * flt0_stride, flt1 + (ptrdiff_t)y * flt1_stride,
+          width, xq);
+    }
+  }
+  return sse +
+         horizontal_add_s64x2(vpadalq_s32(vpaddlq_s32(sse_s32_0), sse_s32_1));
+}
+
+// Marked AOM_NOINLINE to separate mixed outlier-row handling from the
+// zero-call, zero-spill all_packed fast path in eval_dual_neon.
+static AOM_NOINLINE int64_t eval_dual_mixed_s16_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, const int32_t *flt0, int flt0_stride,
+    const int32_t *flt1, int flt1_stride, const uint8_t *row_packed,
+    const int xq[2]) {
+  int64_t sse = 0;
+  int32x4_t sse_s32_0 = vdupq_n_s32(0);
+  int32x4_t sse_s32_1 = vdupq_n_s32(0);
+  const int n16 = width & ~15;
+  const int rem = width - n16;
+  const int16x8_t xq0_v = vdupq_n_s16((int16_t)xq[0]);
+  const int16x8_t xq1_v = vdupq_n_s16((int16_t)xq[1]);
+
+  for (int y = 0; y < height; ++y) {
+    if (row_packed[y]) {
+      const int8_t *pkt = (const int8_t *)(flt1 + (ptrdiff_t)y * flt1_stride);
+      sse += eval_dual_packed_row_s16_neon(pkt, n16, rem, xq0_v, xq1_v, xq,
+                                           &sse_s32_0, &sse_s32_1);
+    } else {
+      sse += eval_raw_row_dual_neon(
+          src8 + (ptrdiff_t)y * src_stride, dat8 + (ptrdiff_t)y * dat_stride,
+          flt0 + (ptrdiff_t)y * flt0_stride, flt1 + (ptrdiff_t)y * flt1_stride,
+          width, xq);
+    }
+  }
+  return sse +
+         horizontal_add_s64x2(vpadalq_s32(vpaddlq_s32(sse_s32_0), sse_s32_1));
+}
+
+// Marked AOM_NOINLINE to prevent duplicating the fast s16 kernel across
+// the -s and +s search arms and to keep NEON register allocation spill-free.
+static AOM_NOINLINE int64_t eval_dual_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, const int32_t *flt0, int flt0_stride,
+    const int32_t *flt1, int flt1_stride, const uint8_t *row_packed, int max_a,
+    int max_b, int all_packed, const int xq[2]) {
+  const int64_t abs_xq0 = xq[0] < 0 ? -(int64_t)xq[0] : (int64_t)xq[0];
+  const int64_t abs_xq1 = xq[1] < 0 ? -(int64_t)xq[1] : (int64_t)xq[1];
+  const int use_s16 = (abs_xq0 * max_a + abs_xq1 * max_b <= kSgrS16MaxSum);
+
+  if (!use_s16) {
+    return eval_dual_s32_neon(src8, width, height, src_stride, dat8, dat_stride,
+                              flt0, flt0_stride, flt1, flt1_stride, row_packed,
+                              xq);
+  }
+  if (!all_packed) {
+    return eval_dual_mixed_s16_neon(src8, width, height, src_stride, dat8,
+                                    dat_stride, flt0, flt0_stride, flt1,
+                                    flt1_stride, row_packed, xq);
+  }
+
+  int64_t sse = 0;
+  int32x4_t sse_s32_0 = vdupq_n_s32(0);
+  int32x4_t sse_s32_1 = vdupq_n_s32(0);
+  const int n16 = width & ~15;
+  const int rem = width - n16;
+  const int16x8_t xq0_v = vdupq_n_s16((int16_t)xq[0]);
+  const int16x8_t xq1_v = vdupq_n_s16((int16_t)xq[1]);
+
+  for (int y = 0; y < height; ++y) {
+    const int8_t *pkt = (const int8_t *)(flt1 + (ptrdiff_t)y * flt1_stride);
+    sse += eval_dual_packed_row_s16_neon(pkt, n16, rem, xq0_v, xq1_v, xq,
+                                         &sse_s32_0, &sse_s32_1);
+  }
+  return sse +
+         horizontal_add_s64x2(vpadalq_s32(vpaddlq_s32(sse_s32_0), sse_s32_1));
+}
+
+// Marked AOM_NOINLINE to isolate the dual-radius stack frame (row_packed and
+// row_pkt) from the entry fallback path.
+static AOM_NOINLINE int64_t finer_search_dual_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, const int32_t *flt0, int flt0_stride,
+    int32_t *flt1, int flt1_stride, int start_step, int *xqd,
+    const sgr_params_type *params) {
+  assert(width >= 16 && height > 0 && height <= RESTORATION_UNITPELS_VERT_MAX);
+  assert(flt0 != flt1);
+  assert(flt0_stride >= width && flt1_stride >= width);
+  uint8_t row_packed[RESTORATION_UNITPELS_VERT_MAX];
+  int xq[2];
+  av1_decode_xq(xqd, xq, params);
+
+  int max_a = 0;
+  int max_b = 0;
+  int all_packed = 1;
+  int64_t err = pack_and_base_dual_neon(
+      src8, width, height, src_stride, dat8, dat_stride, flt0, flt0_stride,
+      flt1, flt1_stride, xq, row_packed, &max_a, &max_b, &all_packed);
+
+  const int tap_min[2] = { SGRPROJ_PRJ_MIN0, SGRPROJ_PRJ_MIN1 };
+  const int tap_max[2] = { SGRPROJ_PRJ_MAX0, SGRPROJ_PRJ_MAX1 };
+  for (int s = start_step; s >= 1; s >>= 1) {
+    for (int p = 0; p < 2; ++p) {
+      int skip = 0;
+      do {
+        if (xqd[p] - s >= tap_min[p]) {
+          xqd[p] -= s;
+          av1_decode_xq(xqd, xq, params);
+          const int64_t err2 =
+              eval_dual_neon(src8, width, height, src_stride, dat8, dat_stride,
+                             flt0, flt0_stride, flt1, flt1_stride, row_packed,
+                             max_a, max_b, all_packed, xq);
+          if (err2 > err) {
+            xqd[p] += s;
+          } else {
+            err = err2;
+            skip = 1;
+            if (s == start_step) continue;
+          }
+        }
+        break;
+      } while (1);
+      if (skip) break;
+      do {
+        if (xqd[p] + s <= tap_max[p]) {
+          xqd[p] += s;
+          av1_decode_xq(xqd, xq, params);
+          const int64_t err2 =
+              eval_dual_neon(src8, width, height, src_stride, dat8, dat_stride,
+                             flt0, flt0_stride, flt1, flt1_stride, row_packed,
+                             max_a, max_b, all_packed, xq);
+          if (err2 > err) {
+            xqd[p] -= s;
+          } else {
+            err = err2;
+            if (s == start_step) continue;
+          }
+        }
+        break;
+      } while (1);
+    }
+  }
+  return err;
+}
+
+static int64_t pack_and_base_single_neon(const uint8_t *src8, int width,
+                                         int height, int src_stride,
+                                         const uint8_t *dat8, int dat_stride,
+                                         int32_t *flt, int flt_stride,
+                                         int xq_active, uint8_t *row_packed,
+                                         int *max_a_out, int *all_packed_out) {
+  int8_t row_pkt[2 * (RESTORATION_UNITSIZE_MAX * 3 / 2)];
+  const int n16 = width & ~15;
+  const int rem = width - n16;
+  const int32x2_t xq_v = vdup_n_s32(xq_active);
+  const int32x4_t offset =
+      vdupq_n_s32(1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1));
+  int64x2_t sse_s64_0 = vdupq_n_s64(0);
+  int64x2_t sse_s64_1 = vdupq_n_s64(0);
+  int64_t sse = 0;
+  int max_a = 0;
+  int all_packed = 1;
+
+  assert(width >= 16 && height > 0);
+  assert(n16 >= 16 && (n16 & 15) == 0);
+  for (int y = 0; y < height; ++y) {
+    const uint8_t *src = src8 + (ptrdiff_t)y * src_stride;
+    const uint8_t *dat = dat8 + (ptrdiff_t)y * dat_stride;
+    int32_t *f = flt + (ptrdiff_t)y * flt_stride;
+    int8_t *pkt_ptr = row_pkt;
+    uint16x8_t row_max_a_u16 = vdupq_n_u16(0);
+    uint16x8_t row_max_ds_u16 = vdupq_n_u16(0);
+
+    int j = 0;
+    do {
+      const uint8x16_t d_u8 = vld1q_u8(dat + j);
+      const uint8x16_t s_u8 = vld1q_u8(src + j);
+      const int16x8_t u_lo = vreinterpretq_s16_u16(
+          vshll_n_u8(vget_low_u8(d_u8), SGRPROJ_RST_BITS));
+      const int16x8_t u_hi =
+          vreinterpretq_s16_u16(vshll_high_n_u8(d_u8, SGRPROJ_RST_BITS));
+      const int16x8_t ds_lo =
+          vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(d_u8), vget_low_u8(s_u8)));
+      const int16x8_t ds_hi = vreinterpretq_s16_u16(vsubl_high_u8(d_u8, s_u8));
+
+      const int32x4_t f_0 = vld1q_s32(f + j + 0);
+      const int32x4_t f_1 = vld1q_s32(f + j + 4);
+      const int32x4_t a0 = vsubw_s16(f_0, vget_low_s16(u_lo));
+      const int32x4_t a1 = vsubw_high_s16(f_1, u_lo);
+
+      const int32x4_t v0 = vmlaq_lane_s32(offset, a0, xq_v, 0);
+      const int32x4_t v1 = vmlaq_lane_s32(offset, a1, xq_v, 0);
+      const int32x4_t e0 =
+          vaddw_s16(vshrq_n_s32(v0, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS),
+                    vget_low_s16(ds_lo));
+      const int32x4_t e1 = vaddw_high_s16(
+          vshrq_n_s32(v1, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), ds_lo);
+      sse_s64_0 = vmlal_s32(sse_s64_0, vget_low_s32(e0), vget_low_s32(e0));
+      sse_s64_0 = vmlal_high_s32(sse_s64_0, e0, e0);
+      sse_s64_1 = vmlal_s32(sse_s64_1, vget_low_s32(e1), vget_low_s32(e1));
+      sse_s64_1 = vmlal_high_s32(sse_s64_1, e1, e1);
+
+      const int32x4_t f_2 = vld1q_s32(f + j + 8);
+      const int32x4_t f_3 = vld1q_s32(f + j + 12);
+      const int32x4_t a2 = vsubw_s16(f_2, vget_low_s16(u_hi));
+      const int32x4_t a3 = vsubw_high_s16(f_3, u_hi);
+
+      const int32x4_t v2 = vmlaq_lane_s32(offset, a2, xq_v, 0);
+      const int32x4_t v3 = vmlaq_lane_s32(offset, a3, xq_v, 0);
+      const int32x4_t e2 =
+          vaddw_s16(vshrq_n_s32(v2, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS),
+                    vget_low_s16(ds_hi));
+      const int32x4_t e3 = vaddw_high_s16(
+          vshrq_n_s32(v3, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS), ds_hi);
+      sse_s64_0 = vmlal_s32(sse_s64_0, vget_low_s32(e2), vget_low_s32(e2));
+      sse_s64_0 = vmlal_high_s32(sse_s64_0, e2, e2);
+      sse_s64_1 = vmlal_s32(sse_s64_1, vget_low_s32(e3), vget_low_s32(e3));
+      sse_s64_1 = vmlal_high_s32(sse_s64_1, e3, e3);
+
+      const int16x8_t a_s16_lo = vqmovn_high_s32(vqmovn_s32(a0), a1);
+      const int16x8_t a_s16_hi = vqmovn_high_s32(vqmovn_s32(a2), a3);
+
+      row_max_a_u16 = vmaxq_u16(
+          row_max_a_u16, vmaxq_u16(vreinterpretq_u16_s16(vabsq_s16(a_s16_lo)),
+                                   vreinterpretq_u16_s16(vabsq_s16(a_s16_hi))));
+      row_max_ds_u16 = vmaxq_u16(
+          row_max_ds_u16, vmaxq_u16(vreinterpretq_u16_s16(vabsq_s16(ds_lo)),
+                                    vreinterpretq_u16_s16(vabsq_s16(ds_hi))));
+
+      vst1q_s8(pkt_ptr + 0, vmovn_high_s16(vmovn_s16(a_s16_lo), a_s16_hi));
+      vst1q_s8(pkt_ptr + 16, vmovn_high_s16(vmovn_s16(ds_lo), ds_hi));
+      pkt_ptr += 32;
+      j += 16;
+    } while (j != n16);
+
+    int row_max_a = (int)vmaxvq_u16(row_max_a_u16);
+    int row_max_ds = (int)vmaxvq_u16(row_max_ds_u16);
+
+    if (rem > 0) {
+      int8_t *tail_a = pkt_ptr;
+      int8_t *tail_ds = pkt_ptr + rem;
+      for (int k = 0; k < rem; ++k) {
+        const int col = n16 + k;
+        const int32_t d = dat[col];
+        const int32_t s = src[col];
+        const int32_t u = d << SGRPROJ_RST_BITS;
+        const int32_t a = f[col] - u;
+        const int32_t ds = d - s;
+        const int32_t v =
+            (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1)) + xq_active * a;
+        const int32_t e = (v >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS)) + ds;
+        sse += (int64_t)e * e;
+
+        const int abs_a = (a < -127 || a > 127) ? 128 : (a < 0 ? -a : a);
+        const int abs_ds = (ds < -127 || ds > 127) ? 128 : (ds < 0 ? -ds : ds);
+        if (abs_a > row_max_a) row_max_a = abs_a;
+        if (abs_ds > row_max_ds) row_max_ds = abs_ds;
+        tail_a[k] = (int8_t)(abs_a <= 127 ? a : 0);
+        tail_ds[k] = (int8_t)(abs_ds <= 127 ? ds : 0);
+      }
+    }
+
+    if (row_max_a <= 127 && row_max_ds <= 127) {
+      copy_pkt_row_neon((int8_t *)f, row_pkt, 2 * width);
+      row_packed[y] = 1;
+      if (row_max_a > max_a) max_a = row_max_a;
+    } else {
+      row_packed[y] = 0;
+      all_packed = 0;
+    }
+  }
+
+  *max_a_out = max_a;
+  *all_packed_out = all_packed;
+  return sse + horizontal_add_s64x2(vaddq_s64(sse_s64_0, sse_s64_1));
+}
+
+static AOM_FORCE_INLINE int64_t eval_single_packed_row_s16_neon(
+    const int8_t *pkt, int n16, int rem, int16x8_t xq_v, int xq_active,
+    int32x4_t *sse_s32_0, int32x4_t *sse_s32_1) {
+  int j = 0;
+  assert(n16 >= 16 && (n16 & 15) == 0);
+  while (j != n16) {
+    const int8x16_t a_s8 = vld1q_s8(pkt + 0);
+    const int8x16_t ds_s8 = vld1q_s8(pkt + 16);
+    pkt += 32;
+
+    const int16x8_t a_lo = vmovl_s8(vget_low_s8(a_s8));
+    const int16x8_t a_hi = vmovl_high_s8(a_s8);
+    const int16x8_t ds_lo = vmovl_s8(vget_low_s8(ds_s8));
+    const int16x8_t ds_hi = vmovl_high_s8(ds_s8);
+
+    const int16x8_t r_lo = vmulq_s16(a_lo, xq_v);
+    const int16x8_t r_hi = vmulq_s16(a_hi, xq_v);
+    const int16x8_t e_lo =
+        vrsraq_n_s16(ds_lo, r_lo, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+    const int16x8_t e_hi =
+        vrsraq_n_s16(ds_hi, r_hi, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+
+    *sse_s32_0 = vmlal_s16(*sse_s32_0, vget_low_s16(e_lo), vget_low_s16(e_lo));
+    *sse_s32_1 = vmlal_high_s16(*sse_s32_1, e_lo, e_lo);
+    *sse_s32_0 = vmlal_s16(*sse_s32_0, vget_low_s16(e_hi), vget_low_s16(e_hi));
+    *sse_s32_1 = vmlal_high_s16(*sse_s32_1, e_hi, e_hi);
+    j += 16;
+  }
+  if (rem > 0) {
+    const int8_t *tail_a = pkt;
+    const int8_t *tail_ds = pkt + rem;
+    int64_t tail_sse = 0;
+    for (int k = 0; k < rem; ++k) {
+      const int32_t v = (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS - 1)) +
+                        xq_active * tail_a[k];
+      const int32_t e =
+          (v >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS)) + tail_ds[k];
+      tail_sse += (int64_t)e * e;
+    }
+    return tail_sse;
+  }
+  return 0;
+}
+
+// Marked AOM_NOINLINE to separate mixed outlier-row handling from the
+// zero-call, zero-spill all_packed fast path in eval_single_neon.
+static AOM_NOINLINE int64_t eval_single_mixed_s16_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, const int32_t *flt, int flt_stride,
+    const uint8_t *row_packed, int xq_active) {
+  int64_t sse = 0;
+  int32x4_t sse_s32_0 = vdupq_n_s32(0);
+  int32x4_t sse_s32_1 = vdupq_n_s32(0);
+  const int n16 = width & ~15;
+  const int rem = width - n16;
+  const int16x8_t xq_v = vdupq_n_s16((int16_t)xq_active);
+
+  for (int y = 0; y < height; ++y) {
+    if (row_packed[y]) {
+      const int8_t *pkt = (const int8_t *)(flt + (ptrdiff_t)y * flt_stride);
+      sse += eval_single_packed_row_s16_neon(pkt, n16, rem, xq_v, xq_active,
+                                             &sse_s32_0, &sse_s32_1);
+    } else {
+      sse += eval_raw_row_single_neon(
+          src8 + (ptrdiff_t)y * src_stride, dat8 + (ptrdiff_t)y * dat_stride,
+          flt + (ptrdiff_t)y * flt_stride, width, xq_active);
+    }
+  }
+  return sse +
+         horizontal_add_s64x2(vpadalq_s32(vpaddlq_s32(sse_s32_0), sse_s32_1));
+}
+
+// Marked AOM_NOINLINE to prevent duplicating the fast s16 kernel across
+// the -s and +s search arms and to keep NEON register allocation spill-free.
+static AOM_NOINLINE int64_t eval_single_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, const int32_t *flt, int flt_stride,
+    const uint8_t *row_packed, int all_packed, int xq_active) {
+  if (!all_packed) {
+    return eval_single_mixed_s16_neon(src8, width, height, src_stride, dat8,
+                                      dat_stride, flt, flt_stride, row_packed,
+                                      xq_active);
+  }
+
+  int64_t sse = 0;
+  int32x4_t sse_s32_0 = vdupq_n_s32(0);
+  int32x4_t sse_s32_1 = vdupq_n_s32(0);
+  const int n16 = width & ~15;
+  const int rem = width - n16;
+  const int16x8_t xq_v = vdupq_n_s16((int16_t)xq_active);
+
+  for (int y = 0; y < height; ++y) {
+    const int8_t *pkt = (const int8_t *)(flt + (ptrdiff_t)y * flt_stride);
+    sse += eval_single_packed_row_s16_neon(pkt, n16, rem, xq_v, xq_active,
+                                           &sse_s32_0, &sse_s32_1);
+  }
+  return sse +
+         horizontal_add_s64x2(vpadalq_s32(vpaddlq_s32(sse_s32_0), sse_s32_1));
+}
+
+// Marked AOM_NOINLINE to prevent double-inlining across p_idx = 0 and 1 and to
+// isolate the single-radius stack frame from the entry fallback path.
+static AOM_NOINLINE int64_t finer_search_single_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, int32_t *flt, int flt_stride,
+    int p_idx, int start_step, int *xqd) {
+  assert(width >= 16 && height > 0 && height <= RESTORATION_UNITPELS_VERT_MAX);
+  assert(flt_stride >= width);
+  uint8_t row_packed[RESTORATION_UNITPELS_VERT_MAX];
+  const int tap_min = (p_idx == 0) ? SGRPROJ_PRJ_MIN0 : SGRPROJ_PRJ_MIN1;
+  const int tap_max = (p_idx == 0) ? SGRPROJ_PRJ_MAX0 : SGRPROJ_PRJ_MAX1;
+  int xq_active = (p_idx == 0) ? xqd[0] : ((1 << SGRPROJ_PRJ_BITS) - xqd[1]);
+
+  int max_a = 0;
+  int all_packed = 1;
+  int64_t err = pack_and_base_single_neon(
+      src8, width, height, src_stride, dat8, dat_stride, flt, flt_stride,
+      xq_active, row_packed, &max_a, &all_packed);
+  assert((xq_active < 0 ? -(int64_t)xq_active : (int64_t)xq_active) * max_a <=
+         kSgrS16MaxSum);
+
+  for (int s = start_step; s >= 1; s >>= 1) {
+    int skip = 0;
+    do {
+      if (xqd[p_idx] - s >= tap_min) {
+        xqd[p_idx] -= s;
+        xq_active = (p_idx == 0) ? xqd[0] : ((1 << SGRPROJ_PRJ_BITS) - xqd[1]);
+        assert((xq_active < 0 ? -(int64_t)xq_active : (int64_t)xq_active) *
+                   max_a <=
+               kSgrS16MaxSum);
+        const int64_t err2 = eval_single_neon(
+            src8, width, height, src_stride, dat8, dat_stride, flt, flt_stride,
+            row_packed, all_packed, xq_active);
+        if (err2 > err) {
+          xqd[p_idx] += s;
+        } else {
+          err = err2;
+          skip = 1;
+          if (s == start_step) continue;
+        }
+      }
+      break;
+    } while (1);
+    if (skip) continue;
+    do {
+      if (xqd[p_idx] + s <= tap_max) {
+        xqd[p_idx] += s;
+        xq_active = (p_idx == 0) ? xqd[0] : ((1 << SGRPROJ_PRJ_BITS) - xqd[1]);
+        assert((xq_active < 0 ? -(int64_t)xq_active : (int64_t)xq_active) *
+                   max_a <=
+               kSgrS16MaxSum);
+        const int64_t err2 = eval_single_neon(
+            src8, width, height, src_stride, dat8, dat_stride, flt, flt_stride,
+            row_packed, all_packed, xq_active);
+        if (err2 > err) {
+          xqd[p_idx] -= s;
+        } else {
+          err = err2;
+          if (s == start_step) continue;
+        }
+      }
+      break;
+    } while (1);
+  }
+  return err;
+}
+#endif  // AOM_ARCH_AARCH64
+
+// Note: flt0/flt1 are scratch buffers that may be overwritten in-place after
+// their initial values are read.
+int64_t av1_lowbd_finer_search_pixel_proj_error_neon(
+    const uint8_t *src8, int width, int height, int src_stride,
+    const uint8_t *dat8, int dat_stride, int32_t *flt0, int flt0_stride,
+    int32_t *flt1, int flt1_stride, int start_step, int *xqd,
+    const sgr_params_type *params) {
+#if AOM_ARCH_AARCH64
+  if (height <= 0 || width < 16 || height > RESTORATION_UNITPELS_VERT_MAX ||
+      width > RESTORATION_UNITSIZE_MAX * 3 / 2 || start_step <= 0 ||
+      start_step > 64 || (params->r[0] == 0 && params->r[1] == 0) ||
+      (params->r[0] > 0 &&
+       (xqd[0] < SGRPROJ_PRJ_MIN0 || xqd[0] > SGRPROJ_PRJ_MAX0 ||
+        flt0_stride < width)) ||
+      (params->r[1] > 0 &&
+       (xqd[1] < SGRPROJ_PRJ_MIN1 || xqd[1] > SGRPROJ_PRJ_MAX1 ||
+        flt1_stride < width))) {
+    return av1_lowbd_finer_search_pixel_proj_error_c(
+        src8, width, height, src_stride, dat8, dat_stride, flt0, flt0_stride,
+        flt1, flt1_stride, start_step, xqd, params);
+  }
+
+  if (params->r[0] > 0 && params->r[1] > 0) {
+    return finer_search_dual_neon(src8, width, height, src_stride, dat8,
+                                  dat_stride, flt0, flt0_stride, flt1,
+                                  flt1_stride, start_step, xqd, params);
+  }
+
+  if (params->r[0] > 0) {
+    return finer_search_single_neon(src8, width, height, src_stride, dat8,
+                                    dat_stride, flt0, flt0_stride, 0,
+                                    start_step, xqd);
+  }
+  return finer_search_single_neon(src8, width, height, src_stride, dat8,
+                                  dat_stride, flt1, flt1_stride, 1, start_step,
+                                  xqd);
+#else
+  return av1_lowbd_finer_search_pixel_proj_error_c(
+      src8, width, height, src_stride, dat8, dat_stride, flt0, flt0_stride,
+      flt1, flt1_stride, start_step, xqd, params);
+#endif  // AOM_ARCH_AARCH64
 }
