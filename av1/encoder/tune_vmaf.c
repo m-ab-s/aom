@@ -11,6 +11,8 @@
 
 #include "av1/encoder/tune_vmaf.h"
 
+#include <assert.h>
+
 #include "aom_dsp/psnr.h"
 #include "av1/encoder/extend.h"
 #include "av1/encoder/rdopt.h"
@@ -773,6 +775,7 @@ static double calc_vmaf_motion_score(const AV1_COMP *const cpi,
                                      const YV12_BUFFER_CONFIG *const cur,
                                      const YV12_BUFFER_CONFIG *const last,
                                      const YV12_BUFFER_CONFIG *const next) {
+  assert(cur != NULL && last != NULL);
   const int y_width = cur->y_width;
   const int y_height = cur->y_height;
   YV12_BUFFER_CONFIG blurred_cur, blurred_last, blurred_next;
@@ -848,8 +851,9 @@ static inline void get_neighbor_frames(const AV1_COMP *const cpi,
       cpi->ppi->lookahead, src_index - 1, cpi->compressor_stage);
   struct lookahead_entry *next_entry = av1_lookahead_peek(
       cpi->ppi->lookahead, src_index + 1, cpi->compressor_stage);
-  *next = &next_entry->img;
-  *last = cm->show_frame ? cpi->last_source : &last_entry->img;
+  *next = next_entry != NULL ? &next_entry->img : NULL;
+  *last = cm->show_frame ? cpi->last_source
+                         : (last_entry != NULL ? &last_entry->img : NULL);
 }
 
 // Calculates the new qindex from the VMAF motion score. This is based on the
@@ -882,13 +886,14 @@ int av1_get_vmaf_base_qindex(const AV1_COMP *const cpi, int current_qindex) {
     const int src_index = gf_group->arf_src_offset[cpi->gf_frame_index];
     struct lookahead_entry *cur_entry = av1_lookahead_peek(
         cpi->ppi->lookahead, src_index, cpi->compressor_stage);
+    if (cur_entry == NULL) return current_qindex;
     cur_buf = &cur_entry->img;
   }
   assert(cur_buf);
 
   const YV12_BUFFER_CONFIG *next_buf, *last_buf;
   get_neighbor_frames(cpi, &last_buf, &next_buf);
-  assert(last_buf);
+  if (last_buf == NULL) return current_qindex;
 
   const double motion =
       calc_vmaf_motion_score(cpi, cm, cur_buf, last_buf, next_buf);
