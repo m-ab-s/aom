@@ -33,7 +33,6 @@ HWY_ATTR void av1_lowbd_fwd_txfm_avx512(const int16_t *src_diff,
                                         tran_low_t *coeff, int diff_stride,
                                         TxfmParam *txfm_param) {
   assert(txfm_param->tx_size < TX_SIZES_ALL);
-  assert(!txfm_param->lossless || txfm_param->tx_size == TX_4X4);
   switch (txfm_param->tx_size) {
     case TX_32X32:
       LowbdForwardTransform2D<TX_32X32>(src_diff, coeff, diff_stride,

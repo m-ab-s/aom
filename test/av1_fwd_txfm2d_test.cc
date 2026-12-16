@@ -477,6 +477,62 @@ void AV1FwdTxfm2dMatchTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
   }
 }
 
+void AV1FwdTxfm2dLosslessMatchTest(TX_SIZE tx_size,
+                                   lowbd_fwd_txfm_func target_func) {
+  // Callers such as av1_estimate_txfm_yrd() may pass lossless = 1 for sizes
+  // larger than TX_4X4. Only TX_4X4 uses WHT; all other sizes run the regular
+  // forward transform.
+  const FwdTxfm2dFunc ref_func = libaom_test::fwd_txfm_func_ls[tx_size];
+  if (ref_func == nullptr) return;
+
+  const int bd = 8;
+  const int max_val = (1 << bd) - 1;
+  const int rows = tx_size_high[tx_size];
+  const int cols = tx_size_wide[tx_size];
+  const int input_stride = 64;
+
+  DECLARE_ALIGNED(32, int16_t, input[64 * 64]);
+  DECLARE_ALIGNED(32, int32_t, output[64 * 64]);
+  DECLARE_ALIGNED(32, int32_t, ref_output[64 * 64]);
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+
+  TxfmParam param;
+  memset(&param, 0, sizeof(param));
+  param.tx_type = DCT_DCT;
+  param.tx_size = tx_size;
+  param.tx_set_type = EXT_TX_SET_ALL16;
+  param.bd = bd;
+  param.lossless = 1;
+
+  const int check_cols = AOMMIN(32, cols);
+  const int check_rows = AOMMIN(32, rows * cols / check_cols);
+
+  memset(input, 0x5a, sizeof(input));
+  for (int cnt = 0; cnt < 10; ++cnt) {
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        input[r * input_stride + c] =
+            static_cast<int16_t>((rnd.Rand16() % (2 * max_val + 1)) - max_val);
+      }
+    }
+    memset(output, 0x5a, sizeof(output[0]) * check_rows * check_cols);
+    memset(ref_output, 0, sizeof(ref_output[0]) * check_rows * check_cols);
+    if (tx_size == TX_4X4) {
+      av1_fwht4x4_c(input, ref_output, input_stride);
+    } else {
+      ref_func(input, ref_output, input_stride, DCT_DCT, bd);
+    }
+    target_func(input, output, input_stride, &param);
+    for (int r = 0; r < check_rows; ++r) {
+      for (int c = 0; c < check_cols; ++c) {
+        ASSERT_EQ(ref_output[r * check_cols + c], output[r * check_cols + c])
+            << "[" << r << "," << c << "] cnt:" << cnt << " tx_size: " << cols
+            << "x" << rows;
+      }
+    }
+  }
+}
+
 void AV1FwdTxfm2dSpeedTest(TX_SIZE tx_size, lowbd_fwd_txfm_func target_func) {
   TxfmParam param;
   memset(&param, 0, sizeof(param));
@@ -678,6 +734,9 @@ GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(AV1FwdTxfm2dTest);
 
 TEST_P(AV1FwdTxfm2dTest, match) {
   AV1FwdTxfm2dMatchTest(GET_PARAM(0), GET_PARAM(1));
+}
+TEST_P(AV1FwdTxfm2dTest, LosslessFlagMatch) {
+  AV1FwdTxfm2dLosslessMatchTest(GET_PARAM(0), GET_PARAM(1));
 }
 TEST_P(AV1FwdTxfm2dTest, DISABLED_Speed) {
   AV1FwdTxfm2dSpeedTest(GET_PARAM(0), GET_PARAM(1));
