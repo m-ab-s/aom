@@ -86,10 +86,26 @@ extern "C" {
 #define RESTORATION_UNITPELS_MAX \
   (RESTORATION_UNITPELS_HORZ_MAX * RESTORATION_UNITPELS_VERT_MAX)
 
-// Two 32-bit buffers needed for the restored versions from two filters
+/*! Log2 element alignment (in int32_t units) for SGR per-PU scratch. */
+#define SGRPROJ_SGR_BUF_ALIGN_LOG2 4
+/*! Byte alignment (64 bytes, covering AVX-512) for SGR scratch buffers. */
+#define SGRPROJ_SGR_BUF_ALIGN (sizeof(int32_t) << SGRPROJ_SGR_BUF_ALIGN_LOG2)
+/*! Offset (in int32_t units) of the SGR scratch region within rst_tmpbuf. */
+#define SGRPROJ_SGR_BUF_OFFSET \
+  ALIGN_POWER_OF_TWO(RESTORATION_UNITPELS_MAX * 2, SGRPROJ_SGR_BUF_ALIGN_LOG2)
+/*! Size (in int32_t units) of the disjoint per-PU scratch passed as sgr_buf to
+ * av1_selfguided_restoration(). */
+#define SGRPROJ_SGR_BUF_ELTS \
+  (4 *                       \
+   ALIGN_POWER_OF_TWO(RESTORATION_PROC_UNIT_PELS, SGRPROJ_SGR_BUF_ALIGN_LOG2))
+// Two 32-bit buffers needed for the restored versions from two filters, plus
+// a 64-byte-aligned scratch buffer reused across processing units by
+// av1_selfguided_restoration().
 // TODO(debargha, rupert): Refactor to not need the large tile size to be
 // stored on the decoder side.
-#define SGRPROJ_TMPBUF_SIZE (RESTORATION_UNITPELS_MAX * 2 * sizeof(int32_t))
+/*! Total byte size of rst_tmpbuf for self-guided restoration. */
+#define SGRPROJ_TMPBUF_SIZE \
+  ((SGRPROJ_SGR_BUF_OFFSET + SGRPROJ_SGR_BUF_ELTS) * sizeof(int32_t))
 
 #define SGRPROJ_EXTBUF_SIZE (0)
 #define SGRPROJ_PARAMS_BITS 4
@@ -387,9 +403,9 @@ void av1_loop_restoration_filter_unit_at(
  *                                \c data8, \c dst8 should point at the top-left
  *                                corner of the frame
  * \param[in]       dst_stride    Stride of \c dst8
- * \param[in]       tmpbuf        Scratch buffer used by the sgrproj filter
- *                                which should be at least SGRPROJ_TMPBUF_SIZE
- *                                big.
+ * \param[in]       tmpbuf        Scratch buffer used by the sgrproj filter,
+ *                                aligned to SGRPROJ_SGR_BUF_ALIGN bytes and at
+ *                                least SGRPROJ_TMPBUF_SIZE bytes big.
  * \param[in]       optimized_lr  Whether to use fast optimized Loop Restoration
  * \param[in,out]   error_info    Error info for reporting errors
  *

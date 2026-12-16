@@ -11,6 +11,8 @@
 
 #include <arm_neon.h>
 #include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "config/aom_config.h"
@@ -19,7 +21,6 @@
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/txfm_common.h"
 #include "aom_dsp/arm/mem_neon.h"
-#include "aom_mem/aom_mem.h"
 #include "aom_ports/mem.h"
 #include "av1/common/av1_common_int.h"
 #include "av1/common/common.h"
@@ -1287,27 +1288,35 @@ static void final_filter_internal(const uint16_t *A, const int32_t *B,
   } while (r != height);
 }
 
-static inline int restoration_fast_internal(uint16_t *dgd16, int width,
-                                            int height, int dgd_stride,
-                                            int32_t *dst, int dst_stride,
-                                            int bit_depth, int sgr_params_idx,
-                                            int radius_idx) {
+// Scratch layout within SGRPROJ_SGR_BUF_ELTS (N = RESTORATION_PROC_UNIT_PELS):
+// [0, 3 * N) int32_t for restoration_*_internal(), followed by uint16_t
+// dgd16_[N].
+#define SGR_NEON_INTERNAL_BUF_ELTS (3 * RESTORATION_PROC_UNIT_PELS)
+static_assert(SGR_NEON_INTERNAL_BUF_ELTS * sizeof(int32_t) +
+                      RESTORATION_PROC_UNIT_PELS * sizeof(uint16_t) <=
+                  SGRPROJ_SGR_BUF_ELTS * sizeof(int32_t),
+              "SGR scratch buffer is too small.");
+
+static inline void restoration_fast_internal(uint16_t *dgd16, int width,
+                                             int height, int dgd_stride,
+                                             int32_t *dst, int dst_stride,
+                                             int bit_depth, int sgr_params_idx,
+                                             int radius_idx, int32_t *buf) {
   const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
   const int r = params->r[radius_idx];
   const int width_ext = width + 2 * SGRPROJ_BORDER_HORZ;
   const int height_ext = height + 2 * SGRPROJ_BORDER_VERT;
   const int buf_stride = ((width_ext + 3) & ~3) + 16;
 
-  const size_t buf_size = 3 * sizeof(int32_t) * RESTORATION_PROC_UNIT_PELS;
-  int32_t *buf = aom_memalign(8, buf_size);
-  if (!buf) return -1;
+  static_assert(2 * RESTORATION_PROC_UNIT_PELS * sizeof(int32_t) +
+                        RESTORATION_PROC_UNIT_PELS * sizeof(uint16_t) <=
+                    SGR_NEON_INTERNAL_BUF_ELTS * sizeof(int32_t),
+                "Scratch buffer is too small. Resize the buffer.");
+  assert(buf != NULL);
 
   int32_t *square_sum_buf = buf;
   int32_t *sum_buf = square_sum_buf + RESTORATION_PROC_UNIT_PELS;
   uint16_t *tmp16_buf = (uint16_t *)(sum_buf + RESTORATION_PROC_UNIT_PELS);
-  assert((char *)(sum_buf + RESTORATION_PROC_UNIT_PELS) <=
-             (char *)buf + buf_size &&
-         "Allocated buffer is too small. Resize the buffer.");
 
   assert(r <= MAX_RADIUS && "Need MAX_RADIUS >= r");
   assert(r <= SGRPROJ_BORDER_VERT - 1 && r <= SGRPROJ_BORDER_HORZ - 1 &&
@@ -1353,32 +1362,29 @@ static inline int restoration_fast_internal(uint16_t *dgd16, int width,
 #endif
   final_filter_fast_internal(tmp16_buf, sum_buf, buf_stride, (int16_t *)dgd16,
                              dgd_stride, dst, dst_stride, width, height);
-  aom_free(buf);
-  return 0;
 }
 
-static inline int restoration_internal(uint16_t *dgd16, int width, int height,
-                                       int dgd_stride, int32_t *dst,
-                                       int dst_stride, int bit_depth,
-                                       int sgr_params_idx, int radius_idx) {
+static inline void restoration_internal(uint16_t *dgd16, int width, int height,
+                                        int dgd_stride, int32_t *dst,
+                                        int dst_stride, int bit_depth,
+                                        int sgr_params_idx, int radius_idx,
+                                        int32_t *buf) {
   const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
   const int r = params->r[radius_idx];
   const int width_ext = width + 2 * SGRPROJ_BORDER_HORZ;
   const int height_ext = height + 2 * SGRPROJ_BORDER_VERT;
   const int buf_stride = ((width_ext + 3) & ~3) + 16;
 
-  const size_t buf_size = 3 * sizeof(int32_t) * RESTORATION_PROC_UNIT_PELS;
-  int32_t *buf = aom_memalign(8, buf_size);
-  if (!buf) return -1;
+  static_assert(2 * RESTORATION_PROC_UNIT_PELS * sizeof(int32_t) +
+                        2 * RESTORATION_PROC_UNIT_PELS * sizeof(uint16_t) <=
+                    SGR_NEON_INTERNAL_BUF_ELTS * sizeof(int32_t),
+                "Scratch buffer is too small. Resize the buffer.");
+  assert(buf != NULL);
 
   int32_t *square_sum_buf = buf;
   int32_t *B = square_sum_buf + RESTORATION_PROC_UNIT_PELS;
   uint16_t *A16 = (uint16_t *)(B + RESTORATION_PROC_UNIT_PELS);
   uint16_t *sum_buf = A16 + RESTORATION_PROC_UNIT_PELS;
-
-  assert((char *)(sum_buf + RESTORATION_PROC_UNIT_PELS) <=
-             (char *)buf + buf_size &&
-         "Allocated buffer is too small. Resize the buffer.");
 
   assert(r <= MAX_RADIUS && "Need MAX_RADIUS >= r");
   assert(r <= SGRPROJ_BORDER_VERT - 1 && r <= SGRPROJ_BORDER_HORZ - 1 &&
@@ -1423,8 +1429,6 @@ static inline int restoration_internal(uint16_t *dgd16, int width, int height,
 #endif
   final_filter_internal(A16, B, buf_stride, (int16_t *)dgd16, dgd_stride, dst,
                         dst_stride, width, height);
-  aom_free(buf);
-  return 0;
 }
 
 static inline void src_convert_u8_to_u16(const uint8_t *src,
@@ -1530,11 +1534,14 @@ static inline void src_convert_hbd_copy(const uint16_t *src, int src_stride,
 int av1_selfguided_restoration_neon(const uint8_t *dat8, int width, int height,
                                     int stride, int32_t *flt0, int32_t *flt1,
                                     int flt_stride, int sgr_params_idx,
-                                    int bit_depth, int highbd) {
+                                    int bit_depth, int highbd,
+                                    int32_t *sgr_buf) {
   const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
   assert(!(params->r[0] == 0 && params->r[1] == 0));
+  assert(sgr_buf != NULL);
+  assert(((uintptr_t)sgr_buf & (SGRPROJ_SGR_BUF_ALIGN - 1)) == 0);
 
-  uint16_t dgd16_[RESTORATION_PROC_UNIT_PELS];
+  uint16_t *dgd16_ = (uint16_t *)(sgr_buf + SGR_NEON_INTERNAL_BUF_ELTS);
   const int dgd16_stride = width + 2 * SGRPROJ_BORDER_HORZ;
   uint16_t *dgd16 =
       dgd16_ + dgd16_stride * SGRPROJ_BORDER_VERT + SGRPROJ_BORDER_HORZ;
@@ -1566,15 +1573,13 @@ int av1_selfguided_restoration_neon(const uint8_t *dat8, int width, int height,
 #endif
 
   if (params->r[0] > 0) {
-    int ret =
-        restoration_fast_internal(dgd16, width, height, dgd16_stride, flt0,
-                                  flt_stride, bit_depth, sgr_params_idx, 0);
-    if (ret != 0) return ret;
+    restoration_fast_internal(dgd16, width, height, dgd16_stride, flt0,
+                              flt_stride, bit_depth, sgr_params_idx, 0,
+                              sgr_buf);
   }
   if (params->r[1] > 0) {
-    int ret = restoration_internal(dgd16, width, height, dgd16_stride, flt1,
-                                   flt_stride, bit_depth, sgr_params_idx, 1);
-    if (ret != 0) return ret;
+    restoration_internal(dgd16, width, height, dgd16_stride, flt1, flt_stride,
+                         bit_depth, sgr_params_idx, 1, sgr_buf);
   }
   return 0;
 }
@@ -1584,10 +1589,13 @@ int av1_apply_selfguided_restoration_neon(const uint8_t *dat8, int width,
                                           const int *xqd, uint8_t *dst8,
                                           int dst_stride, int32_t *tmpbuf,
                                           int bit_depth, int highbd) {
+  assert(tmpbuf != NULL);
   int32_t *flt0 = tmpbuf;
   int32_t *flt1 = flt0 + RESTORATION_UNITPELS_MAX;
+  int32_t *sgr_buf = tmpbuf + SGRPROJ_SGR_BUF_OFFSET;
   assert(width * height <= RESTORATION_UNITPELS_MAX);
-  uint16_t dgd16_[RESTORATION_PROC_UNIT_PELS];
+  assert(((uintptr_t)sgr_buf & (SGRPROJ_SGR_BUF_ALIGN - 1)) == 0);
+  uint16_t *dgd16_ = (uint16_t *)(sgr_buf + SGR_NEON_INTERNAL_BUF_ELTS);
   const int dgd16_stride = width + 2 * SGRPROJ_BORDER_HORZ;
   uint16_t *dgd16 =
       dgd16_ + dgd16_stride * SGRPROJ_BORDER_VERT + SGRPROJ_BORDER_HORZ;
@@ -1622,14 +1630,12 @@ int av1_apply_selfguided_restoration_neon(const uint8_t *dat8, int width,
       dgd16_stride, width_ext, height_ext);
 #endif
   if (params->r[0] > 0) {
-    int ret = restoration_fast_internal(dgd16, width, height, dgd16_stride,
-                                        flt0, width, bit_depth, eps, 0);
-    if (ret != 0) return ret;
+    restoration_fast_internal(dgd16, width, height, dgd16_stride, flt0, width,
+                              bit_depth, eps, 0, sgr_buf);
   }
   if (params->r[1] > 0) {
-    int ret = restoration_internal(dgd16, width, height, dgd16_stride, flt1,
-                                   width, bit_depth, eps, 1);
-    if (ret != 0) return ret;
+    restoration_internal(dgd16, width, height, dgd16_stride, flt1, width,
+                         bit_depth, eps, 1, sgr_buf);
   }
 
   av1_decode_xq(xqd, xq, params);

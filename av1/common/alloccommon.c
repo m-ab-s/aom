@@ -301,7 +301,8 @@ void av1_alloc_restoration_buffers(AV1_COMMON *cm, bool is_sgr_enabled) {
 
   if (cm->rst_tmpbuf == NULL && is_sgr_enabled) {
     CHECK_MEM_ERROR(cm, cm->rst_tmpbuf,
-                    (int32_t *)aom_memalign(16, RESTORATION_TMPBUF_SIZE));
+                    (int32_t *)aom_memalign(SGRPROJ_SGR_BUF_ALIGN,
+                                            RESTORATION_TMPBUF_SIZE));
   }
 
   if (cm->rlbs == NULL) {

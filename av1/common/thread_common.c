@@ -634,7 +634,8 @@ void av1_loop_restoration_alloc(AV1LrSync *lr_sync, AV1_COMMON *cm,
   for (int worker_idx = 0; worker_idx < num_workers; ++worker_idx) {
     if (worker_idx < num_workers - 1) {
       CHECK_MEM_ERROR(cm, lr_sync->lrworkerdata[worker_idx].rst_tmpbuf,
-                      (int32_t *)aom_memalign(16, RESTORATION_TMPBUF_SIZE));
+                      (int32_t *)aom_memalign(SGRPROJ_SGR_BUF_ALIGN,
+                                              RESTORATION_TMPBUF_SIZE));
       CHECK_MEM_ERROR(cm, lr_sync->lrworkerdata[worker_idx].rlbs,
                       aom_malloc(sizeof(RestorationLineBuffers)));
 

@@ -9,7 +9,10 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <immintrin.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
@@ -546,14 +549,16 @@ int av1_selfguided_restoration_avx2(const uint8_t *dgd8, int width, int height,
                                     int dgd_stride, int32_t *flt0,
                                     int32_t *flt1, int flt_stride,
                                     int sgr_params_idx, int bit_depth,
-                                    int highbd) {
+                                    int highbd, int32_t *sgr_buf) {
+  static_assert(4 * ALIGN_POWER_OF_TWO(RESTORATION_PROC_UNIT_PELS, 3) <=
+                    SGRPROJ_SGR_BUF_ELTS,
+                "SGR scratch buffer is too small.");
   // The ALIGN_POWER_OF_TWO macro here ensures that column 1 of Atl, Btl,
   // Ctl and Dtl is 32-byte aligned.
   const int buf_elts = ALIGN_POWER_OF_TWO(RESTORATION_PROC_UNIT_PELS, 3);
-
-  int32_t *buf = aom_memalign(
-      32, 4 * sizeof(*buf) * ALIGN_POWER_OF_TWO(RESTORATION_PROC_UNIT_PELS, 3));
-  if (!buf) return -1;
+  int32_t *buf = sgr_buf;
+  assert(buf != NULL);
+  assert(((uintptr_t)buf & (SGRPROJ_SGR_BUF_ALIGN - 1)) == 0);
 
   const int width_ext = width + 2 * SGRPROJ_BORDER_HORZ;
   const int height_ext = height + 2 * SGRPROJ_BORDER_VERT;
@@ -622,7 +627,6 @@ int av1_selfguided_restoration_avx2(const uint8_t *dgd8, int width, int height,
     final_filter(flt1, flt_stride, A, B, buf_stride, dgd8, dgd_stride, width,
                  height, highbd);
   }
-  aom_free(buf);
   return 0;
 }
 
@@ -631,11 +635,14 @@ int av1_apply_selfguided_restoration_avx2(const uint8_t *dat8, int width,
                                           const int *xqd, uint8_t *dst8,
                                           int dst_stride, int32_t *tmpbuf,
                                           int bit_depth, int highbd) {
+  assert(tmpbuf != NULL);
   int32_t *flt0 = tmpbuf;
   int32_t *flt1 = flt0 + RESTORATION_UNITPELS_MAX;
+  int32_t *sgr_buf = tmpbuf + SGRPROJ_SGR_BUF_OFFSET;
   assert(width * height <= RESTORATION_UNITPELS_MAX);
-  const int ret = av1_selfguided_restoration_avx2(
-      dat8, width, height, stride, flt0, flt1, width, eps, bit_depth, highbd);
+  const int ret =
+      av1_selfguided_restoration_avx2(dat8, width, height, stride, flt0, flt1,
+                                      width, eps, bit_depth, highbd, sgr_buf);
   if (ret != 0) return ret;
   const sgr_params_type *const params = &av1_sgr_params[eps];
   int xq[2];

@@ -751,12 +751,15 @@ if ((aom_config("CONFIG_REALTIME_ONLY") ne "yes") || (aom_config("CONFIG_AV1_DEC
 
 # LOOP_RESTORATION functions
 if ((aom_config("CONFIG_REALTIME_ONLY") ne "yes") || (aom_config("CONFIG_AV1_DECODER") eq "yes")) {
+  # tmpbuf is SGRPROJ_TMPBUF_SIZE bytes aligned to SGRPROJ_SGR_BUF_ALIGN.
   add_proto qw/int av1_apply_selfguided_restoration/, "const uint8_t *dat, int width, int height, int stride, int eps, const int *xqd, uint8_t *dst, int dst_stride, int32_t *tmpbuf, int bit_depth, int highbd";
   specialize qw/av1_apply_selfguided_restoration sse4_1 avx2 neon/;
 
+  # sgr_buf is a disjoint SGRPROJ_SGR_BUF_ELTS-element scratch slice aligned to
+  # SGRPROJ_SGR_BUF_ALIGN bytes (e.g. rst_tmpbuf + SGRPROJ_SGR_BUF_OFFSET).
   add_proto qw/int av1_selfguided_restoration/, "const uint8_t *dgd8, int width, int height,
                                   int dgd_stride, int32_t *flt0, int32_t *flt1, int flt_stride,
-                                  int sgr_params_idx, int bit_depth, int highbd";
+                                  int sgr_params_idx, int bit_depth, int highbd, int32_t *sgr_buf";
   specialize qw/av1_selfguided_restoration sse4_1 avx2 neon/;
 
   if (aom_config("CONFIG_HIGHWAY") eq "yes") {

@@ -1025,6 +1025,7 @@ static inline void apply_sgr(int sgr_params_idx, const uint8_t *dat8, int width,
                              int height, int dat_stride, int use_highbd,
                              int bit_depth, int pu_width, int pu_height,
                              int32_t *flt0, int32_t *flt1, int flt_stride,
+                             int32_t *sgr_buf,
                              struct aom_internal_error_info *error_info) {
   for (int i = 0; i < height; i += pu_height) {
     const int h = AOMMIN(pu_height, height - i);
@@ -1035,9 +1036,10 @@ static inline void apply_sgr(int sgr_params_idx, const uint8_t *dat8, int width,
     // Iterate over the stripe in blocks of width pu_width
     for (int j = 0; j < width; j += pu_width) {
       const int w = AOMMIN(pu_width, width - j);
-      if (av1_selfguided_restoration(
-              dat8_row + j, w, h, dat_stride, flt0_row + j, flt1_row + j,
-              flt_stride, sgr_params_idx, bit_depth, use_highbd) != 0) {
+      if (av1_selfguided_restoration(dat8_row + j, w, h, dat_stride,
+                                     flt0_row + j, flt1_row + j, flt_stride,
+                                     sgr_params_idx, bit_depth, use_highbd,
+                                     sgr_buf) != 0) {
         aom_internal_error(
             error_info, AOM_CODEC_MEM_ERROR,
             "Error allocating buffer in av1_selfguided_restoration");
@@ -1051,11 +1053,11 @@ static inline void compute_sgrproj_err(
     const int dat_stride, const uint8_t *src8, const int src_stride,
     const int use_highbitdepth, const int bit_depth, const int pu_width,
     const int pu_height, const int ep, int32_t *flt0, int32_t *flt1,
-    const int flt_stride, int *exqd, int64_t *err,
+    const int flt_stride, int32_t *sgr_buf, int *exqd, int64_t *err,
     struct aom_internal_error_info *error_info) {
   int exq[2];
   apply_sgr(ep, dat8, width, height, dat_stride, use_highbitdepth, bit_depth,
-            pu_width, pu_height, flt0, flt1, flt_stride, error_info);
+            pu_width, pu_height, flt0, flt1, flt_stride, sgr_buf, error_info);
   const sgr_params_type *const params = &av1_sgr_params[ep];
   get_proj_subspace(src8, width, height, src_stride, dat8, dat_stride,
                     use_highbitdepth, flt0, flt_stride, flt1, flt_stride, exq,
@@ -1083,12 +1085,15 @@ static SgrprojInfo search_selfguided_restoration(
     const uint8_t *src8, int src_stride, int use_highbitdepth, int bit_depth,
     int pu_width, int pu_height, int32_t *rstbuf, int enable_sgr_ep_pruning,
     struct aom_internal_error_info *error_info) {
+  assert(rstbuf != NULL);
   int32_t *flt0 = rstbuf;
   int32_t *flt1 = flt0 + RESTORATION_UNITPELS_MAX;
+  int32_t *sgr_buf = rstbuf + SGRPROJ_SGR_BUF_OFFSET;
   int ep, idx, bestep = 0;
   int64_t besterr = -1;
   int exqd[2], bestxqd[2] = { 0, 0 };
   int flt_stride = ((width + 7) & ~7) + 8;
+  assert(height * flt_stride <= RESTORATION_UNITPELS_MAX);
   assert(pu_width == (RESTORATION_PROC_UNIT_SIZE >> 1) ||
          pu_width == RESTORATION_PROC_UNIT_SIZE);
   assert(pu_height == (RESTORATION_PROC_UNIT_SIZE >> 1) ||
@@ -1098,7 +1103,8 @@ static SgrprojInfo search_selfguided_restoration(
       int64_t err;
       compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
                           use_highbitdepth, bit_depth, pu_width, pu_height, ep,
-                          flt0, flt1, flt_stride, exqd, &err, error_info);
+                          flt0, flt1, flt_stride, sgr_buf, exqd, &err,
+                          error_info);
       get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
     }
   } else {
@@ -1108,7 +1114,8 @@ static SgrprojInfo search_selfguided_restoration(
       int64_t err;
       compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
                           use_highbitdepth, bit_depth, pu_width, pu_height, ep,
-                          flt0, flt1, flt_stride, exqd, &err, error_info);
+                          flt0, flt1, flt_stride, sgr_buf, exqd, &err,
+                          error_info);
       get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
     }
     if (enable_sgr_ep_pruning < 2) {
@@ -1120,7 +1127,8 @@ static SgrprojInfo search_selfguided_restoration(
         int64_t err;
         compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
                             use_highbitdepth, bit_depth, pu_width, pu_height,
-                            ep, flt0, flt1, flt_stride, exqd, &err, error_info);
+                            ep, flt0, flt1, flt_stride, sgr_buf, exqd, &err,
+                            error_info);
         get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
       }
       // evaluate last two group
@@ -1129,7 +1137,8 @@ static SgrprojInfo search_selfguided_restoration(
         int64_t err;
         compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
                             use_highbitdepth, bit_depth, pu_width, pu_height,
-                            ep, flt0, flt1, flt_stride, exqd, &err, error_info);
+                            ep, flt0, flt1, flt_stride, sgr_buf, exqd, &err,
+                            error_info);
         get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
       }
     }
@@ -2623,8 +2632,9 @@ static int pickrst_collect_jobs(const AV1_COMMON *cm, int plane_start,
   return num_jobs;
 }
 
-static inline size_t align_size_32(size_t size) {
-  return (size + 31) & ~(size_t)31;
+static inline size_t align_size(size_t size, size_t alignment) {
+  assert(alignment > 0 && (alignment & (alignment - 1)) == 0);
+  return (size + alignment - 1) & ~(alignment - 1);
 }
 
 static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
@@ -2657,18 +2667,18 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
   }
 
   const size_t worker_data_bytes =
-      align_size_32((size_t)num_workers * sizeof(PickRstWorkerData));
+      align_size((size_t)num_workers * sizeof(PickRstWorkerData), 32);
   const size_t jobs_bytes =
-      align_size_32((size_t)max_jobs * sizeof(PickRstJob));
-  const size_t sgr_idx_bytes = align_size_32((size_t)max_jobs * sizeof(int));
+      align_size((size_t)max_jobs * sizeof(PickRstJob), 32);
+  const size_t sgr_idx_bytes = align_size((size_t)max_jobs * sizeof(int), 32);
   const size_t one_buf_bytes =
-      align_size_32((size_t)PICKRST_MT_BUF_PELS << highbd);
+      align_size((size_t)PICKRST_MT_BUF_PELS << highbd, 32);
   const size_t all_dgd_bytes = (size_t)num_workers * one_buf_bytes;
   const size_t all_dst_bytes = (size_t)num_workers * one_buf_bytes;
   const size_t dgd_avg_stride_elems =
       (size_t)6 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
   const size_t one_avg_bytes =
-      align_size_32(sizeof(int16_t) * dgd_avg_stride_elems);
+      align_size(sizeof(int16_t) * dgd_avg_stride_elems, 32);
   const size_t extra_avg_bytes =
       allocate_avg_bufs ? (size_t)(num_workers - 1) * one_avg_bytes : 0;
 
@@ -2686,27 +2696,34 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
       }
     }
   }
+  static_assert((SGRPROJ_SGR_BUF_ALIGN & 31) == 0,
+                "SGRPROJ_SGR_BUF_ALIGN must be a multiple of 32 bytes.");
   const size_t one_tmpbuf_bytes =
-      align_size_32((size_t)RESTORATION_TMPBUF_SIZE);
+      align_size((size_t)RESTORATION_TMPBUF_SIZE, SGRPROJ_SGR_BUF_ALIGN);
   const size_t extra_tmpbuf_bytes =
       (size_t)num_missing_tmpbufs * one_tmpbuf_bytes;
 
-  const size_t total_bytes = worker_data_bytes + jobs_bytes + sgr_idx_bytes +
-                             all_dgd_bytes + all_dst_bytes + extra_avg_bytes +
-                             extra_tmpbuf_bytes;
+  const size_t total_bytes = extra_tmpbuf_bytes + worker_data_bytes +
+                             jobs_bytes + sgr_idx_bytes + all_dgd_bytes +
+                             all_dst_bytes + extra_avg_bytes;
 
   if (cpi->pick_lr_ctxt.mt_buf == NULL ||
       cpi->pick_lr_ctxt.mt_buf_size < total_bytes) {
     aom_free(cpi->pick_lr_ctxt.mt_buf);
     cpi->pick_lr_ctxt.mt_buf = NULL;
     cpi->pick_lr_ctxt.mt_buf_size = 0;
-    CHECK_MEM_ERROR(cm, cpi->pick_lr_ctxt.mt_buf,
-                    (uint8_t *)aom_memalign(32, total_bytes));
+    CHECK_MEM_ERROR(
+        cm, cpi->pick_lr_ctxt.mt_buf,
+        (uint8_t *)aom_memalign(SGRPROJ_SGR_BUF_ALIGN, total_bytes));
     cpi->pick_lr_ctxt.mt_buf_size = total_bytes;
     memset(cpi->pick_lr_ctxt.mt_buf, 0, total_bytes);
   }
 
   uint8_t *ptr = cpi->pick_lr_ctxt.mt_buf;
+  // Place tmpbufs first so they inherit mt_buf's SGRPROJ_SGR_BUF_ALIGN
+  // alignment; the remaining regions only need 32-byte alignment.
+  uint8_t *tmpbuf_ptr = ptr;
+  ptr += extra_tmpbuf_bytes;
   PickRstWorkerData *const worker_data = (PickRstWorkerData *)ptr;
   ptr += worker_data_bytes;
   PickRstJob *const jobs = (PickRstJob *)ptr;
@@ -2718,8 +2735,6 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
   uint8_t *const dst_buf_pool = ptr;
   ptr += all_dst_bytes;
   uint8_t *const avg_buf_pool = ptr;
-  ptr += extra_avg_bytes;
-  uint8_t *tmpbuf_ptr = ptr;
 
   PickRstMtSync sync;
   sync.cm = cm;

@@ -81,8 +81,8 @@ struct SelfguidedTestBuffers {
       memset(output2_buf.get(), 0, out_count * sizeof(Pixel));
       output2 = output2_buf.get() + out_stride * kBorder + kBorder;
     }
-    tmpbuf.reset(
-        static_cast<int32_t *>(aom_memalign(32, RESTORATION_TMPBUF_SIZE)));
+    tmpbuf.reset(static_cast<int32_t *>(
+        aom_memalign(SGRPROJ_SGR_BUF_ALIGN, RESTORATION_TMPBUF_SIZE)));
     if (!tmpbuf) return false;
 
     memset(input_buf.get(), 0, in_count * sizeof(Pixel));
@@ -106,10 +106,15 @@ void VerifySelfguidedTiles(SgrFunc tst_fun, SelfguidedTestBuffers<Pixel> *bufs,
       Pixel *input_p = bufs->input + k * bufs->stride + j;
       Pixel *output_p = bufs->output + k * bufs->out_stride + j;
       Pixel *output2_p = bufs->output2 + k * bufs->out_stride + j;
+      // Poison the reused tmpbuf with alternating bit patterns to catch reads
+      // of unwritten scratch (both positive and negative signed values).
+      const bool flip = ((k / pu_height + j / pu_width) & 1) != 0;
+      memset(bufs->tmpbuf.get(), flip ? 0xA5 : 0x5A, RESTORATION_TMPBUF_SIZE);
       ASSERT_EQ(tst_fun(ToSgrBytePtr(input_p), w, h, bufs->stride, eps, xqd,
                         ToSgrBytePtr(output_p), bufs->out_stride,
                         bufs->tmpbuf.get(), bit_depth, highbd),
                 0);
+      memset(bufs->tmpbuf.get(), flip ? 0x5A : 0xA5, RESTORATION_TMPBUF_SIZE);
       ASSERT_EQ(av1_apply_selfguided_restoration_c(
                     ToSgrBytePtr(input_p), w, h, bufs->stride, eps, xqd,
                     ToSgrBytePtr(output2_p), bufs->out_stride,

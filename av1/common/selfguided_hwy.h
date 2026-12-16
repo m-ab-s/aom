@@ -12,6 +12,10 @@
 #ifndef AV1_COMMON_SELFGUIDED_HWY_H_
 #define AV1_COMMON_SELFGUIDED_HWY_H_
 
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+
 #include "av1/common/restoration.h"
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
@@ -111,8 +115,8 @@ HWY_ATTR HWY_INLINE hn::VFromD<D> Scan32(D int32_tag, hn::VFromD<D> x) {
 // squares. The images are offset by one pixel, so will have width and height
 // equal to width + 1, height + 1 and the first row and column will be zero.
 //
-// A+1 and B+1 should be aligned to 32 bytes. buf_stride should be a multiple
-// of 8.
+// A+1 and B+1 should be vector aligned. buf_stride should be a multiple of
+// hn::MaxLanes(int32_tag).
 template <typename T, typename D>
 HWY_ATTR HWY_INLINE void IntegralImages(D int32_tag, const T *HWY_RESTRICT src,
                                         int src_stride, int width, int height,
@@ -121,9 +125,11 @@ HWY_ATTR HWY_INLINE void IntegralImages(D int32_tag, const T *HWY_RESTRICT src,
                                         int buf_stride) {
   constexpr hn::Rebind<T, D> uint_tag;
   constexpr hn::Repartition<int16_t, D> int16_tag;
-  // Write out the zero top row
-  hwy::ZeroBytes(A, 4 * (width + 8));
-  hwy::ZeroBytes(B, 4 * (width + 8));
+  // Write out the zero top row covering the final full vector load.
+  const size_t top_row_bytes =
+      sizeof(*A) * (static_cast<size_t>(width) + hn::MaxLanes(int32_tag));
+  hwy::ZeroBytes(A, top_row_bytes);
+  hwy::ZeroBytes(B, top_row_bytes);
 
   for (int i = 0; i < height; ++i) {
     // Zero the left column.
@@ -515,19 +521,21 @@ HWY_ATTR HWY_INLINE void FinalFilterFast(
 HWY_ATTR HWY_INLINE int SelfGuidedRestoration(
     const uint8_t *dgd8, int width, int height, int dgd_stride,
     int32_t *HWY_RESTRICT flt0, int32_t *HWY_RESTRICT flt1, int flt_stride,
-    int sgr_params_idx, int bit_depth, int highbd) {
+    int sgr_params_idx, int bit_depth, int highbd, int32_t *HWY_RESTRICT buf) {
   constexpr hn::ScalableTag<int32_t> int32_tag;
   constexpr int kAlignment32Log2 = hwy::CeilLog2(hn::MaxLanes(int32_tag));
+  // Assumes <= 512-bit vectors (matching SGRPROJ_SGR_BUF_ALIGN = 64 bytes).
+  static_assert(kAlignment32Log2 <= SGRPROJ_SGR_BUF_ALIGN_LOG2,
+                "SGRPROJ_SGR_BUF_ALIGN_LOG2 must cover vector alignment");
   // The ALIGN_POWER_OF_TWO macro here ensures that column 1 of Atl, Btl, Ctl
   // and Dtl is vector aligned.
-  const int buf_elts =
+  constexpr int buf_elts =
       ALIGN_POWER_OF_TWO(RESTORATION_PROC_UNIT_PELS, kAlignment32Log2);
-
-  int32_t *buf = reinterpret_cast<int32_t *>(
-      aom_memalign(4 << kAlignment32Log2, 4 * sizeof(*buf) * buf_elts));
-  if (!buf) {
-    return -1;
-  }
+  static_assert(4 * buf_elts <= SGRPROJ_SGR_BUF_ELTS,
+                "SGRPROJ_SGR_BUF_ELTS is too small for vector-aligned scratch");
+  assert(buf != nullptr && buf != flt0 && buf != flt1);
+  assert((reinterpret_cast<std::uintptr_t>(buf) &
+          (SGRPROJ_SGR_BUF_ALIGN - 1)) == 0);
 
   const int width_ext = width + 2 * SGRPROJ_BORDER_HORZ;
   const int height_ext = height + 2 * SGRPROJ_BORDER_VERT;
@@ -598,7 +606,6 @@ HWY_ATTR HWY_INLINE int SelfGuidedRestoration(
     FinalFilter(int32_tag, flt1, flt_stride, A, B, buf_stride, dgd8, dgd_stride,
                 width, height, highbd);
   }
-  aom_free(buf);
   return 0;
 }
 
@@ -608,18 +615,23 @@ HWY_ATTR HWY_INLINE int ApplySelfGuidedRestoration(
     int dst_stride, int32_t *HWY_RESTRICT tmpbuf, int bit_depth, int highbd) {
   constexpr hn::CappedTag<int32_t, 16> int32_tag;
   constexpr size_t kBatchSize = hn::MaxLanes(int32_tag) * 2;
+  assert(tmpbuf != nullptr);
   int32_t *flt0 = tmpbuf;
   int32_t *flt1 = flt0 + RESTORATION_UNITPELS_MAX;
+  int32_t *sgr_buf = tmpbuf + SGRPROJ_SGR_BUF_OFFSET;
   assert(width * height <= RESTORATION_UNITPELS_MAX);
 #if HWY_TARGET == HWY_SSE4
-  const int ret = av1_selfguided_restoration_sse4_1(
-      dat8, width, height, stride, flt0, flt1, width, eps, bit_depth, highbd);
+  const int ret =
+      av1_selfguided_restoration_sse4_1(dat8, width, height, stride, flt0, flt1,
+                                        width, eps, bit_depth, highbd, sgr_buf);
 #elif HWY_TARGET == HWY_AVX2
-  const int ret = av1_selfguided_restoration_avx2(
-      dat8, width, height, stride, flt0, flt1, width, eps, bit_depth, highbd);
+  const int ret =
+      av1_selfguided_restoration_avx2(dat8, width, height, stride, flt0, flt1,
+                                      width, eps, bit_depth, highbd, sgr_buf);
 #elif HWY_TARGET <= HWY_AVX3
-  const int ret = av1_selfguided_restoration_avx512(
-      dat8, width, height, stride, flt0, flt1, width, eps, bit_depth, highbd);
+  const int ret =
+      av1_selfguided_restoration_avx512(dat8, width, height, stride, flt0, flt1,
+                                        width, eps, bit_depth, highbd, sgr_buf);
 #else
 #error "HWY_TARGET is not supported."
   const int ret = -1;
@@ -724,14 +736,14 @@ HWY_AFTER_NAMESPACE();
   extern "C" int av1_selfguided_restoration_##suffix(                    \
       const uint8_t *dgd8, int width, int height, int dgd_stride,        \
       int32_t *flt0, int32_t *flt1, int flt_stride, int sgr_params_idx,  \
-      int bit_depth, int highbd);                                        \
+      int bit_depth, int highbd, int32_t *sgr_buf);                      \
   HWY_ATTR HWY_NOINLINE int av1_selfguided_restoration_##suffix(         \
       const uint8_t *dgd8, int width, int height, int dgd_stride,        \
       int32_t *flt0, int32_t *flt1, int flt_stride, int sgr_params_idx,  \
-      int bit_depth, int highbd) {                                       \
+      int bit_depth, int highbd, int32_t *sgr_buf) {                     \
     return HWY_NAMESPACE::SelfGuidedRestoration(                         \
         dgd8, width, height, dgd_stride, flt0, flt1, flt_stride,         \
-        sgr_params_idx, bit_depth, highbd);                              \
+        sgr_params_idx, bit_depth, highbd, sgr_buf);                     \
   }                                                                      \
   extern "C" int av1_apply_selfguided_restoration_##suffix(              \
       const uint8_t *dat8, int width, int height, int stride, int eps,   \

@@ -10,8 +10,10 @@
  *
  */
 
+#include <assert.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "config/aom_config.h"
 #include "config/aom_scale_rtcd.h"
@@ -721,7 +723,8 @@ static void calculate_intermediate_result(int32_t *dgd, int width, int height,
 
 static void selfguided_restoration_fast_internal(
     int32_t *dgd, int width, int height, int dgd_stride, int32_t *dst,
-    int dst_stride, int bit_depth, int sgr_params_idx, int radius_idx) {
+    int dst_stride, int bit_depth, int sgr_params_idx, int radius_idx,
+    int32_t *tmpbuf) {
   const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
   const int r = params->r[radius_idx];
   const int width_ext = width + 2 * SGRPROJ_BORDER_HORZ;
@@ -730,10 +733,8 @@ static void selfguided_restoration_fast_internal(
   // We also align the stride to a multiple of 16 bytes, for consistency
   // with the SIMD version of this function.
   int buf_stride = ((width_ext + 3) & ~3) + 16;
-  int32_t A_[RESTORATION_PROC_UNIT_PELS];
-  int32_t B_[RESTORATION_PROC_UNIT_PELS];
-  int32_t *A = A_;
-  int32_t *B = B_;
+  int32_t *A = tmpbuf;
+  int32_t *B = tmpbuf + RESTORATION_PROC_UNIT_PELS;
   int i, j;
   calculate_intermediate_result(dgd, width, height, dgd_stride, bit_depth,
                                 sgr_params_idx, radius_idx, 1, A, B);
@@ -781,18 +782,16 @@ static void selfguided_restoration_fast_internal(
 static void selfguided_restoration_internal(int32_t *dgd, int width, int height,
                                             int dgd_stride, int32_t *dst,
                                             int dst_stride, int bit_depth,
-                                            int sgr_params_idx,
-                                            int radius_idx) {
+                                            int sgr_params_idx, int radius_idx,
+                                            int32_t *tmpbuf) {
   const int width_ext = width + 2 * SGRPROJ_BORDER_HORZ;
   // Adjusting the stride of A and B here appears to avoid bad cache effects,
   // leading to a significant speed improvement.
   // We also align the stride to a multiple of 16 bytes, for consistency
   // with the SIMD version of this function.
   int buf_stride = ((width_ext + 3) & ~3) + 16;
-  int32_t A_[RESTORATION_PROC_UNIT_PELS];
-  int32_t B_[RESTORATION_PROC_UNIT_PELS];
-  int32_t *A = A_;
-  int32_t *B = B_;
+  int32_t *A = tmpbuf;
+  int32_t *B = tmpbuf + RESTORATION_PROC_UNIT_PELS;
   int i, j;
   calculate_intermediate_result(dgd, width, height, dgd_stride, bit_depth,
                                 sgr_params_idx, radius_idx, 0, A, B);
@@ -827,8 +826,13 @@ static void selfguided_restoration_internal(int32_t *dgd, int width, int height,
 int av1_selfguided_restoration_c(const uint8_t *dgd8, int width, int height,
                                  int dgd_stride, int32_t *flt0, int32_t *flt1,
                                  int flt_stride, int sgr_params_idx,
-                                 int bit_depth, int highbd) {
-  int32_t dgd32_[RESTORATION_PROC_UNIT_PELS];
+                                 int bit_depth, int highbd, int32_t *sgr_buf) {
+  static_assert(3 * RESTORATION_PROC_UNIT_PELS <= SGRPROJ_SGR_BUF_ELTS,
+                "SGR scratch buffer is too small.");
+  assert(sgr_buf != NULL);
+  assert(((uintptr_t)sgr_buf & (SGRPROJ_SGR_BUF_ALIGN - 1)) == 0);
+  int32_t *dgd32_ = sgr_buf;
+  int32_t *ab_buf = sgr_buf + RESTORATION_PROC_UNIT_PELS;
   const int dgd32_stride = width + 2 * SGRPROJ_BORDER_HORZ;
   int32_t *dgd32 =
       dgd32_ + dgd32_stride * SGRPROJ_BORDER_VERT + SGRPROJ_BORDER_HORZ;
@@ -857,10 +861,11 @@ int av1_selfguided_restoration_c(const uint8_t *dgd8, int width, int height,
   if (params->r[0] > 0)
     selfguided_restoration_fast_internal(dgd32, width, height, dgd32_stride,
                                          flt0, flt_stride, bit_depth,
-                                         sgr_params_idx, 0);
+                                         sgr_params_idx, 0, ab_buf);
   if (params->r[1] > 0)
     selfguided_restoration_internal(dgd32, width, height, dgd32_stride, flt1,
-                                    flt_stride, bit_depth, sgr_params_idx, 1);
+                                    flt_stride, bit_depth, sgr_params_idx, 1,
+                                    ab_buf);
   return 0;
 }
 
@@ -869,12 +874,15 @@ int av1_apply_selfguided_restoration_c(const uint8_t *dat8, int width,
                                        const int *xqd, uint8_t *dst8,
                                        int dst_stride, int32_t *tmpbuf,
                                        int bit_depth, int highbd) {
+  assert(tmpbuf != NULL);
   int32_t *flt0 = tmpbuf;
   int32_t *flt1 = flt0 + RESTORATION_UNITPELS_MAX;
+  int32_t *sgr_buf = tmpbuf + SGRPROJ_SGR_BUF_OFFSET;
   assert(width * height <= RESTORATION_UNITPELS_MAX);
 
-  const int ret = av1_selfguided_restoration_c(
-      dat8, width, height, stride, flt0, flt1, width, eps, bit_depth, highbd);
+  const int ret =
+      av1_selfguided_restoration_c(dat8, width, height, stride, flt0, flt1,
+                                   width, eps, bit_depth, highbd, sgr_buf);
   if (ret != 0) return ret;
   const sgr_params_type *const params = &av1_sgr_params[eps];
   int xq[2];
