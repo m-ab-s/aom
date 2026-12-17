@@ -143,7 +143,7 @@ typedef struct FULLPEL_MOTION_SEARCH_PARAMS {
   aom_sad_multi_d_fn_t sdx3df;
 } FULLPEL_MOTION_SEARCH_PARAMS;
 
-typedef struct {
+typedef struct FULLPEL_MV_STATS {
   int err_cost;
   unsigned int distortion;
   unsigned int sse;
@@ -284,6 +284,15 @@ static inline int av1_is_fullmv_in_range(const FullMvLimits *mv_limits,
          (mv.row >= mv_limits->row_min) && (mv.row <= mv_limits->row_max);
 }
 
+/*!\cond */
+// Scaling shift for entropy MV error cost during variance-based search.
+#define PIXEL_TRANSFORM_ERROR_SCALE 4
+// L1 regularization multipliers used during variance-based full-pixel motion
+// search when mv_cost_type is MV_COST_L1_*.
+#define SSE_LAMBDA_LOWRES 2  // Used by mv_err_cost
+#define SSE_LAMBDA_MIDRES 0  // Used by mv_err_cost
+#define SSE_LAMBDA_HDRES 1   // Used by mv_err_cost
+/*!\endcond */
 // L1 regularization multipliers used during full-pixel SAD motion search when
 // mv_cost_type is MV_COST_L1_*.
 #define SAD_LAMBDA_LOWRES 32

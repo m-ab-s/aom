@@ -232,6 +232,7 @@ if(NOT BUILD_SHARED_LIBS)
               "${AOM_ROOT}/test/fft_test.cc"
               "${AOM_ROOT}/test/firstpass_test.cc"
               "${AOM_ROOT}/test/frame_resize_test.cc"
+              "${AOM_ROOT}/test/fullpel_diamond_test.cc"
               "${AOM_ROOT}/test/fwht4x4_test.cc"
               "${AOM_ROOT}/test/hadamard_test.cc"
               "${AOM_ROOT}/test/horver_correlation_test.cc"

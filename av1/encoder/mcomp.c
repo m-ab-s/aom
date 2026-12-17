@@ -284,14 +284,7 @@ int av1_init_search_range(int size) {
 // TODO(any): Adaptively adjust the regularization strength based on image size
 // and motion activity instead of using hard-coded values. It seems like we
 // roughly half the lambda for each increase in resolution
-// These are multiplier used to perform regularization in motion compensation
-// when x->mv_cost_type is set to MV_COST_L1.
-// LOWRES
-#define SSE_LAMBDA_LOWRES 2  // Used by mv_cost_err_fn
-// MIDRES
-#define SSE_LAMBDA_MIDRES 0  // Used by mv_cost_err_fn
-// HDRES
-#define SSE_LAMBDA_HDRES 1  // Used by mv_cost_err_fn
+// Regularization multipliers live in mcomp.h alongside SAD_LAMBDA_*.
 
 // Returns the rate of encoding the current motion vector based on the
 // joint_cost and comp_cost. joint_costs covers the cost of transmitting
@@ -321,7 +314,6 @@ int av1_mv_bit_cost(const MV *mv, const MV *ref_mv, const int *mvjcost,
 
 // Returns the cost of using the current mv during the motion search. This is
 // used when var is used as the error metric.
-#define PIXEL_TRANSFORM_ERROR_SCALE 4
 static inline int mv_err_cost(const MV *mv, const MV *ref_mv,
                               const int *mvjcost, const int *const mvcost[2],
                               int error_per_bit, MV_COST_TYPE mv_cost_type) {
@@ -1557,12 +1549,11 @@ static inline unsigned int get_start_mvpred_sad_cost(
   return start_mv_sad;
 }
 
-static int full_pixel_diamond(FULLPEL_MV start_mv,
-                              const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
-                              const int step_param, int *cost_list,
-                              FULLPEL_MV *best_mv,
-                              FULLPEL_MV_STATS *best_mv_stats,
-                              FULLPEL_MV *second_best_mv) {
+int av1_full_pixel_diamond_c(FULLPEL_MV start_mv,
+                             const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                             int step_param, FULLPEL_MV *best_mv,
+                             FULLPEL_MV_STATS *best_mv_stats,
+                             FULLPEL_MV *second_best_mv) {
   const search_site_config *cfg = ms_params->search_sites;
   int thissme, n, num00 = 0;
 
@@ -1603,6 +1594,18 @@ static int full_pixel_diamond(FULLPEL_MV start_mv,
       num00 = 0;
     }
   }
+
+  return bestsme;
+}
+
+static int full_pixel_diamond(FULLPEL_MV start_mv,
+                              const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                              const int step_param, int *cost_list,
+                              FULLPEL_MV *best_mv,
+                              FULLPEL_MV_STATS *best_mv_stats,
+                              FULLPEL_MV *second_best_mv) {
+  const int bestsme = av1_full_pixel_diamond(
+      start_mv, ms_params, step_param, best_mv, best_mv_stats, second_best_mv);
 
   // Return cost list.
   if (cost_list) {
