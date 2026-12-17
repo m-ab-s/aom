@@ -16,6 +16,7 @@
 #include "config/aom_dsp_rtcd.h"
 #include "config/av1_rtcd.h"
 #include "aom_dsp/aom_dsp_common.h"
+#include "aom_dsp/intrapred_common.h"
 #include "aom_dsp/x86/intrapred_x86.h"
 #include "aom_dsp/x86/intrapred_utils.h"
 #include "aom_dsp/x86/lpf_common_sse2.h"
@@ -732,16 +733,16 @@ void aom_v_predictor_64x16_avx2(uint8_t *dst, ptrdiff_t stride,
 // Disable loop unrolling on strip loops to avoid code bloat and YMM spills.
 // Note: GCC 15 keeps outer `j` strip loops rolled automatically, whereas
 // `#pragma GCC unroll 1` on outer loops causes GCC 15 to unroll height == 32;
-// keep AOM_PAETH_OUTER_NO_UNROLL Clang-only.
+// keep AOM_INTRAPRED_OUTER_NO_UNROLL Clang-only.
 #if defined(__clang__)
-#define AOM_PAETH_NO_UNROLL _Pragma("clang loop unroll(disable)")
-#define AOM_PAETH_OUTER_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#define AOM_INTRAPRED_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#define AOM_INTRAPRED_OUTER_NO_UNROLL _Pragma("clang loop unroll(disable)")
 #elif defined(__GNUC__) && !defined(__INTEL_COMPILER) && __GNUC__ >= 8
-#define AOM_PAETH_NO_UNROLL _Pragma("GCC unroll 1")
-#define AOM_PAETH_OUTER_NO_UNROLL
+#define AOM_INTRAPRED_NO_UNROLL _Pragma("GCC unroll 1")
+#define AOM_INTRAPRED_OUTER_NO_UNROLL
 #else
-#define AOM_PAETH_NO_UNROLL
-#define AOM_PAETH_OUTER_NO_UNROLL
+#define AOM_INTRAPRED_NO_UNROLL
+#define AOM_INTRAPRED_OUTER_NO_UNROLL
 #endif
 
 // Return 16 16-bit pixels in one row (__m256i) using precomputed differences:
@@ -790,7 +791,7 @@ void aom_paeth_predictor_16x8_avx2(uint8_t *dst, ptrdiff_t stride,
   const __m256i diff_top = _mm256_sub_epi16(top, tl16);
   const __m256i pl = _mm256_abs_epi16(diff_top);
 
-  AOM_PAETH_NO_UNROLL
+  AOM_INTRAPRED_NO_UNROLL
   for (int i = 0; i < 8; ++i) {
     const __m256i l16 = _mm256_shuffle_epi8(l, rep);
     const __m128i row = paeth_16x1_pred_pre(&l16, &top, &tl16, &diff_top, &pl);
@@ -816,12 +817,12 @@ static AOM_FORCE_INLINE void paeth_16col_strip_avx2(uint8_t *dst,
   const __m256i diff_top = _mm256_sub_epi16(top, tl16);
   const __m256i pl = _mm256_abs_epi16(diff_top);
 
-  AOM_PAETH_OUTER_NO_UNROLL
+  AOM_INTRAPRED_OUTER_NO_UNROLL
   for (int j = 0; j < height; j += 16) {
     const __m256i l = get_left_vector(left + j);
     __m256i rep = _mm256_set1_epi16((short)0x8000);
     uint8_t *const row_base = dst + j * stride;
-    AOM_PAETH_NO_UNROLL
+    AOM_INTRAPRED_NO_UNROLL
     for (int i = 0; i < 16; ++i) {
       const __m256i l16 = _mm256_shuffle_epi8(l, rep);
       const __m128i row =
@@ -879,12 +880,12 @@ static AOM_FORCE_INLINE void paeth_32col_strip_avx2(
   const __m256i pl1 = _mm256_abs_epi16(diff_top1);
   const __m256i one = _mm256_set1_epi16(1);
 
-  AOM_PAETH_OUTER_NO_UNROLL
+  AOM_INTRAPRED_OUTER_NO_UNROLL
   for (int j = 0; j < height; j += 16) {
     const __m256i l = get_left_vector(left + j);
     __m256i rep = _mm256_set1_epi16((short)0x8000);
     uint8_t *const row_base = dst + j * stride;
-    AOM_PAETH_NO_UNROLL
+    AOM_INTRAPRED_NO_UNROLL
     for (int i = 0; i < 16; ++i) {
       const __m256i l16 = _mm256_shuffle_epi8(l, rep);
       const __m256i diff_left = _mm256_sub_epi16(l16, *tl);
@@ -919,7 +920,7 @@ void aom_paeth_predictor_32x64_avx2(uint8_t *dst, ptrdiff_t stride,
 void aom_paeth_predictor_64x32_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  AOM_PAETH_OUTER_NO_UNROLL
+  AOM_INTRAPRED_OUTER_NO_UNROLL
   for (int col = 0; col < 64; col += 32) {
     paeth_32col_strip_avx2(dst + col, stride, above + col, left, 32, &tl);
   }
@@ -928,7 +929,7 @@ void aom_paeth_predictor_64x32_avx2(uint8_t *dst, ptrdiff_t stride,
 void aom_paeth_predictor_64x64_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  AOM_PAETH_OUTER_NO_UNROLL
+  AOM_INTRAPRED_OUTER_NO_UNROLL
   for (int col = 0; col < 64; col += 32) {
     paeth_32col_strip_avx2(dst + col, stride, above + col, left, 64, &tl);
   }
@@ -938,15 +939,950 @@ void aom_paeth_predictor_64x64_avx2(uint8_t *dst, ptrdiff_t stride,
 void aom_paeth_predictor_64x16_avx2(uint8_t *dst, ptrdiff_t stride,
                                     const uint8_t *above, const uint8_t *left) {
   const __m256i tl = _mm256_set1_epi16((int16_t)above[-1]);
-  AOM_PAETH_OUTER_NO_UNROLL
+  AOM_INTRAPRED_OUTER_NO_UNROLL
   for (int col = 0; col < 64; col += 32) {
     paeth_32col_strip_avx2(dst + col, stride, above + col, left, 16, &tl);
   }
 }
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 
-#undef AOM_PAETH_NO_UNROLL
-#undef AOM_PAETH_OUTER_NO_UNROLL
+// -----------------------------------------------------------------------------
+// SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED
+
+static_assert(SMOOTH_WEIGHT_LOG2_SCALE == 8,
+              "16-bit smooth_pred assumes SMOOTH_WEIGHT_LOG2_SCALE == 8");
+
+// 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+static AOM_FORCE_INLINE __m256i rep01_u16_avx2(void) {
+  return yy_set_m128i(_mm_set1_epi16((int16_t)0x8001),
+                      _mm_set1_epi16((int16_t)0x8000));
+}
+
+static AOM_FORCE_INLINE __m256i load4_dup128_avx2(const uint8_t *p) {
+  return _mm256_broadcastd_epi32(xx_loadl_32(p));
+}
+
+static AOM_FORCE_INLINE __m256i load8_dup128_avx2(const uint8_t *p) {
+  return _mm256_broadcastq_epi64(xx_loadl_64(p));
+}
+
+static AOM_FORCE_INLINE __m256i load16u_dup128_avx2(const uint8_t *p) {
+  return _mm256_broadcastsi128_si256(xx_loadu_128(p));
+}
+
+static AOM_FORCE_INLINE __m256i load8_2rows_u16_avx2(const uint8_t *p) {
+  const __m128i q = _mm_loadl_epi64((const __m128i *)p);
+  return _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(q, q));
+}
+
+// Loads 16 u8 bytes into lo = [c0..7 | c0..7] and hi = [c8..15 | c8..15] u16,
+// so _mm256_packus_epi16(p0, p1) directly gives [row r | row r+1].
+static AOM_FORCE_INLINE void load16u_2rows_u16_avx2(const uint8_t *p,
+                                                    __m256i *lo, __m256i *hi) {
+  const __m256i d = load16u_dup128_avx2(p);
+  const __m256i z = _mm256_setzero_si256();
+  *lo = _mm256_unpacklo_epi8(d, z);
+  *hi = _mm256_unpackhi_epi8(d, z);
+}
+
+// Loads 32 u8 bytes into lane-interleaved [c0..7 | c16..23], [c8..15 | c24..31]
+// so _mm256_packus_epi16(p0, p1) directly gives [c0..31].
+static AOM_FORCE_INLINE void load32u_interleaved_u16_avx2(const uint8_t *p,
+                                                          __m256i *lo,
+                                                          __m256i *hi) {
+  const __m256i raw = _mm256_loadu_si256((const __m256i *)p);
+  const __m256i z = _mm256_setzero_si256();
+  *lo = _mm256_unpacklo_epi8(raw, z);
+  *hi = _mm256_unpackhi_epi8(raw, z);
+}
+
+static AOM_FORCE_INLINE void store_8x4_packed_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const __m256i *p01,
+                                                   const __m256i *p23) {
+  const __m256i packed = _mm256_packus_epi16(*p01, *p23);
+  const __m128i r02 = _mm256_castsi256_si128(packed);
+  const __m128i r13 = _mm256_extracti128_si256(packed, 1);
+  const ptrdiff_t stride2 = stride * 2;
+  _mm_storel_epi64((__m128i *)dst, r02);
+  _mm_storel_epi64((__m128i *)(dst + stride), r13);
+  _mm_storel_epi64((__m128i *)(dst + stride2), _mm_srli_si128(r02, 8));
+  _mm_storel_epi64((__m128i *)(dst + stride2 + stride), _mm_srli_si128(r13, 8));
+}
+
+static AOM_FORCE_INLINE void store_16x2_split_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const __m256i *p0,
+                                                   const __m256i *p1) {
+  const __m256i packed = _mm256_packus_epi16(*p0, *p1);
+  _mm_storeu_si128((__m128i *)dst, _mm256_castsi256_si128(packed));
+  _mm_storeu_si128((__m128i *)(dst + stride),
+                   _mm256_extracti128_si256(packed, 1));
+}
+
+static AOM_FORCE_INLINE void make_smooth_bases_avx2(uint8_t bl, uint8_t tr,
+                                                    __m256i *bl16,
+                                                    __m256i *bl_base,
+                                                    __m256i *tr16,
+                                                    __m256i *tr_base) {
+  *bl16 = _mm256_set1_epi16((int16_t)bl);
+  *tr16 = _mm256_set1_epi16((int16_t)tr);
+  *bl_base = _mm256_set1_epi16((int16_t)(((int)bl << 8) + 128));
+  *tr_base = _mm256_set1_epi16((int16_t)(((int)tr << 8) + 127));
+}
+
+static AOM_FORCE_INLINE void make_base128_avx2(uint8_t b, __m256i *b16,
+                                               __m256i *b_base) {
+  *b16 = _mm256_set1_epi16((int16_t)b);
+  *b_base = _mm256_set1_epi16((int16_t)(((int)b << 8) + 128));
+}
+
+// Reference C defines:
+//   sum = wy * above + (256 - wy) * bl + wx * left + (256 - wx) * tr
+//   dst = (sum + 256) >> 9
+// Splitting into vertical and horizontal axes:
+//   v = wy * (above - bl) + (bl << 8) + 128  in [128, 65408]
+//   h = wx * (left - tr)  + (tr << 8) + 127  in [127, 65407]
+// Unsigned mod-2^16 wrapping in mullo_epi16 + add_epi16 yields the exact
+// [128, 65408] and [127, 65407] u16 values even when (above - bl) or
+// (left - tr) is negative. Then avg_epu16(v, h) computes (v + h + 1) >> 1
+// without overflow, so >> 8 gives (v + h + 1) >> 9 == (sum + 256) >> 9.
+// Single-axis smooth_v / smooth_h (make_base128_avx2 + scale_round8_avx2)
+// use + 128 to compute (w * (p0 - p1) + (p1 << 8) + 128) >> 8 directly.
+static AOM_FORCE_INLINE __m256i smooth_u16_avx2(
+    const __m256i *wy, const __m256i *tdiff, const __m256i *bl_base,
+    const __m256i *wx, const __m256i *ldiff, const __m256i *tr_base) {
+  const __m256i v = _mm256_add_epi16(_mm256_mullo_epi16(*wy, *tdiff), *bl_base);
+  const __m256i h = _mm256_add_epi16(_mm256_mullo_epi16(*wx, *ldiff), *tr_base);
+  return _mm256_srli_epi16(_mm256_avg_epu16(v, h), 8);
+}
+
+static AOM_FORCE_INLINE __m256i scale_round8_avx2(const __m256i *w,
+                                                  const __m256i *diff,
+                                                  const __m256i *base) {
+  return _mm256_srli_epi16(
+      _mm256_add_epi16(_mm256_mullo_epi16(*w, *diff), *base), 8);
+}
+
+static AOM_FORCE_INLINE void smooth_8x4_step_avx2(
+    uint8_t *dst, ptrdiff_t stride, const __m256i *wh_raw, const __m256i *l_raw,
+    const __m256i *r01, const __m256i *r23, const __m256i *tdiff,
+    const __m256i *bl_base, const __m256i *wx, const __m256i *tr16,
+    const __m256i *tr_base) {
+  const __m256i wy01 = _mm256_shuffle_epi8(*wh_raw, *r01);
+  const __m256i ldiff01 =
+      _mm256_sub_epi16(_mm256_shuffle_epi8(*l_raw, *r01), *tr16);
+  const __m256i p01 =
+      smooth_u16_avx2(&wy01, tdiff, bl_base, wx, &ldiff01, tr_base);
+  const __m256i wy23 = _mm256_shuffle_epi8(*wh_raw, *r23);
+  const __m256i ldiff23 =
+      _mm256_sub_epi16(_mm256_shuffle_epi8(*l_raw, *r23), *tr16);
+  const __m256i p23 =
+      smooth_u16_avx2(&wy23, tdiff, bl_base, wx, &ldiff23, tr_base);
+  store_8x4_packed_avx2(dst, stride, &p01, &p23);
+}
+
+void aom_smooth_predictor_8x4_avx2(uint8_t *dst, ptrdiff_t stride,
+                                   const uint8_t *above, const uint8_t *left) {
+  __m256i bl16, bl_base, tr16, tr_base;
+  make_smooth_bases_avx2(left[3], above[7], &bl16, &bl_base, &tr16, &tr_base);
+  const __m256i r01 = rep01_u16_avx2();
+  const __m256i r23 = _mm256_add_epi16(r01, _mm256_set1_epi16(2));
+  const __m256i tdiff = _mm256_sub_epi16(load8_2rows_u16_avx2(above), bl16);
+  const __m256i wx = load8_2rows_u16_avx2(smooth_weights + 4);
+  const __m256i wh_raw = load4_dup128_avx2(smooth_weights);
+  const __m256i l_raw = load4_dup128_avx2(left);
+  smooth_8x4_step_avx2(dst, stride, &wh_raw, &l_raw, &r01, &r23, &tdiff,
+                       &bl_base, &wx, &tr16, &tr_base);
+}
+
+void aom_smooth_predictor_8x8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                   const uint8_t *above, const uint8_t *left) {
+  __m256i bl16, bl_base, tr16, tr_base;
+  make_smooth_bases_avx2(left[7], above[7], &bl16, &bl_base, &tr16, &tr_base);
+  const __m256i r01 = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  const __m256i r23 = _mm256_add_epi16(r01, two);
+  const __m256i r45 = _mm256_add_epi16(r23, two);
+  const __m256i r67 = _mm256_add_epi16(r45, two);
+  const __m256i tdiff = _mm256_sub_epi16(load8_2rows_u16_avx2(above), bl16);
+  const __m256i wx = load8_2rows_u16_avx2(smooth_weights + 4);
+  const __m256i wh_raw = load8_dup128_avx2(smooth_weights + 4);
+  const __m256i l_raw = load8_dup128_avx2(left);
+  smooth_8x4_step_avx2(dst, stride, &wh_raw, &l_raw, &r01, &r23, &tdiff,
+                       &bl_base, &wx, &tr16, &tr_base);
+  smooth_8x4_step_avx2(dst + (ptrdiff_t)4 * stride, stride, &wh_raw, &l_raw,
+                       &r45, &r67, &tdiff, &bl_base, &wx, &tr16, &tr_base);
+}
+
+static AOM_FORCE_INLINE void smooth_8xge16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                                const uint8_t *above,
+                                                const uint8_t *left, int bh) {
+  assert(bh == 16 || bh == 32);
+  __m256i bl16, bl_base, tr16, tr_base;
+  make_smooth_bases_avx2(left[bh - 1], above[7], &bl16, &bl_base, &tr16,
+                         &tr_base);
+  const __m256i r_init = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  const __m256i tdiff = _mm256_sub_epi16(load8_2rows_u16_avx2(above), bl16);
+  const __m256i wx = load8_2rows_u16_avx2(smooth_weights + 4);
+  const uint8_t *const weights_y = smooth_weights + bh - 4;
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i wh_raw = load16u_dup128_avx2(weights_y + y);
+    const __m256i l_raw = load16u_dup128_avx2(left + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i r01 = r_init;
+    AOM_INTRAPRED_NO_UNROLL
+    for (int i = 0; i < 4; ++i) {
+      const __m256i r23 = _mm256_add_epi16(r01, two);
+      smooth_8x4_step_avx2(row_base + (ptrdiff_t)(i * 4) * stride, stride,
+                           &wh_raw, &l_raw, &r01, &r23, &tdiff, &bl_base, &wx,
+                           &tr16, &tr_base);
+      r01 = _mm256_add_epi16(r23, two);
+    }
+  }
+}
+
+void aom_smooth_predictor_8x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                    const uint8_t *above, const uint8_t *left) {
+  smooth_8xge16_avx2(dst, stride, above, left, 16);
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_predictor_8x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                    const uint8_t *above, const uint8_t *left) {
+  smooth_8xge16_avx2(dst, stride, above, left, 32);
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+static AOM_FORCE_INLINE void smooth_16x2_step_avx2(
+    uint8_t *dst, ptrdiff_t stride, const __m256i *wh_raw, const __m256i *l_raw,
+    const __m256i *rep, const __m256i *tdiff0, const __m256i *tdiff1,
+    const __m256i *bl_base, const __m256i *wx0, const __m256i *wx1,
+    const __m256i *tr16, const __m256i *tr_base) {
+  const __m256i wy = _mm256_shuffle_epi8(*wh_raw, *rep);
+  const __m256i ldiff =
+      _mm256_sub_epi16(_mm256_shuffle_epi8(*l_raw, *rep), *tr16);
+  const __m256i p0 =
+      smooth_u16_avx2(&wy, tdiff0, bl_base, wx0, &ldiff, tr_base);
+  const __m256i p1 =
+      smooth_u16_avx2(&wy, tdiff1, bl_base, wx1, &ldiff, tr_base);
+  store_16x2_split_avx2(dst, stride, &p0, &p1);
+}
+
+static AOM_FORCE_INLINE void smooth_16xle8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                                const uint8_t *above,
+                                                const uint8_t *left, int bh) {
+  assert(bh == 4 || bh == 8);
+  __m256i bl16, bl_base, tr16, tr_base, top0, top1, wx0, wx1;
+  make_smooth_bases_avx2(left[bh - 1], above[15], &bl16, &bl_base, &tr16,
+                         &tr_base);
+  load16u_2rows_u16_avx2(above, &top0, &top1);
+  load16u_2rows_u16_avx2(smooth_weights + 12, &wx0, &wx1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  const __m256i wh_raw = (bh == 4) ? load4_dup128_avx2(smooth_weights)
+                                   : load8_dup128_avx2(smooth_weights + 4);
+  const __m256i l_raw =
+      (bh == 4) ? load4_dup128_avx2(left) : load8_dup128_avx2(left);
+  __m256i rep = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  for (int row = 0; row < bh; row += 2) {
+    smooth_16x2_step_avx2(dst + (ptrdiff_t)row * stride, stride, &wh_raw,
+                          &l_raw, &rep, &tdiff0, &tdiff1, &bl_base, &wx0, &wx1,
+                          &tr16, &tr_base);
+    rep = _mm256_add_epi16(rep, two);
+  }
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_predictor_16x4_avx2(uint8_t *dst, ptrdiff_t stride,
+                                    const uint8_t *above, const uint8_t *left) {
+  smooth_16xle8_avx2(dst, stride, above, left, 4);
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+void aom_smooth_predictor_16x8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                    const uint8_t *above, const uint8_t *left) {
+  smooth_16xle8_avx2(dst, stride, above, left, 8);
+}
+
+static AOM_FORCE_INLINE void smooth_16xge16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                                 const uint8_t *above,
+                                                 const uint8_t *left, int bh) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i bl16, bl_base, tr16, tr_base, top0, top1, wx0, wx1;
+  make_smooth_bases_avx2(left[bh - 1], above[15], &bl16, &bl_base, &tr16,
+                         &tr_base);
+  load16u_2rows_u16_avx2(above, &top0, &top1);
+  load16u_2rows_u16_avx2(smooth_weights + 12, &wx0, &wx1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  const __m256i rep_init = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  const uint8_t *const weights_y = smooth_weights + bh - 4;
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i wh_raw = load16u_dup128_avx2(weights_y + y);
+    const __m256i l_raw = load16u_dup128_avx2(left + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    AOM_INTRAPRED_NO_UNROLL
+    for (int i = 0; i < 8; ++i) {
+      smooth_16x2_step_avx2(row_base + (ptrdiff_t)(i * 2) * stride, stride,
+                            &wh_raw, &l_raw, &rep, &tdiff0, &tdiff1, &bl_base,
+                            &wx0, &wx1, &tr16, &tr_base);
+      rep = _mm256_add_epi16(rep, two);
+    }
+  }
+}
+
+void aom_smooth_predictor_16x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  smooth_16xge16_avx2(dst, stride, above, left, 16);
+}
+
+void aom_smooth_predictor_16x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  smooth_16xge16_avx2(dst, stride, above, left, 32);
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_predictor_16x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  smooth_16xge16_avx2(dst, stride, above, left, 64);
+}
+
+void aom_smooth_predictor_32x8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                    const uint8_t *above, const uint8_t *left) {
+  __m256i bl16, bl_base, tr16, tr_base, top0, top1, wx0, wx1;
+  make_smooth_bases_avx2(left[7], above[31], &bl16, &bl_base, &tr16, &tr_base);
+  load32u_interleaved_u16_avx2(above, &top0, &top1);
+  load32u_interleaved_u16_avx2(smooth_weights + 28, &wx0, &wx1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  const __m256i wh_raw = load8_dup128_avx2(smooth_weights + 4);
+  const __m256i l_raw = load8_dup128_avx2(left);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  __m256i rep = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  for (int row = 0; row < 8; ++row) {
+    const __m256i wy = _mm256_shuffle_epi8(wh_raw, rep);
+    const __m256i ldiff =
+        _mm256_sub_epi16(_mm256_shuffle_epi8(l_raw, rep), tr16);
+    const __m256i p0 =
+        smooth_u16_avx2(&wy, &tdiff0, &bl_base, &wx0, &ldiff, &tr_base);
+    const __m256i p1 =
+        smooth_u16_avx2(&wy, &tdiff1, &bl_base, &wx1, &ldiff, &tr_base);
+    _mm256_storeu_si256((__m256i *)(dst + (ptrdiff_t)row * stride),
+                        _mm256_packus_epi16(p0, p1));
+    rep = _mm256_add_epi16(rep, one);
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+static AOM_FORCE_INLINE void smooth_32col_ge16_avx2(uint8_t *dst,
+                                                    ptrdiff_t stride,
+                                                    const uint8_t *above_strip,
+                                                    const uint8_t *wx_strip,
+                                                    const uint8_t *left, int bh,
+                                                    uint8_t bl, uint8_t tr) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i bl16, bl_base, tr16, tr_base, top0, top1, wx0, wx1;
+  make_smooth_bases_avx2(bl, tr, &bl16, &bl_base, &tr16, &tr_base);
+  load32u_interleaved_u16_avx2(above_strip, &top0, &top1);
+  load32u_interleaved_u16_avx2(wx_strip, &wx0, &wx1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  const __m256i rep_init = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  const uint8_t *const weights_y = smooth_weights + bh - 4;
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i wh_raw = load16u_dup128_avx2(weights_y + y);
+    const __m256i l_raw = load16u_dup128_avx2(left + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    for (int i = 0; i < 16; ++i) {
+      const __m256i wy = _mm256_shuffle_epi8(wh_raw, rep);
+      const __m256i ldiff =
+          _mm256_sub_epi16(_mm256_shuffle_epi8(l_raw, rep), tr16);
+      const __m256i p0 =
+          smooth_u16_avx2(&wy, &tdiff0, &bl_base, &wx0, &ldiff, &tr_base);
+      const __m256i p1 =
+          smooth_u16_avx2(&wy, &tdiff1, &bl_base, &wx1, &ldiff, &tr_base);
+      _mm256_storeu_si256((__m256i *)(row_base + (ptrdiff_t)i * stride),
+                          _mm256_packus_epi16(p0, p1));
+      rep = _mm256_add_epi16(rep, one);
+    }
+  }
+}
+
+void aom_smooth_predictor_32x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  smooth_32col_ge16_avx2(dst, stride, above, smooth_weights + 28, left, 16,
+                         left[15], above[31]);
+}
+
+void aom_smooth_predictor_32x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  smooth_32col_ge16_avx2(dst, stride, above, smooth_weights + 28, left, 32,
+                         left[31], above[31]);
+}
+
+void aom_smooth_predictor_32x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  smooth_32col_ge16_avx2(dst, stride, above, smooth_weights + 28, left, 64,
+                         left[63], above[31]);
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_predictor_64x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  const uint8_t bl = left[15];
+  const uint8_t tr = above[63];
+  smooth_32col_ge16_avx2(dst, stride, above, smooth_weights + 60, left, 16, bl,
+                         tr);
+  smooth_32col_ge16_avx2(dst + 32, stride, above + 32, smooth_weights + 92,
+                         left, 16, bl, tr);
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+void aom_smooth_predictor_64x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  const uint8_t bl = left[31];
+  const uint8_t tr = above[63];
+  smooth_32col_ge16_avx2(dst, stride, above, smooth_weights + 60, left, 32, bl,
+                         tr);
+  smooth_32col_ge16_avx2(dst + 32, stride, above + 32, smooth_weights + 92,
+                         left, 32, bl, tr);
+}
+
+void aom_smooth_predictor_64x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                     const uint8_t *above,
+                                     const uint8_t *left) {
+  const uint8_t bl = left[63];
+  const uint8_t tr = above[63];
+  smooth_32col_ge16_avx2(dst, stride, above, smooth_weights + 60, left, 64, bl,
+                         tr);
+  smooth_32col_ge16_avx2(dst + 32, stride, above + 32, smooth_weights + 92,
+                         left, 64, bl, tr);
+}
+
+// SMOOTH_V_PRED (AVX2)
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+static AOM_FORCE_INLINE void smooth_v_8x4_step_avx2(
+    uint8_t *dst, ptrdiff_t stride, const __m256i *wh_raw, const __m256i *r01,
+    const __m256i *r23, const __m256i *tdiff, const __m256i *bl_base) {
+  const __m256i wy01 = _mm256_shuffle_epi8(*wh_raw, *r01);
+  const __m256i wy23 = _mm256_shuffle_epi8(*wh_raw, *r23);
+  const __m256i p01 = scale_round8_avx2(&wy01, tdiff, bl_base);
+  const __m256i p23 = scale_round8_avx2(&wy23, tdiff, bl_base);
+  store_8x4_packed_avx2(dst, stride, &p01, &p23);
+}
+
+void aom_smooth_v_predictor_8x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  __m256i bl16, bl_base;
+  make_base128_avx2(left[31], &bl16, &bl_base);
+  const __m256i r_init = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  const __m256i tdiff = _mm256_sub_epi16(load8_2rows_u16_avx2(above), bl16);
+  const uint8_t *const weights_y = smooth_weights + 28;
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < 32; y += 16) {
+    const __m256i wh_raw = load16u_dup128_avx2(weights_y + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i r01 = r_init;
+    AOM_INTRAPRED_NO_UNROLL
+    for (int i = 0; i < 4; ++i) {
+      const __m256i r23 = _mm256_add_epi16(r01, two);
+      smooth_v_8x4_step_avx2(row_base + (ptrdiff_t)(i * 4) * stride, stride,
+                             &wh_raw, &r01, &r23, &tdiff, &bl_base);
+      r01 = _mm256_add_epi16(r23, two);
+    }
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+static AOM_FORCE_INLINE void smooth_v_16xle8_avx2(uint8_t *dst,
+                                                  ptrdiff_t stride,
+                                                  const uint8_t *above,
+                                                  const uint8_t *left, int bh) {
+  assert(bh == 4 || bh == 8);
+  __m256i bl16, bl_base, top0, top1;
+  make_base128_avx2(left[bh - 1], &bl16, &bl_base);
+  load16u_2rows_u16_avx2(above, &top0, &top1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  const __m256i wh_raw = (bh == 4) ? load4_dup128_avx2(smooth_weights)
+                                   : load8_dup128_avx2(smooth_weights + 4);
+  __m256i rep = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  for (int row = 0; row < bh; row += 2) {
+    const __m256i wy = _mm256_shuffle_epi8(wh_raw, rep);
+    const __m256i p0 = scale_round8_avx2(&wy, &tdiff0, &bl_base);
+    const __m256i p1 = scale_round8_avx2(&wy, &tdiff1, &bl_base);
+    store_16x2_split_avx2(dst + (ptrdiff_t)row * stride, stride, &p0, &p1);
+    rep = _mm256_add_epi16(rep, two);
+  }
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_v_predictor_16x4_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  smooth_v_16xle8_avx2(dst, stride, above, left, 4);
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+void aom_smooth_v_predictor_16x8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  smooth_v_16xle8_avx2(dst, stride, above, left, 8);
+}
+
+static AOM_FORCE_INLINE void smooth_v_16xge16_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const uint8_t *above,
+                                                   const uint8_t *left,
+                                                   int bh) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i bl16, bl_base, top0, top1;
+  make_base128_avx2(left[bh - 1], &bl16, &bl_base);
+  load16u_2rows_u16_avx2(above, &top0, &top1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  const __m256i rep_init = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  const uint8_t *const weights_y = smooth_weights + bh - 4;
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i wh_raw = load16u_dup128_avx2(weights_y + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    AOM_INTRAPRED_NO_UNROLL
+    for (int i = 0; i < 8; ++i) {
+      const __m256i wy = _mm256_shuffle_epi8(wh_raw, rep);
+      const __m256i p0 = scale_round8_avx2(&wy, &tdiff0, &bl_base);
+      const __m256i p1 = scale_round8_avx2(&wy, &tdiff1, &bl_base);
+      store_16x2_split_avx2(row_base + (ptrdiff_t)(i * 2) * stride, stride, &p0,
+                            &p1);
+      rep = _mm256_add_epi16(rep, two);
+    }
+  }
+}
+
+void aom_smooth_v_predictor_16x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_16xge16_avx2(dst, stride, above, left, 16);
+}
+
+void aom_smooth_v_predictor_16x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_16xge16_avx2(dst, stride, above, left, 32);
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_v_predictor_16x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_16xge16_avx2(dst, stride, above, left, 64);
+}
+
+void aom_smooth_v_predictor_32x8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  __m256i bl16, bl_base, top0, top1;
+  make_base128_avx2(left[7], &bl16, &bl_base);
+  load32u_interleaved_u16_avx2(above, &top0, &top1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  const __m256i wh_raw = load8_dup128_avx2(smooth_weights + 4);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  __m256i rep = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  for (int row = 0; row < 8; ++row) {
+    const __m256i wy = _mm256_shuffle_epi8(wh_raw, rep);
+    const __m256i p0 = scale_round8_avx2(&wy, &tdiff0, &bl_base);
+    const __m256i p1 = scale_round8_avx2(&wy, &tdiff1, &bl_base);
+    _mm256_storeu_si256((__m256i *)(dst + (ptrdiff_t)row * stride),
+                        _mm256_packus_epi16(p0, p1));
+    rep = _mm256_add_epi16(rep, one);
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+static AOM_FORCE_INLINE void smooth_v_32xge16_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const uint8_t *above,
+                                                   const uint8_t *left,
+                                                   int bh) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i bl16, bl_base, top0, top1;
+  make_base128_avx2(left[bh - 1], &bl16, &bl_base);
+  load32u_interleaved_u16_avx2(above, &top0, &top1);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  const __m256i rep_init = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  const uint8_t *const weights_y = smooth_weights + bh - 4;
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i wh_raw = load16u_dup128_avx2(weights_y + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    for (int i = 0; i < 16; ++i) {
+      const __m256i wy = _mm256_shuffle_epi8(wh_raw, rep);
+      const __m256i p0 = scale_round8_avx2(&wy, &tdiff0, &bl_base);
+      const __m256i p1 = scale_round8_avx2(&wy, &tdiff1, &bl_base);
+      _mm256_storeu_si256((__m256i *)(row_base + (ptrdiff_t)i * stride),
+                          _mm256_packus_epi16(p0, p1));
+      rep = _mm256_add_epi16(rep, one);
+    }
+  }
+}
+
+void aom_smooth_v_predictor_32x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_32xge16_avx2(dst, stride, above, left, 16);
+}
+
+void aom_smooth_v_predictor_32x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_32xge16_avx2(dst, stride, above, left, 32);
+}
+
+void aom_smooth_v_predictor_32x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_32xge16_avx2(dst, stride, above, left, 64);
+}
+
+static AOM_FORCE_INLINE void smooth_v_64xge16_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const uint8_t *above,
+                                                   const uint8_t *left,
+                                                   int bh) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i bl16, bl_base, top0, top1, top2, top3;
+  make_base128_avx2(left[bh - 1], &bl16, &bl_base);
+  load32u_interleaved_u16_avx2(above, &top0, &top1);
+  load32u_interleaved_u16_avx2(above + 32, &top2, &top3);
+  const __m256i tdiff0 = _mm256_sub_epi16(top0, bl16);
+  const __m256i tdiff1 = _mm256_sub_epi16(top1, bl16);
+  const __m256i tdiff2 = _mm256_sub_epi16(top2, bl16);
+  const __m256i tdiff3 = _mm256_sub_epi16(top3, bl16);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  const __m256i rep_init = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  const uint8_t *const weights_y = smooth_weights + bh - 4;
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i wh_raw = load16u_dup128_avx2(weights_y + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    for (int i = 0; i < 16; ++i) {
+      const __m256i wy = _mm256_shuffle_epi8(wh_raw, rep);
+      const __m256i p0 = scale_round8_avx2(&wy, &tdiff0, &bl_base);
+      const __m256i p1 = scale_round8_avx2(&wy, &tdiff1, &bl_base);
+      const __m256i p2 = scale_round8_avx2(&wy, &tdiff2, &bl_base);
+      const __m256i p3 = scale_round8_avx2(&wy, &tdiff3, &bl_base);
+      uint8_t *const row_dst = row_base + (ptrdiff_t)i * stride;
+      _mm256_storeu_si256((__m256i *)row_dst, _mm256_packus_epi16(p0, p1));
+      _mm256_storeu_si256((__m256i *)(row_dst + 32),
+                          _mm256_packus_epi16(p2, p3));
+      rep = _mm256_add_epi16(rep, one);
+    }
+  }
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_v_predictor_64x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_64xge16_avx2(dst, stride, above, left, 16);
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+void aom_smooth_v_predictor_64x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_64xge16_avx2(dst, stride, above, left, 32);
+}
+
+void aom_smooth_v_predictor_64x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_v_64xge16_avx2(dst, stride, above, left, 64);
+}
+
+// SMOOTH_H_PRED (AVX2)
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+static AOM_FORCE_INLINE void smooth_h_8x4_step_avx2(
+    uint8_t *dst, ptrdiff_t stride, const __m256i *l_raw, const __m256i *r01,
+    const __m256i *r23, const __m256i *wx, const __m256i *tr16,
+    const __m256i *tr_base) {
+  const __m256i ldiff01 =
+      _mm256_sub_epi16(_mm256_shuffle_epi8(*l_raw, *r01), *tr16);
+  const __m256i ldiff23 =
+      _mm256_sub_epi16(_mm256_shuffle_epi8(*l_raw, *r23), *tr16);
+  const __m256i p01 = scale_round8_avx2(wx, &ldiff01, tr_base);
+  const __m256i p23 = scale_round8_avx2(wx, &ldiff23, tr_base);
+  store_8x4_packed_avx2(dst, stride, &p01, &p23);
+}
+
+void aom_smooth_h_predictor_8x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  __m256i tr16, tr_base;
+  make_base128_avx2(above[7], &tr16, &tr_base);
+  const __m256i r_init = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  const __m256i wx = load8_2rows_u16_avx2(smooth_weights + 4);
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < 32; y += 16) {
+    const __m256i l_raw = load16u_dup128_avx2(left + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i r01 = r_init;
+    AOM_INTRAPRED_NO_UNROLL
+    for (int i = 0; i < 4; ++i) {
+      const __m256i r23 = _mm256_add_epi16(r01, two);
+      smooth_h_8x4_step_avx2(row_base + (ptrdiff_t)(i * 4) * stride, stride,
+                             &l_raw, &r01, &r23, &wx, &tr16, &tr_base);
+      r01 = _mm256_add_epi16(r23, two);
+    }
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+static AOM_FORCE_INLINE void smooth_h_16xle8_avx2(uint8_t *dst,
+                                                  ptrdiff_t stride,
+                                                  const uint8_t *above,
+                                                  const uint8_t *left, int bh) {
+  assert(bh == 4 || bh == 8);
+  __m256i tr16, tr_base, wx0, wx1;
+  make_base128_avx2(above[15], &tr16, &tr_base);
+  load16u_2rows_u16_avx2(smooth_weights + 12, &wx0, &wx1);
+  const __m256i l_raw =
+      (bh == 4) ? load4_dup128_avx2(left) : load8_dup128_avx2(left);
+  __m256i rep = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  for (int row = 0; row < bh; row += 2) {
+    const __m256i ldiff =
+        _mm256_sub_epi16(_mm256_shuffle_epi8(l_raw, rep), tr16);
+    const __m256i p0 = scale_round8_avx2(&wx0, &ldiff, &tr_base);
+    const __m256i p1 = scale_round8_avx2(&wx1, &ldiff, &tr_base);
+    store_16x2_split_avx2(dst + (ptrdiff_t)row * stride, stride, &p0, &p1);
+    rep = _mm256_add_epi16(rep, two);
+  }
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_h_predictor_16x4_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  smooth_h_16xle8_avx2(dst, stride, above, left, 4);
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+void aom_smooth_h_predictor_16x8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  smooth_h_16xle8_avx2(dst, stride, above, left, 8);
+}
+
+static AOM_FORCE_INLINE void smooth_h_16xge16_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const uint8_t *above,
+                                                   const uint8_t *left,
+                                                   int bh) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i tr16, tr_base, wx0, wx1;
+  make_base128_avx2(above[15], &tr16, &tr_base);
+  load16u_2rows_u16_avx2(smooth_weights + 12, &wx0, &wx1);
+  const __m256i rep_init = rep01_u16_avx2();
+  const __m256i two = _mm256_set1_epi16(2);
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i l_raw = load16u_dup128_avx2(left + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    AOM_INTRAPRED_NO_UNROLL
+    for (int i = 0; i < 8; ++i) {
+      const __m256i ldiff =
+          _mm256_sub_epi16(_mm256_shuffle_epi8(l_raw, rep), tr16);
+      const __m256i p0 = scale_round8_avx2(&wx0, &ldiff, &tr_base);
+      const __m256i p1 = scale_round8_avx2(&wx1, &ldiff, &tr_base);
+      store_16x2_split_avx2(row_base + (ptrdiff_t)(i * 2) * stride, stride, &p0,
+                            &p1);
+      rep = _mm256_add_epi16(rep, two);
+    }
+  }
+}
+
+void aom_smooth_h_predictor_16x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_16xge16_avx2(dst, stride, above, left, 16);
+}
+
+void aom_smooth_h_predictor_16x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_16xge16_avx2(dst, stride, above, left, 32);
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_h_predictor_16x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_16xge16_avx2(dst, stride, above, left, 64);
+}
+
+void aom_smooth_h_predictor_32x8_avx2(uint8_t *dst, ptrdiff_t stride,
+                                      const uint8_t *above,
+                                      const uint8_t *left) {
+  __m256i tr16, tr_base, wx0, wx1;
+  make_base128_avx2(above[31], &tr16, &tr_base);
+  load32u_interleaved_u16_avx2(smooth_weights + 28, &wx0, &wx1);
+  const __m256i l_raw = load8_dup128_avx2(left);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  __m256i rep = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  for (int row = 0; row < 8; ++row) {
+    const __m256i ldiff =
+        _mm256_sub_epi16(_mm256_shuffle_epi8(l_raw, rep), tr16);
+    const __m256i p0 = scale_round8_avx2(&wx0, &ldiff, &tr_base);
+    const __m256i p1 = scale_round8_avx2(&wx1, &ldiff, &tr_base);
+    _mm256_storeu_si256((__m256i *)(dst + (ptrdiff_t)row * stride),
+                        _mm256_packus_epi16(p0, p1));
+    rep = _mm256_add_epi16(rep, one);
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+static AOM_FORCE_INLINE void smooth_h_32xge16_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const uint8_t *above,
+                                                   const uint8_t *left,
+                                                   int bh) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i tr16, tr_base, wx0, wx1;
+  make_base128_avx2(above[31], &tr16, &tr_base);
+  load32u_interleaved_u16_avx2(smooth_weights + 28, &wx0, &wx1);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  const __m256i rep_init = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i l_raw = load16u_dup128_avx2(left + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    for (int i = 0; i < 16; ++i) {
+      const __m256i ldiff =
+          _mm256_sub_epi16(_mm256_shuffle_epi8(l_raw, rep), tr16);
+      const __m256i p0 = scale_round8_avx2(&wx0, &ldiff, &tr_base);
+      const __m256i p1 = scale_round8_avx2(&wx1, &ldiff, &tr_base);
+      _mm256_storeu_si256((__m256i *)(row_base + (ptrdiff_t)i * stride),
+                          _mm256_packus_epi16(p0, p1));
+      rep = _mm256_add_epi16(rep, one);
+    }
+  }
+}
+
+void aom_smooth_h_predictor_32x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_32xge16_avx2(dst, stride, above, left, 16);
+}
+
+void aom_smooth_h_predictor_32x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_32xge16_avx2(dst, stride, above, left, 32);
+}
+
+void aom_smooth_h_predictor_32x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_32xge16_avx2(dst, stride, above, left, 64);
+}
+
+static AOM_FORCE_INLINE void smooth_h_64xge16_avx2(uint8_t *dst,
+                                                   ptrdiff_t stride,
+                                                   const uint8_t *above,
+                                                   const uint8_t *left,
+                                                   int bh) {
+  assert(bh == 16 || bh == 32 || bh == 64);
+  __m256i tr16, tr_base, wx0, wx1, wx2, wx3;
+  make_base128_avx2(above[63], &tr16, &tr_base);
+  load32u_interleaved_u16_avx2(smooth_weights + 60, &wx0, &wx1);
+  load32u_interleaved_u16_avx2(smooth_weights + 92, &wx2, &wx3);
+  // 0x80 high byte zeroes the upper byte of each u16 lane under vpshufb.
+  const __m256i rep_init = _mm256_set1_epi16((int16_t)0x8000);
+  const __m256i one = _mm256_set1_epi16(1);
+  AOM_INTRAPRED_OUTER_NO_UNROLL
+  for (int y = 0; y < bh; y += 16) {
+    const __m256i l_raw = load16u_dup128_avx2(left + y);
+    uint8_t *const row_base = dst + (ptrdiff_t)y * stride;
+    __m256i rep = rep_init;
+    for (int i = 0; i < 16; ++i) {
+      const __m256i ldiff =
+          _mm256_sub_epi16(_mm256_shuffle_epi8(l_raw, rep), tr16);
+      const __m256i p0 = scale_round8_avx2(&wx0, &ldiff, &tr_base);
+      const __m256i p1 = scale_round8_avx2(&wx1, &ldiff, &tr_base);
+      const __m256i p2 = scale_round8_avx2(&wx2, &ldiff, &tr_base);
+      const __m256i p3 = scale_round8_avx2(&wx3, &ldiff, &tr_base);
+      uint8_t *const row_dst = row_base + (ptrdiff_t)i * stride;
+      _mm256_storeu_si256((__m256i *)row_dst, _mm256_packus_epi16(p0, p1));
+      _mm256_storeu_si256((__m256i *)(row_dst + 32),
+                          _mm256_packus_epi16(p2, p3));
+      rep = _mm256_add_epi16(rep, one);
+    }
+  }
+}
+
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+void aom_smooth_h_predictor_64x16_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_64xge16_avx2(dst, stride, above, left, 16);
+}
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+
+void aom_smooth_h_predictor_64x32_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_64xge16_avx2(dst, stride, above, left, 32);
+}
+
+void aom_smooth_h_predictor_64x64_avx2(uint8_t *dst, ptrdiff_t stride,
+                                       const uint8_t *above,
+                                       const uint8_t *left) {
+  smooth_h_64xge16_avx2(dst, stride, above, left, 64);
+}
+
+#undef AOM_INTRAPRED_NO_UNROLL
+#undef AOM_INTRAPRED_OUTER_NO_UNROLL
 
 #if CONFIG_AV1_HIGHBITDEPTH
 

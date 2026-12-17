@@ -579,6 +579,24 @@ INTRA_PRED_TEST(SSSE3, TX_8X32, nullptr, nullptr, nullptr, nullptr, nullptr,
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 #endif  // HAVE_SSSE3
 
+#if HAVE_AVX2
+INTRA_PRED_TEST(AVX2, TX_8X8, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, aom_smooth_predictor_8x8_avx2, nullptr,
+                nullptr)
+INTRA_PRED_TEST(AVX2, TX_8X4, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, aom_smooth_predictor_8x4_avx2, nullptr,
+                nullptr)
+INTRA_PRED_TEST(AVX2, TX_8X16, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, aom_smooth_predictor_8x16_avx2, nullptr,
+                nullptr)
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+INTRA_PRED_TEST(AVX2, TX_8X32, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, aom_smooth_predictor_8x32_avx2,
+                aom_smooth_v_predictor_8x32_avx2,
+                aom_smooth_h_predictor_8x32_avx2)
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+#endif  // HAVE_AVX2
+
 #if HAVE_NEON
 INTRA_PRED_TEST(NEON, TX_8X8, aom_dc_predictor_8x8_neon,
                 aom_dc_left_predictor_8x8_neon, aom_dc_top_predictor_8x8_neon,
@@ -708,18 +726,30 @@ INTRA_PRED_TEST(SSSE3, TX_16X4, nullptr, nullptr, nullptr, nullptr, nullptr,
 
 #if HAVE_AVX2
 INTRA_PRED_TEST(AVX2, TX_16X16, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, aom_paeth_predictor_16x16_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_16x16_avx2,
+                aom_smooth_predictor_16x16_avx2,
+                aom_smooth_v_predictor_16x16_avx2,
+                aom_smooth_h_predictor_16x16_avx2)
 INTRA_PRED_TEST(AVX2, TX_16X8, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, aom_paeth_predictor_16x8_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_16x8_avx2,
+                aom_smooth_predictor_16x8_avx2,
+                aom_smooth_v_predictor_16x8_avx2,
+                aom_smooth_h_predictor_16x8_avx2)
 INTRA_PRED_TEST(AVX2, TX_16X32, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, aom_paeth_predictor_16x32_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_16x32_avx2,
+                aom_smooth_predictor_16x32_avx2,
+                aom_smooth_v_predictor_16x32_avx2,
+                aom_smooth_h_predictor_16x32_avx2)
 #if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 INTRA_PRED_TEST(AVX2, TX_16X64, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, aom_paeth_predictor_16x64_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_16x64_avx2,
+                aom_smooth_predictor_16x64_avx2,
+                aom_smooth_v_predictor_16x64_avx2,
+                aom_smooth_h_predictor_16x64_avx2)
+INTRA_PRED_TEST(AVX2, TX_16X4, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, aom_smooth_predictor_16x4_avx2,
+                aom_smooth_v_predictor_16x4_avx2,
+                aom_smooth_h_predictor_16x4_avx2)
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 #endif  // HAVE_AVX2
 
@@ -853,19 +883,31 @@ INTRA_PRED_TEST(AVX2, TX_32X32, aom_dc_predictor_32x32_avx2,
                 aom_dc_top_predictor_32x32_avx2,
                 aom_dc_128_predictor_32x32_avx2, aom_v_predictor_32x32_avx2,
                 aom_h_predictor_32x32_avx2, aom_paeth_predictor_32x32_avx2,
-                nullptr, nullptr, nullptr)
+                aom_smooth_predictor_32x32_avx2,
+                aom_smooth_v_predictor_32x32_avx2,
+                aom_smooth_h_predictor_32x32_avx2)
 INTRA_PRED_TEST(AVX2, TX_32X16, aom_dc_predictor_32x16_avx2,
                 aom_dc_left_predictor_32x16_avx2,
                 aom_dc_top_predictor_32x16_avx2,
                 aom_dc_128_predictor_32x16_avx2, aom_v_predictor_32x16_avx2,
-                nullptr, aom_paeth_predictor_32x16_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_32x16_avx2,
+                aom_smooth_predictor_32x16_avx2,
+                aom_smooth_v_predictor_32x16_avx2,
+                aom_smooth_h_predictor_32x16_avx2)
 INTRA_PRED_TEST(AVX2, TX_32X64, aom_dc_predictor_32x64_avx2,
                 aom_dc_left_predictor_32x64_avx2,
                 aom_dc_top_predictor_32x64_avx2,
                 aom_dc_128_predictor_32x64_avx2, aom_v_predictor_32x64_avx2,
-                nullptr, aom_paeth_predictor_32x64_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_32x64_avx2,
+                aom_smooth_predictor_32x64_avx2,
+                aom_smooth_v_predictor_32x64_avx2,
+                aom_smooth_h_predictor_32x64_avx2)
+#if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
+INTRA_PRED_TEST(AVX2, TX_32X8, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, aom_smooth_predictor_32x8_avx2,
+                aom_smooth_v_predictor_32x8_avx2,
+                aom_smooth_h_predictor_32x8_avx2)
+#endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 #endif  // HAVE_AVX2
 
 #if HAVE_NEON
@@ -973,21 +1015,27 @@ INTRA_PRED_TEST(AVX2, TX_64X64, aom_dc_predictor_64x64_avx2,
                 aom_dc_left_predictor_64x64_avx2,
                 aom_dc_top_predictor_64x64_avx2,
                 aom_dc_128_predictor_64x64_avx2, aom_v_predictor_64x64_avx2,
-                nullptr, aom_paeth_predictor_64x64_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_64x64_avx2,
+                aom_smooth_predictor_64x64_avx2,
+                aom_smooth_v_predictor_64x64_avx2,
+                aom_smooth_h_predictor_64x64_avx2)
 INTRA_PRED_TEST(AVX2, TX_64X32, aom_dc_predictor_64x32_avx2,
                 aom_dc_left_predictor_64x32_avx2,
                 aom_dc_top_predictor_64x32_avx2,
                 aom_dc_128_predictor_64x32_avx2, aom_v_predictor_64x32_avx2,
-                nullptr, aom_paeth_predictor_64x32_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_64x32_avx2,
+                aom_smooth_predictor_64x32_avx2,
+                aom_smooth_v_predictor_64x32_avx2,
+                aom_smooth_h_predictor_64x32_avx2)
 #if !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 INTRA_PRED_TEST(AVX2, TX_64X16, aom_dc_predictor_64x16_avx2,
                 aom_dc_left_predictor_64x16_avx2,
                 aom_dc_top_predictor_64x16_avx2,
                 aom_dc_128_predictor_64x16_avx2, aom_v_predictor_64x16_avx2,
-                nullptr, aom_paeth_predictor_64x16_avx2, nullptr, nullptr,
-                nullptr)
+                nullptr, aom_paeth_predictor_64x16_avx2,
+                aom_smooth_predictor_64x16_avx2,
+                aom_smooth_v_predictor_64x16_avx2,
+                aom_smooth_h_predictor_64x16_avx2)
 #endif  // !CONFIG_REALTIME_ONLY || CONFIG_AV1_DECODER
 #endif
 

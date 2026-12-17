@@ -187,45 +187,45 @@ specialize qw/aom_paeth_predictor_64x64 ssse3 avx2 neon/;
 
 specialize qw/aom_smooth_predictor_4x4 neon ssse3/;
 specialize qw/aom_smooth_predictor_4x8 neon ssse3/;
-specialize qw/aom_smooth_predictor_8x4 neon ssse3/;
-specialize qw/aom_smooth_predictor_8x8 neon ssse3/;
-specialize qw/aom_smooth_predictor_8x16 neon ssse3/;
-specialize qw/aom_smooth_predictor_16x8 neon ssse3/;
-specialize qw/aom_smooth_predictor_16x16 neon ssse3/;
-specialize qw/aom_smooth_predictor_16x32 neon ssse3/;
-specialize qw/aom_smooth_predictor_32x16 neon ssse3/;
-specialize qw/aom_smooth_predictor_32x32 neon ssse3/;
-specialize qw/aom_smooth_predictor_32x64 neon ssse3/;
-specialize qw/aom_smooth_predictor_64x32 neon ssse3/;
-specialize qw/aom_smooth_predictor_64x64 neon ssse3/;
+specialize qw/aom_smooth_predictor_8x4 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_8x8 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_8x16 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_16x8 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_16x16 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_16x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_32x16 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_32x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_32x64 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_64x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_predictor_64x64 neon ssse3 avx2/;
 
 specialize qw/aom_smooth_v_predictor_4x4 neon ssse3/;
 specialize qw/aom_smooth_v_predictor_4x8 neon ssse3/;
 specialize qw/aom_smooth_v_predictor_8x4 neon ssse3/;
 specialize qw/aom_smooth_v_predictor_8x8 neon ssse3/;
 specialize qw/aom_smooth_v_predictor_8x16 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_16x8 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_16x16 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_16x32 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_32x16 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_32x32 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_32x64 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_64x32 neon ssse3/;
-specialize qw/aom_smooth_v_predictor_64x64 neon ssse3/;
+specialize qw/aom_smooth_v_predictor_16x8 neon ssse3 avx2/;
+specialize qw/aom_smooth_v_predictor_16x16 neon ssse3 avx2/;
+specialize qw/aom_smooth_v_predictor_16x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_v_predictor_32x16 neon ssse3 avx2/;
+specialize qw/aom_smooth_v_predictor_32x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_v_predictor_32x64 neon ssse3 avx2/;
+specialize qw/aom_smooth_v_predictor_64x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_v_predictor_64x64 neon ssse3 avx2/;
 
 specialize qw/aom_smooth_h_predictor_4x4 neon ssse3/;
 specialize qw/aom_smooth_h_predictor_4x8 neon ssse3/;
 specialize qw/aom_smooth_h_predictor_8x4 neon ssse3/;
 specialize qw/aom_smooth_h_predictor_8x8 neon ssse3/;
 specialize qw/aom_smooth_h_predictor_8x16 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_16x8 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_16x16 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_16x32 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_32x16 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_32x32 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_32x64 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_64x32 neon ssse3/;
-specialize qw/aom_smooth_h_predictor_64x64 neon ssse3/;
+specialize qw/aom_smooth_h_predictor_16x8 neon ssse3 avx2/;
+specialize qw/aom_smooth_h_predictor_16x16 neon ssse3 avx2/;
+specialize qw/aom_smooth_h_predictor_16x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_h_predictor_32x16 neon ssse3 avx2/;
+specialize qw/aom_smooth_h_predictor_32x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_h_predictor_32x64 neon ssse3 avx2/;
+specialize qw/aom_smooth_h_predictor_64x32 neon ssse3 avx2/;
+specialize qw/aom_smooth_h_predictor_64x64 neon ssse3 avx2/;
 
 # TODO(yunqingwang): optimize rectangular DC_PRED to replace division
 # by multiply and shift.
@@ -288,25 +288,25 @@ if ((aom_config("CONFIG_REALTIME_ONLY") ne "yes") || (aom_config("CONFIG_AV1_DEC
   specialize qw/aom_paeth_predictor_64x16 ssse3 avx2 neon/;
 
   specialize qw/aom_smooth_predictor_4x16 neon ssse3/;
-  specialize qw/aom_smooth_predictor_8x32 neon ssse3/;
-  specialize qw/aom_smooth_predictor_16x4 neon ssse3/;
-  specialize qw/aom_smooth_predictor_16x64 neon ssse3/;
-  specialize qw/aom_smooth_predictor_32x8 neon ssse3/;
-  specialize qw/aom_smooth_predictor_64x16 neon ssse3/;
+  specialize qw/aom_smooth_predictor_8x32 neon ssse3 avx2/;
+  specialize qw/aom_smooth_predictor_16x4 neon ssse3 avx2/;
+  specialize qw/aom_smooth_predictor_16x64 neon ssse3 avx2/;
+  specialize qw/aom_smooth_predictor_32x8 neon ssse3 avx2/;
+  specialize qw/aom_smooth_predictor_64x16 neon ssse3 avx2/;
 
   specialize qw/aom_smooth_v_predictor_4x16 neon ssse3/;
-  specialize qw/aom_smooth_v_predictor_8x32 neon ssse3/;
-  specialize qw/aom_smooth_v_predictor_16x4 neon ssse3/;
-  specialize qw/aom_smooth_v_predictor_16x64 neon ssse3/;
-  specialize qw/aom_smooth_v_predictor_32x8 neon ssse3/;
-  specialize qw/aom_smooth_v_predictor_64x16 neon ssse3/;
+  specialize qw/aom_smooth_v_predictor_8x32 neon ssse3 avx2/;
+  specialize qw/aom_smooth_v_predictor_16x4 neon ssse3 avx2/;
+  specialize qw/aom_smooth_v_predictor_16x64 neon ssse3 avx2/;
+  specialize qw/aom_smooth_v_predictor_32x8 neon ssse3 avx2/;
+  specialize qw/aom_smooth_v_predictor_64x16 neon ssse3 avx2/;
 
   specialize qw/aom_smooth_h_predictor_4x16 neon ssse3/;
-  specialize qw/aom_smooth_h_predictor_8x32 neon ssse3/;
-  specialize qw/aom_smooth_h_predictor_16x4 neon ssse3/;
-  specialize qw/aom_smooth_h_predictor_16x64 neon ssse3/;
-  specialize qw/aom_smooth_h_predictor_32x8 neon ssse3/;
-  specialize qw/aom_smooth_h_predictor_64x16 neon ssse3/;
+  specialize qw/aom_smooth_h_predictor_8x32 neon ssse3 avx2/;
+  specialize qw/aom_smooth_h_predictor_16x4 neon ssse3 avx2/;
+  specialize qw/aom_smooth_h_predictor_16x64 neon ssse3 avx2/;
+  specialize qw/aom_smooth_h_predictor_32x8 neon ssse3 avx2/;
+  specialize qw/aom_smooth_h_predictor_64x16 neon ssse3 avx2/;
 
   specialize qw/aom_dc_predictor_4x16 neon sse2/;
   specialize qw/aom_dc_predictor_8x32 neon sse2/;
