@@ -1021,6 +1021,14 @@ static int parse_stream_params(struct AvxEncoderConfig *global,
       config->write_ivf = 0;
     } else if (arg_match(&arg, &g_av1_codec_arg_defs.threads, argi)) {
       config->cfg.g_threads = arg_parse_uint(&arg);
+#if !CONFIG_MULTITHREAD
+      if (config->cfg.g_threads > 1) {
+        aom_tools_warn(
+            "--threads=%u is not supported with CONFIG_MULTITHREAD=0; "
+            "valid values > 1 are clamped to 1.",
+            config->cfg.g_threads);
+      }
+#endif
     } else if (arg_match(&arg, &g_av1_codec_arg_defs.profile, argi)) {
       config->cfg.g_profile = arg_parse_uint(&arg);
     } else if (arg_match(&arg, &g_av1_codec_arg_defs.width, argi)) {

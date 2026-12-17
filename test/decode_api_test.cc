@@ -143,4 +143,17 @@ TEST(DecodeAPI, SetExtRefPtr) {
   EXPECT_EQ(AOM_CODEC_OK, aom_codec_destroy(&dec));
 }
 
+#if !CONFIG_MULTITHREAD
+TEST(DecodeAPI, ClampThreadsWhenSingleThreaded) {
+  aom_codec_dec_cfg_t cfg = {};
+  cfg.threads = 4;
+
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(AOM_CODEC_OK,
+            aom_codec_dec_init(&dec, aom_codec_av1_dx(), &cfg, 0));
+  EXPECT_EQ(dec.config.dec->threads, 1u);
+  EXPECT_EQ(AOM_CODEC_OK, aom_codec_destroy(&dec));
+}
+#endif  // !CONFIG_MULTITHREAD
+
 }  // namespace

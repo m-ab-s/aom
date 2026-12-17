@@ -8991,6 +8991,30 @@ TEST(EncodeAPI, NoRefLastOnSlideChange) {
   }
 }
 
+#if !CONFIG_MULTITHREAD
+TEST(EncodeAPI, ClampThreadsWhenSingleThreaded) {
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(AOM_CODEC_OK, aom_codec_enc_config_default(iface, &cfg, kUsage));
+  cfg.g_threads = 4;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(AOM_CODEC_OK, aom_codec_enc_init(&enc, iface, &cfg, 0));
+  EXPECT_EQ(enc.config.enc->g_threads, 1u);
+
+  // Also verify aom_codec_enc_config_set() clamps g_threads to 1.
+  cfg.g_threads = 2;
+  ASSERT_EQ(AOM_CODEC_OK, aom_codec_enc_config_set(&enc, &cfg));
+  EXPECT_EQ(enc.config.enc->g_threads, 1u);
+
+  // Values above MAX_NUM_THREADS are still rejected.
+  cfg.g_threads = 65;
+  EXPECT_EQ(AOM_CODEC_INVALID_PARAM, aom_codec_enc_config_set(&enc, &cfg));
+
+  EXPECT_EQ(AOM_CODEC_OK, aom_codec_destroy(&enc));
+}
+#endif  // !CONFIG_MULTITHREAD
+
 static void InitRealtimeAomQCqQindexEncoder(
     unsigned int width, unsigned int height, unsigned int aq_mode,
     aom_codec_ctx_t *enc, aom_codec_enc_cfg_t *cfg_out = nullptr) {

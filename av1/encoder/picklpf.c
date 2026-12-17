@@ -12,7 +12,10 @@
 #include <assert.h>
 #include <limits.h>
 
+#include "config/aom_scale_rtcd.h"
+
 #include "aom_dsp/aom_dsp_common.h"
+#include "aom_dsp/psnr.h"
 #include "aom_mem/aom_mem.h"
 #include "aom_ports/mem.h"
 
@@ -24,6 +27,30 @@
 #include "av1/encoder/encoder.h"
 #include "av1/encoder/ethread.h"
 #include "av1/encoder/picklpf.h"
+
+static int64_t picklpf_sse_and_copy(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *sd,
+                                    const YV12_BUFFER_CONFIG *copy_src,
+                                    YV12_BUFFER_CONFIG *copy_dst, int plane,
+                                    int num_workers) {
+  if (num_workers > 1) {
+    return av1_picklpf_sse_and_copy_mt(cpi, sd, copy_src, copy_dst, plane);
+  }
+
+  const AV1_COMMON *const cm = &cpi->common;
+  const int64_t sse = (sd != NULL)
+                          ? aom_get_sse_plane(sd, &cm->cur_frame->buf, plane,
+                                              cm->seq_params->use_highbitdepth)
+                          : 0;
+  if (copy_dst != NULL) {
+    switch (plane) {
+      case 0: aom_yv12_copy_y(copy_src, copy_dst, 0); break;
+      case 1: aom_yv12_copy_u(copy_src, copy_dst, 0); break;
+      case 2: aom_yv12_copy_v(copy_src, copy_dst, 0); break;
+      default: assert(0); break;
+    }
+  }
+  return sse;
+}
 
 static int get_max_filter_level(const AV1_COMP *cpi) {
   if (is_stat_consumption_stage_twopass(cpi)) {
@@ -63,7 +90,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                           : (filter_level[0] == 0);
   if (no_lpf) {
     if (*zero_sse < 0) {
-      *zero_sse = av1_picklpf_sse_and_copy_mt(cpi, sd, NULL, NULL, plane);
+      *zero_sse = picklpf_sse_and_copy(cpi, sd, NULL, NULL, plane, num_workers);
     }
     return *zero_sse;
   }
@@ -75,8 +102,8 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                            plane + 1, partial_frame, mt_info->workers,
                            num_workers, &mt_info->lf_row_sync, lpf_opt_level);
 
-  return av1_picklpf_sse_and_copy_mt(cpi, sd, &cpi->last_frame_uf,
-                                     &cm->cur_frame->buf, plane);
+  return picklpf_sse_and_copy(cpi, sd, &cpi->last_frame_uf, &cm->cur_frame->buf,
+                              plane, num_workers);
 }
 
 static int search_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
@@ -127,8 +154,8 @@ static int search_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
   // Snapshot last_frame_uf once per plane search (reusing dir == 2 for Y).
   if ((plane != 0 || dir == 2) &&
       cpi->sf.lpf_sf.skip_loop_filter_using_filt_error == 0) {
-    av1_picklpf_sse_and_copy_mt(cpi, NULL, &cm->cur_frame->buf,
-                                &cpi->last_frame_uf, plane);
+    picklpf_sse_and_copy(cpi, NULL, &cm->cur_frame->buf, &cpi->last_frame_uf,
+                         plane, cpi->mt_info.num_mod_workers[MOD_LPF]);
   }
   best_err =
       try_filter_frame(sd, cpi, filt_mid, partial_frame, plane, dir, zero_sse);
@@ -360,9 +387,11 @@ void av1_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi,
     int64_t best_filter_sse[MAX_MB_PLANE] = { 0 };
 
     if (cpi->sf.lpf_sf.skip_loop_filter_using_filt_error >= 1) {
+      const int num_workers = cpi->mt_info.num_mod_workers[MOD_LPF];
       for (int plane = 0; plane < num_planes; plane++) {
-        zero_filter_sse[plane] = av1_picklpf_sse_and_copy_mt(
-            cpi, sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+        zero_filter_sse[plane] =
+            picklpf_sse_and_copy(cpi, sd, &cm->cur_frame->buf,
+                                 &cpi->last_frame_uf, plane, num_workers);
       }
     }
 

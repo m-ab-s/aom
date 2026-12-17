@@ -101,6 +101,9 @@ static aom_codec_err_t decoder_init(aom_codec_ctx_t *ctx) {
     priv->cfg.allow_lowbitdepth = !FORCE_HIGHBITDEPTH_DECODING;
     if (ctx->config.dec) {
       priv->cfg = *ctx->config.dec;
+#if !CONFIG_MULTITHREAD
+      if (priv->cfg.threads > 1) priv->cfg.threads = 1;
+#endif
       ctx->config.dec = &priv->cfg;
     }
     priv->num_grain_image_frame_buffers = 0;

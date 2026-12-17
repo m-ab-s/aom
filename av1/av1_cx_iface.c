@@ -1177,8 +1177,7 @@ static void update_default_encoder_config(const cfg_options_t *cfg,
   extra_cfg->reduced_tx_type_set = cfg->reduced_tx_type_set;
 }
 
-static void set_encoder_config(AV1EncoderConfig *oxcf,
-                               const aom_codec_enc_cfg_t *cfg,
+static void set_encoder_config(AV1EncoderConfig *oxcf, aom_codec_enc_cfg_t *cfg,
                                struct av1_extracfg *extra_cfg) {
   if (cfg->encoder_cfg.init_by_cfg_file) {
     update_default_encoder_config(&cfg->encoder_cfg, extra_cfg);
@@ -1204,6 +1203,9 @@ static void set_encoder_config(AV1EncoderConfig *oxcf,
   ToolCfg *const tool_cfg = &oxcf->tool_cfg;
 
   oxcf->profile = cfg->g_profile;
+#if !CONFIG_MULTITHREAD
+  if (cfg->g_threads > 1) cfg->g_threads = 1;
+#endif
   oxcf->max_threads = (int)cfg->g_threads;
 
   switch (cfg->g_usage) {
@@ -1679,8 +1681,9 @@ static void set_encoder_config(AV1EncoderConfig *oxcf,
 
 AV1EncoderConfig av1_get_encoder_config(const aom_codec_enc_cfg_t *cfg) {
   AV1EncoderConfig oxcf;
+  aom_codec_enc_cfg_t local_cfg = *cfg;
   struct av1_extracfg extra_cfg = default_extra_cfg;
-  set_encoder_config(&oxcf, cfg, &extra_cfg);
+  set_encoder_config(&oxcf, &local_cfg, &extra_cfg);
   return oxcf;
 }
 
