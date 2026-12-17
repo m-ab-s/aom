@@ -449,8 +449,8 @@ static bool is_prediction_copied(const MACROBLOCK *x, const MB_MODE_INFO *mbmi,
          mbmi->motion_mode == SIMPLE_TRANSLATION && mbmi->mv[0].as_int == 0;
 }
 
-static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
-                              ThreadData *td, TokenExtra **t, RUN_TYPE dry_run,
+static void encode_superblock(const AV1_COMP *const cpi, ThreadData *td,
+                              TokenExtra **t, RUN_TYPE dry_run,
                               BLOCK_SIZE bsize, int *rate) {
   const AV1_COMMON *const cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
@@ -499,7 +499,7 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
         if (mbmi->palette_mode_info.palette_size[plane] > 0) {
           if (!dry_run) {
             av1_tokenize_color_map(x, plane, t, bsize, mbmi->tx_size,
-                                   PALETTE_MAP, tile_data->allow_update_cdf,
+                                   PALETTE_MAP, x->sb_allow_update_cdf,
                                    td->counts);
           } else if (dry_run == DRY_RUN_COSTCOEFFS) {
             *rate +=
@@ -510,7 +510,7 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
     }
 
     av1_update_intra_mb_txb_context(cpi, td, dry_run, bsize,
-                                    tile_data->allow_update_cdf);
+                                    x->sb_allow_update_cdf);
     if (!dry_run) {
       if (txfm_params->tx_mode_search_type == TX_MODE_SELECT &&
           !xd->lossless[mbmi->segment_id] && mbmi->bsize > BLOCK_4X4) {
@@ -522,9 +522,9 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
           const int depth = tx_size_to_depth(mbmi->tx_size, bsize);
           const int32_t tx_size_cat = bsize_to_tx_size_cat(bsize);
           ++td->counts->intra_tx_size[tx_size_cat][tx_size_ctx][depth];
-          if (tile_data->allow_update_cdf) {
+          if (x->sb_allow_update_cdf) {
 #else
-          if (tile_data->allow_update_cdf) {
+          if (x->sb_allow_update_cdf) {
             const int tx_size_ctx = get_tx_size_context(xd);
             const int depth = tx_size_to_depth(mbmi->tx_size, bsize);
 #endif
@@ -628,7 +628,7 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
 
     av1_encode_sb(cpi, x, bsize, dry_run);
     av1_tokenize_sb_vartx(cpi, td, dry_run, bsize, rate,
-                          tile_data->allow_update_cdf);
+                          x->sb_allow_update_cdf);
   }
 
   if (!dry_run) {
@@ -637,7 +637,7 @@ static void encode_superblock(const AV1_COMP *const cpi, TileDataEnc *tile_data,
         !xd->lossless[mbmi->segment_id] && mbmi->bsize > BLOCK_4X4 &&
         !(mbmi->skip_txfm || seg_skip)) {
       tx_partition_count_update(cm, x, bsize, td->counts,
-                                tile_data->allow_update_cdf);
+                                x->sb_allow_update_cdf);
       assert(IMPLIES(is_rect_tx(mbmi->tx_size), is_rect_tx_allowed(xd, mbmi)));
     } else {
       TX_SIZE intra_tx_size;
@@ -2072,7 +2072,7 @@ static void encode_b(const AV1_COMP *const cpi, TileDataEnc *tile_data,
             (cm->seq_params->subsampling_x + cm->seq_params->subsampling_y)));
   }
 
-  encode_superblock(cpi, tile_data, td, tp, dry_run, bsize, rate);
+  encode_superblock(cpi, td, tp, dry_run, bsize, rate);
 
   if (!dry_run) {
     const int subsampling_x = cm->seq_params->subsampling_x;
@@ -2145,7 +2145,7 @@ static void encode_b(const AV1_COMP *const cpi, TileDataEnc *tile_data,
       }
     }
 
-    if (tile_data->allow_update_cdf) update_stats(&cpi->common, td);
+    if (x->sb_allow_update_cdf) update_stats(&cpi->common, td);
 
     // Gather obmc and warped motion count to update the probability.
     if ((cpi->sf.inter_sf.prune_obmc_prob_thresh > 0 &&
@@ -2214,7 +2214,7 @@ static void encode_sb_ex(const AV1_COMP *const cpi, ThreadData *td,
 #if CONFIG_ENTROPY_STATS
       td->counts->partition[ctx][partition]++;
 #endif
-      if (tile_data->allow_update_cdf) {
+      if (x->sb_allow_update_cdf) {
         FRAME_CONTEXT *fc = xd->tile_ctx;
         assert(mi_size_wide[bsize] == mi_size_high[bsize]);
         if (bsize <= BLOCK_8X8) {
@@ -2614,8 +2614,7 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         RD_STATS tmp_rdc;
         av1_init_rd_stats(&tmp_rdc);
         av1_update_state(cpi, td, ctx_h0, mi_row, mi_col, subsize, 1);
-        encode_superblock(cpi, tile_data, td, tp, DRY_RUN_NORMAL, subsize,
-                          NULL);
+        encode_superblock(cpi, td, tp, DRY_RUN_NORMAL, subsize, NULL);
         PICK_MODE_CONTEXT *const ctx_h1 =
             get_or_reset_pmc_rd(cpi, td, &pc_tree->horizontal[1], subsize);
         pick_sb_modes(cpi, tile_data, x, mi_row + hbs, mi_col, &tmp_rdc,
@@ -2645,8 +2644,7 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         RD_STATS tmp_rdc;
         av1_init_rd_stats(&tmp_rdc);
         av1_update_state(cpi, td, ctx_v0, mi_row, mi_col, subsize, 1);
-        encode_superblock(cpi, tile_data, td, tp, DRY_RUN_NORMAL, subsize,
-                          NULL);
+        encode_superblock(cpi, td, tp, DRY_RUN_NORMAL, subsize, NULL);
         PICK_MODE_CONTEXT *const ctx_v1 =
             get_or_reset_pmc_rd(cpi, td, &pc_tree->vertical[1], subsize);
         pick_sb_modes(cpi, tile_data, x, mi_row, mi_col + hbs, &tmp_rdc,
@@ -2854,7 +2852,7 @@ static void encode_b_nonrd(const AV1_COMP *const cpi, TileDataEnc *tile_data,
   }
 
   if (!is_inter_block(xd->mi[0])) xd->mi[0]->skip_txfm = 0;
-  encode_superblock(cpi, tile_data, td, tp, dry_run, bsize, rate);
+  encode_superblock(cpi, td, tp, dry_run, bsize, rate);
   if (!dry_run) {
     update_cb_offsets(x, bsize, subsampling_x, subsampling_y);
     // A coded block can change LAST for the next frame, see SbUvSad.
@@ -2904,7 +2902,7 @@ static void encode_b_nonrd(const AV1_COMP *const cpi, TileDataEnc *tile_data,
       int32_t blocks = mi_size_high[bsize] * mi_size_wide[bsize];
       rdc->newmv_or_intra_blocks += blocks;
     }
-    if (tile_data->allow_update_cdf) update_stats(&cpi->common, td);
+    if (x->sb_allow_update_cdf) update_stats(&cpi->common, td);
   }
   if ((cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ ||
        cpi->active_map.enabled || cpi->roi.enabled) &&
@@ -4644,8 +4642,7 @@ static int rd_try_subblock(const PartSearchFixedCtx *sctx, int is_last,
 
   if (!is_last) {
     av1_update_state(cpi, td, this_ctx, mi_row, mi_col, subsize, 1);
-    encode_superblock(cpi, tile_data, td, sctx->tp, DRY_RUN_NORMAL, subsize,
-                      NULL);
+    encode_superblock(cpi, td, sctx->tp, DRY_RUN_NORMAL, subsize, NULL);
   }
 
   x->rdmult = orig_mult;
@@ -5011,7 +5008,6 @@ static void rectangular_partition_search(
   }
   AV1_COMP *const cpi = sctx->cpi;
   ThreadData *const td = sctx->td;
-  TileDataEnc *const tile_data = sctx->tile_data;
   PartitionBlkParams blk_params = part_search_state->part_blk_params;
   RD_STATS *sum_rdc = &part_search_state->sum_rdc;
   const int rect_partition_type[NUM_RECT_PARTS] = { PARTITION_HORZ,
@@ -5090,8 +5086,8 @@ static void rectangular_partition_search(
       }
       av1_update_state(cpi, td, cur_ctx[i][sub_part_idx][0], blk_params.mi_row,
                        blk_params.mi_col, blk_params.subsize, DRY_RUN_NORMAL);
-      encode_superblock(cpi, tile_data, td, sctx->tp, DRY_RUN_NORMAL,
-                        blk_params.subsize, NULL);
+      encode_superblock(cpi, td, sctx->tp, DRY_RUN_NORMAL, blk_params.subsize,
+                        NULL);
 
       // Second sub-partition evaluation in HORZ / VERT partition type.
       sub_part_idx = 1;

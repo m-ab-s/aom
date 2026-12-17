@@ -709,6 +709,8 @@ void FillCostUpdPatternImage8(aom_image_t *img, int frame_idx) {
 }
 
 constexpr unsigned int kCostUpdSb = 0u;
+constexpr unsigned int kCostUpdSbRow = 1u;
+constexpr unsigned int kCostUpdTile = 2u;
 constexpr unsigned int kCostUpdOff = 3u;
 
 struct CostUpdFrameResult {
@@ -865,6 +867,191 @@ TEST(AVxEncoderThreadCostUpdTest, IntraOnlyModeCostUpdOffDeterminism) {
       });
 }
 
+struct CostUpdFrameFreqs {
+  unsigned int coeff;
+  unsigned int mode;
+  unsigned int mv;
+  unsigned int dv;
+};
+
+struct LightConePoolTestConfig {
+  unsigned int usage = AOM_USAGE_REALTIME;
+  int cpu_used = 7;
+  int width = 768;
+  int height = 192;
+  int tile_cols_log2 = 0;
+  int tile_rows_log2 = 0;
+  bool enable_restoration = false;
+  bool enable_intrabc = false;
+  bool match_row_mt_0 = false;
+  bool all_keyframes = false;
+  CostUpdFrameFreqs freqs[5] = {};
+};
+
+LightConePoolTestConfig MakeUniformLightConeCfg(unsigned int usage,
+                                                int cpu_used, int width,
+                                                int height,
+                                                const unsigned int freqs[5]) {
+  LightConePoolTestConfig cfg;
+  cfg.usage = usage;
+  cfg.cpu_used = cpu_used;
+  cfg.width = width;
+  cfg.height = height;
+  for (int f = 0; f < 5; ++f) {
+    cfg.freqs[f] = { freqs[f], freqs[f], freqs[f], freqs[f] };
+  }
+  return cfg;
+}
+
+void EncodeLightConePoolSequence(const LightConePoolTestConfig &test_cfg,
+                                 unsigned int threads, unsigned int row_mt,
+                                 std::vector<CostUpdFrameResult> *results) {
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  const int num_frames = 5;
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, test_cfg.usage),
+            AOM_CODEC_OK);
+  cfg.g_w = test_cfg.width;
+  cfg.g_h = test_cfg.height;
+  cfg.g_threads = threads;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_pass = AOM_RC_ONE_PASS;
+  cfg.rc_end_usage = AOM_Q;
+
+  ScopedCostUpdImage scoped_img;
+  scoped_img.img = aom_img_alloc(nullptr, AOM_IMG_FMT_I420, test_cfg.width,
+                                 test_cfg.height, 1);
+  ASSERT_NE(scoped_img.img, nullptr);
+
+  ScopedCostUpdCodec enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc.ctx, iface, &cfg, 0), AOM_CODEC_OK);
+  enc.initialized = true;
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ROW_MT, row_mt), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CPUUSED, test_cfg.cpu_used),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CQ_LEVEL, 32u), AOM_CODEC_OK);
+  if (test_cfg.usage != AOM_USAGE_REALTIME) {
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_RESTORATION,
+                                test_cfg.enable_restoration ? 1u : 0u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_INTRABC,
+                                test_cfg.enable_intrabc ? 1 : 0),
+              AOM_CODEC_OK);
+    if (test_cfg.enable_intrabc) {
+      ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TUNE_CONTENT,
+                                  static_cast<int>(AOM_CONTENT_SCREEN)),
+                AOM_CODEC_OK);
+    }
+  }
+  ASSERT_EQ(
+      aom_codec_control(&enc.ctx, AV1E_SET_SUPERBLOCK_SIZE,
+                        static_cast<unsigned int>(AOM_SUPERBLOCK_SIZE_64X64)),
+      AOM_CODEC_OK);
+  ASSERT_EQ(
+      aom_codec_control(&enc.ctx, AV1E_SET_TILE_COLUMNS,
+                        static_cast<unsigned int>(test_cfg.tile_cols_log2)),
+      AOM_CODEC_OK);
+  ASSERT_EQ(
+      aom_codec_control(&enc.ctx, AV1E_SET_TILE_ROWS,
+                        static_cast<unsigned int>(test_cfg.tile_rows_log2)),
+      AOM_CODEC_OK);
+
+  for (int f = 0; f < num_frames; ++f) {
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_COEFF_COST_UPD_FREQ,
+                                test_cfg.freqs[f].coeff),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_MODE_COST_UPD_FREQ,
+                                test_cfg.freqs[f].mode),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_MV_COST_UPD_FREQ,
+                                test_cfg.freqs[f].mv),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_DV_COST_UPD_FREQ,
+                                test_cfg.freqs[f].dv),
+              AOM_CODEC_OK);
+    const aom_enc_frame_flags_t flags =
+        (test_cfg.all_keyframes || f == 2) ? AOM_EFLAG_FORCE_KF : 0;
+    FillCostUpdPatternImage8(scoped_img.img, f);
+    ASSERT_NO_FATAL_FAILURE(
+        EncodeCostUpdFrameCollect(&enc.ctx, scoped_img.img, f, flags, results));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeCostUpdFrameCollect(&enc.ctx, nullptr, 0, 0, results));
+}
+
+// Covers multi-threaded determinism (2T vs 4T) and row_ctx_pool bounds across
+// mode/geometry transitions, plus row_mt=0 parity where outputs are equivalent
+// (NONE frames and single-SB-column tiles; multi-column SBROW parity is
+// established by paired bit-exact encode checks).
+void VerifyRowMtLightConePool(const LightConePoolTestConfig &test_cfg) {
+  std::vector<CostUpdFrameResult> ref_2t;
+  ASSERT_NO_FATAL_FAILURE(
+      EncodeLightConePoolSequence(test_cfg, 2u, 1u, &ref_2t));
+  ASSERT_EQ(ref_2t.size(), 5u);
+
+  if (test_cfg.match_row_mt_0) {
+    std::vector<CostUpdFrameResult> ref_1t_rmt0;
+    ASSERT_NO_FATAL_FAILURE(
+        EncodeLightConePoolSequence(test_cfg, 1u, 0u, &ref_1t_rmt0));
+    ASSERT_EQ(ref_1t_rmt0.size(), 5u);
+    EXPECT_EQ(ref_1t_rmt0, ref_2t)
+        << "row_mt=0 (1T) vs row_mt=1 (2T) mismatch usage=" << test_cfg.usage
+        << " " << test_cfg.width << "x" << test_cfg.height;
+  }
+
+  for (int run = 0; run < 2; ++run) {
+    std::vector<CostUpdFrameResult> run_4t;
+    ASSERT_NO_FATAL_FAILURE(
+        EncodeLightConePoolSequence(test_cfg, 4u, 1u, &run_4t));
+    EXPECT_EQ(ref_2t, run_4t)
+        << "usage=" << test_cfg.usage << " " << test_cfg.width << "x"
+        << test_cfg.height << " run=" << run;
+  }
+}
+
+TEST(AVxEncoderThreadCostUpdTest, RowMtLightConePoolRealtime) {
+  // Transitions across SBROW <-> NONE <-> FULL <-> NONE -> SBROW.
+  const unsigned int kMixFreqs[5] = { kCostUpdSbRow, kCostUpdTile, kCostUpdSb,
+                                      kCostUpdOff, kCostUpdSbRow };
+  const unsigned int kNoneFreqs[5] = { kCostUpdTile, kCostUpdOff, kCostUpdTile,
+                                       kCostUpdOff, kCostUpdTile };
+  // Transitions across SBROW <-> NONE <-> FULL <-> NONE -> SBROW on non-64-
+  // aligned dimensions (exercising av1_get_sb_rows_in_tile() rounding,
+  // sb_rows_below > 0 bounds, and light-cone max_cols > max_rows shrinkage).
+  const LightConePoolTestConfig mix_cfg =
+      MakeUniformLightConeCfg(AOM_USAGE_REALTIME, 7, 770, 194, kMixFreqs);
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(mix_cfg));
+
+  // Single-SB-column tiles (sb_cols_in_tile == 1 -> 1x4 SBs/tile) match
+  // single-threaded row_mt=0.
+  LightConePoolTestConfig one_col_cfg =
+      MakeUniformLightConeCfg(AOM_USAGE_REALTIME, 7, 256, 256, kMixFreqs);
+  one_col_cfg.tile_cols_log2 = 2;
+  one_col_cfg.match_row_mt_0 = true;
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(one_col_cfg));
+
+  // Multi-column NONE frames also match single-threaded row_mt=0.
+  LightConePoolTestConfig none_cfg =
+      MakeUniformLightConeCfg(AOM_USAGE_REALTIME, 7, 768, 192, kNoneFreqs);
+  none_cfg.match_row_mt_0 = true;
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(none_cfg));
+
+  // RT intra-only keyframes with MV=SB keep delay_wait_for_top_right_sb() == 0
+  // (allow_update_cdf == 1) while av1_get_cdf_update_dep() returns NONE.
+  LightConePoolTestConfig intra_mv_sb_none_cfg;
+  intra_mv_sb_none_cfg.usage = AOM_USAGE_REALTIME;
+  intra_mv_sb_none_cfg.cpu_used = 7;
+  intra_mv_sb_none_cfg.width = 256;
+  intra_mv_sb_none_cfg.height = 192;
+  intra_mv_sb_none_cfg.match_row_mt_0 = true;
+  intra_mv_sb_none_cfg.all_keyframes = true;
+  for (int f = 0; f < 5; ++f) {
+    intra_mv_sb_none_cfg.freqs[f] = { kCostUpdTile, kCostUpdTile, kCostUpdSb,
+                                      kCostUpdTile };
+  }
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(intra_mv_sb_none_cfg));
+}
+
 #if !CONFIG_REALTIME_ONLY
 
 TEST(AVxEncoderThreadCostUpdTest, GoodModeCostUpdOffAcrossKeyframeDeterminism) {
@@ -888,6 +1075,75 @@ TEST(AVxEncoderThreadCostUpdTest, GoodModeCostUpdOffAcrossKeyframeDeterminism) {
                   0u);
       });
 }
+
+// Excluded under Valgrind because multi-frame GOOD/ALL_INTRA MT encodes take
+// ~8.5s natively (several minutes under Valgrind); RT checks remain active.
+#if !defined(AOM_VALGRIND_BUILD)
+TEST(AVxEncoderThreadCostUpdTest, RowMtLightConePoolGoodAndAllIntra) {
+  const unsigned int kMixFreqs[5] = { kCostUpdSbRow, kCostUpdTile, kCostUpdSb,
+                                      kCostUpdOff, kCostUpdSbRow };
+  const unsigned int kNoneFreqs[5] = { kCostUpdTile, kCostUpdOff, kCostUpdTile,
+                                       kCostUpdOff, kCostUpdTile };
+  // Non-64-aligned dimensions exercise av1_get_sb_rows_in_tile() rounding and
+  // bottom-edge sb_rows_below > 0 bounds across SBROW <-> NONE <-> FULL.
+  LightConePoolTestConfig good_mix =
+      MakeUniformLightConeCfg(AOM_USAGE_GOOD_QUALITY, 4, 770, 194, kMixFreqs);
+  good_mix.enable_restoration = true;
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(good_mix));
+
+  // Verify loop-restoration td->tctx seeding when row_ctx == NULL under NONE.
+  LightConePoolTestConfig good_none =
+      MakeUniformLightConeCfg(AOM_USAGE_GOOD_QUALITY, 4, 768, 192, kNoneFreqs);
+  good_none.enable_restoration = true;
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(good_none));
+
+  // Asymmetric frequencies exercising || intra_only (MV=SB on KF f=0,2),
+  // || no_intrabc (DV=SB on KF f=0,2 with intrabc=false and inter f=1,4),
+  // and FULL fallback (f=3: MV=SB, DV=TILE).
+  LightConePoolTestConfig good_asym;
+  good_asym.usage = AOM_USAGE_GOOD_QUALITY;
+  good_asym.cpu_used = 2;
+  good_asym.width = 256;
+  good_asym.height = 128;
+  good_asym.enable_restoration = true;
+  good_asym.freqs[0] = { kCostUpdTile, kCostUpdTile, kCostUpdSb, kCostUpdSb };
+  good_asym.freqs[1] = { kCostUpdSbRow, kCostUpdTile, kCostUpdSbRow,
+                         kCostUpdSb };
+  good_asym.freqs[2] = { kCostUpdSbRow, kCostUpdSbRow, kCostUpdSb, kCostUpdSb };
+  good_asym.freqs[3] = { kCostUpdTile, kCostUpdTile, kCostUpdSb, kCostUpdTile };
+  good_asym.freqs[4] = { kCostUpdOff, kCostUpdTile, kCostUpdTile, kCostUpdSb };
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(good_asym));
+
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(
+      MakeUniformLightConeCfg(AOM_USAGE_ALL_INTRA, 6, 768, 192, kMixFreqs)));
+
+  // Asymmetric COEFF/MODE + intra MV=SB (DV is fixed to OFF in ALL_INTRA).
+  LightConePoolTestConfig ai_asym;
+  ai_asym.usage = AOM_USAGE_ALL_INTRA;
+  ai_asym.cpu_used = 6;
+  ai_asym.width = 768;
+  ai_asym.height = 192;
+  ai_asym.freqs[0] = { kCostUpdTile, kCostUpdTile, kCostUpdSb, kCostUpdSb };
+  ai_asym.freqs[1] = { kCostUpdSbRow, kCostUpdSbRow, kCostUpdSb, kCostUpdSb };
+  ai_asym.freqs[2] = { kCostUpdTile, kCostUpdOff, kCostUpdSb, kCostUpdSb };
+  ai_asym.freqs[3] = { kCostUpdOff, kCostUpdTile, kCostUpdSb, kCostUpdSb };
+  ai_asym.freqs[4] = { kCostUpdSbRow, kCostUpdTile, kCostUpdSb, kCostUpdSb };
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(ai_asym));
+
+  LightConePoolTestConfig ai_intrabc =
+      MakeUniformLightConeCfg(AOM_USAGE_ALL_INTRA, 6, 256, 256, kMixFreqs);
+  ai_intrabc.tile_cols_log2 = 1;
+  ai_intrabc.tile_rows_log2 = 1;
+  ai_intrabc.enable_intrabc = true;
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(ai_intrabc));
+
+  LightConePoolTestConfig ai_one_col =
+      MakeUniformLightConeCfg(AOM_USAGE_ALL_INTRA, 6, 256, 64, kMixFreqs);
+  ai_one_col.tile_cols_log2 = 2;
+  ai_one_col.match_row_mt_0 = true;
+  ASSERT_NO_FATAL_FAILURE(VerifyRowMtLightConePool(ai_one_col));
+}
+#endif  // !defined(AOM_VALGRIND_BUILD)
 
 // The AVxEncoderThreadTestLarge takes up ~14% of total run-time of the
 // Valgrind long tests. Exclude it; the smaller tests are still run.

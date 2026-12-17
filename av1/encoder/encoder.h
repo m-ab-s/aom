@@ -1550,12 +1550,19 @@ typedef struct {
    */
   int allocated_rows;
   /*!
-   * Number of columns for which entropy context memory is allocated
-   * per tile. During encode stage, this equals the maximum number of
-   * superblock columns in a tile minus 1. The entropy context memory
-   * is not allocated during first-pass/look-ahead stage.
+   * Cached max superblock columns per tile minus 1 (realloc key; actual
+   * entropy context slot count is tracked by allocated_row_ctx_per_tile).
    */
   int allocated_cols;
+  /*!
+   * Number of FRAME_CONTEXT slots allocated per tile in row_ctx_pool.
+   */
+  int allocated_row_ctx_per_tile;
+  /*!
+   * Contiguous row_ctx allocation shared across all tiles, sliced per tile
+   * into TileDataEnc::row_ctx.
+   */
+  FRAME_CONTEXT *row_ctx_pool;
 
   /*!
    * thread_id_to_tile_id[i] indicates the tile id assigned to the ith thread.
@@ -4789,6 +4796,52 @@ static inline char const *get_frame_type_enum(int type) {
   return "error";
 }
 #endif
+
+/*!
+ * Dependency level of intra-tile CDF updates into downstream cost tables.
+ * NONE: cost updates are <= TILE, so no SB CDF updates reach any cost table.
+ * SBROW: cost updates are <= SBROW, so cost tables only read tile_ctx at
+ * col 0 of each SB row (and last SB row updates reach nothing).
+ * FULL: per-SB cost updates or CONFIG_ENTROPY_STATS=1 require full CDFs.
+ */
+typedef enum {
+  CDF_UPDATE_DEP_NONE = 0,
+  CDF_UPDATE_DEP_SBROW = 1,
+  CDF_UPDATE_DEP_FULL = 2,
+} CDF_UPDATE_DEP;
+
+#if !CONFIG_ENTROPY_STATS
+// Compare is_mode_coeff_dv_upd_freq_tile_or_off() in encodeframe.c, which omits
+// the !av1_allow_intrabc() exemption.
+static inline bool cost_upd_levels_at_most(
+    const AV1_COMP *cpi, bool no_intrabc, bool intra_only,
+    INTERNAL_COST_UPDATE_TYPE max_level) {
+  return cpi->sf.inter_sf.coeff_cost_upd_level <= max_level &&
+         cpi->sf.inter_sf.mode_cost_upd_level <= max_level &&
+         (cpi->sf.intra_sf.dv_cost_upd_level <= max_level || no_intrabc) &&
+         (cpi->sf.inter_sf.mv_cost_upd_level <= max_level || intra_only);
+}
+#endif  // !CONFIG_ENTROPY_STATS
+
+static inline CDF_UPDATE_DEP av1_get_cdf_update_dep(const AV1_COMP *cpi) {
+#if CONFIG_ENTROPY_STATS
+  (void)cpi;
+  return CDF_UPDATE_DEP_FULL;
+#else
+  const AV1_COMMON *const cm = &cpi->common;
+  const bool no_intrabc = !av1_allow_intrabc(cm);
+  const bool intra_only = frame_is_intra_only(cm) != 0;
+  if (cost_upd_levels_at_most(cpi, no_intrabc, intra_only,
+                              INTERNAL_COST_UPD_TILE)) {
+    return CDF_UPDATE_DEP_NONE;
+  }
+  if (cost_upd_levels_at_most(cpi, no_intrabc, intra_only,
+                              INTERNAL_COST_UPD_SBROW)) {
+    return CDF_UPDATE_DEP_SBROW;
+  }
+  return CDF_UPDATE_DEP_FULL;
+#endif  // CONFIG_ENTROPY_STATS
+}
 
 /*!\endcond */
 

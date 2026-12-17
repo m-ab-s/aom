@@ -15,6 +15,8 @@
 #ifndef AOM_AV1_ENCODER_BLOCK_H_
 #define AOM_AV1_ENCODER_BLOCK_H_
 
+#include <stdbool.h>
+
 #include "av1/common/blockd.h"
 #include "av1/common/entropymv.h"
 #include "av1/common/entropy.h"
@@ -961,6 +963,14 @@ typedef struct macroblock {
 
   //! Entropy context for the current row.
   FRAME_CONTEXT *row_ctx;
+  /*! \brief Whether per-SB CDF updates stay reachable downstream.
+   *
+   * Populated per superblock by encode_sb_row() before encoding; unlike
+   * TileDataEnc::allow_update_cdf (which also gates direct_partition_merging),
+   * this only gates unreachable CDF updates (pruning is disabled under
+   * CONFIG_ENTROPY_STATS=1).
+   */
+  bool sb_allow_update_cdf;
   /*! \brief Entropy context for the current tile.
    *
    * This context will be used to update color_map_cdf pointer which would be

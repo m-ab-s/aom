@@ -245,32 +245,55 @@ static inline int get_sb_rows_in_frame(AV1_COMMON *cm) {
                            cm->seq_params->mib_size_log2);
 }
 
+static int compute_needed_row_ctx_per_tile(const AV1_COMP *cpi, int max_rows,
+                                           int max_cols, int alloc_row_ctx) {
+  if (!alloc_row_ctx || max_rows <= 1) return 0;
+  const CDF_UPDATE_DEP cdf_dep = av1_get_cdf_update_dep(cpi);
+  if (cdf_dep == CDF_UPDATE_DEP_NONE) return 0;
+  assert(max_cols > 0);
+  if (cdf_dep == CDF_UPDATE_DEP_SBROW) {
+    // For sb_row >= 1, sb_rows_below <= max_rows - 2, so non-last cols read
+    // row_ctx[c] with c < min(max_cols - 1, max_rows - 1); writes use
+    // row_ctx[c - 1] with c <= min(max_cols - 1, max_rows - 1) (or [0] if
+    // max_cols == 1).
+    return clamp(max_cols - 1, 1, max_rows - 1);
+  }
+  return AOMMAX(1, max_cols - 1);
+}
+
 static void row_mt_mem_alloc(AV1_COMP *cpi, int max_rows, int max_cols,
                              int alloc_row_ctx) {
   struct AV1Common *cm = &cpi->common;
   AV1EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
+  const int total_tiles = tile_cols * tile_rows;
   int tile_col, tile_row;
 
   av1_row_mt_mem_dealloc(cpi);
 
+  const int row_ctx_per_tile =
+      compute_needed_row_ctx_per_tile(cpi, max_rows, max_cols, alloc_row_ctx);
+  size_t pool_bytes = 0;
+  if (row_ctx_per_tile > 0) {
+    assert(total_tiles > 0);
+    if ((size_t)row_ctx_per_tile >
+        SIZE_MAX / sizeof(*enc_row_mt->row_ctx_pool) / (size_t)total_tiles) {
+      aom_internal_error(cm->error, AOM_CODEC_MEM_ERROR,
+                         "Failed to allocate row_ctx_pool");
+    }
+    pool_bytes = (size_t)total_tiles * (size_t)row_ctx_per_tile *
+                 sizeof(*enc_row_mt->row_ctx_pool);
+  }
+
   // Allocate memory for row based multi-threading
-  assert(cpi->allocated_tiles == tile_cols * tile_rows);
+  assert(cpi->allocated_tiles == total_tiles);
   for (tile_row = 0; tile_row < tile_rows; tile_row++) {
     for (tile_col = 0; tile_col < tile_cols; tile_col++) {
       int tile_index = tile_row * tile_cols + tile_col;
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
-
+      this_tile->row_ctx = NULL;
       row_mt_sync_mem_alloc(&this_tile->row_mt_sync, cm, max_rows);
-
-      if (alloc_row_ctx) {
-        assert(max_cols > 0);
-        const int num_row_ctx = AOMMAX(1, (max_cols - 1));
-        CHECK_MEM_ERROR(cm, this_tile->row_ctx,
-                        (FRAME_CONTEXT *)aom_memalign(
-                            16, num_row_ctx * sizeof(*this_tile->row_ctx)));
-      }
     }
   }
   enc_row_mt->allocated_tile_cols = tile_cols;
@@ -283,6 +306,19 @@ static void row_mt_mem_alloc(AV1_COMP *cpi, int max_rows, int max_cols,
   enc_row_mt->allocated_rows = max_rows;
   enc_row_mt->allocated_cols = max_cols - 1;
   enc_row_mt->allocated_sb_rows = sb_rows;
+
+  // Allocate and slice row_ctx_pool after all error-prone allocations so
+  // OOM longjmp recovery can never leave dangling TileDataEnc::row_ctx.
+  if (pool_bytes > 0) {
+    CHECK_MEM_ERROR(cm, enc_row_mt->row_ctx_pool,
+                    (FRAME_CONTEXT *)aom_memalign(64, pool_bytes));
+    FRAME_CONTEXT *row_ctx_ptr = enc_row_mt->row_ctx_pool;
+    for (int tile_index = 0; tile_index < total_tiles; tile_index++) {
+      cpi->tile_data[tile_index].row_ctx = row_ctx_ptr;
+      row_ctx_ptr += row_ctx_per_tile;
+    }
+  }
+  enc_row_mt->allocated_row_ctx_per_tile = row_ctx_per_tile;
 }
 
 void av1_row_mt_mem_dealloc(AV1_COMP *cpi) {
@@ -298,13 +334,12 @@ void av1_row_mt_mem_dealloc(AV1_COMP *cpi) {
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
 
       av1_row_mt_sync_mem_dealloc(&this_tile->row_mt_sync);
-
-      if (cpi->oxcf.algo_cfg.cdf_update_mode) {
-        aom_free(this_tile->row_ctx);
-        this_tile->row_ctx = NULL;
-      }
+      this_tile->row_ctx = NULL;
     }
   }
+  aom_free(enc_row_mt->row_ctx_pool);
+  enc_row_mt->row_ctx_pool = NULL;
+  enc_row_mt->allocated_row_ctx_per_tile = 0;
   enc_row_mt->allocated_tile_cols = 0;
   enc_row_mt->allocated_tile_rows = 0;
   aom_free(enc_row_mt->num_tile_cols_done);
@@ -715,11 +750,16 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     td->mb.tile_pb_ctx = &this_tile->tctx;
     td->abs_sum_level = 0;
 
-    if (this_tile->allow_update_cdf) {
+    if (this_tile->allow_update_cdf &&
+        av1_get_cdf_update_dep(cpi) != CDF_UPDATE_DEP_NONE) {
       td->mb.row_ctx = this_tile->row_ctx;
       if (current_mi_row == tile_info->mi_row_start)
         *td->mb.e_mbd.tile_ctx = this_tile->tctx;
     } else {
+      // NONE uses 0 row_ctx_pool slots (compute_needed_row_ctx_per_tile);
+      // encode_sb_row() skips row_ctx access and loop-restoration rate costing
+      // uses tile_ctx seeded here from this_tile->tctx.
+      td->mb.row_ctx = NULL;
       *td->mb.e_mbd.tile_ctx = this_tile->tctx;
     }
 
@@ -2183,11 +2223,15 @@ void av1_encode_tiles_row_mt(AV1_COMP *cpi) {
   int num_workers = mt_info->num_mod_workers[MOD_ENC];
 
   compute_max_sb_rows_cols(cm, &max_sb_rows_in_tile, &max_sb_cols_in_tile);
+  const int needed_row_ctx_per_tile = compute_needed_row_ctx_per_tile(
+      cpi, max_sb_rows_in_tile, max_sb_cols_in_tile,
+      cpi->oxcf.algo_cfg.cdf_update_mode);
   const bool alloc_row_mt_mem =
       (enc_row_mt->allocated_tile_cols != tile_cols ||
        enc_row_mt->allocated_tile_rows != tile_rows ||
        enc_row_mt->allocated_rows != max_sb_rows_in_tile ||
        enc_row_mt->allocated_cols != (max_sb_cols_in_tile - 1) ||
+       enc_row_mt->allocated_row_ctx_per_tile < needed_row_ctx_per_tile ||
        enc_row_mt->allocated_sb_rows != sb_rows_in_frame);
   const bool alloc_tile_data = cpi->allocated_tiles != tile_cols * tile_rows;
 

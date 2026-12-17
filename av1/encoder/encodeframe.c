@@ -1417,6 +1417,24 @@ static inline void encode_sb_row(AV1_COMP *cpi, ThreadData *td,
   }
 
   reset_thresh_freq_fact(x);
+  const CDF_UPDATE_DEP cdf_dep = av1_get_cdf_update_dep(cpi);
+  const int sb_rows_below = av1_get_sb_rows_in_tile(cm, tile_info) - 1 - sb_row;
+  // Prune unreachable CDF updates:
+  // - NONE: no SB's CDF updates reach any cost table.
+  // - SBROW: cost tables read tile_ctx only at col 0 of each SB row, and
+  //   av1_finalize_encoded_frame() resets tile tctx before packing. The last
+  //   SB row reaches nothing (even with row_mt=0); under row_mt=1, column col
+  //   only reaches col 0 of a later row if col <= sb_rows_below.
+  int max_cdf_col = sb_cols_in_tile - 1;
+  if (cdf_dep == CDF_UPDATE_DEP_NONE) {
+    max_cdf_col = -1;
+  } else if (cdf_dep == CDF_UPDATE_DEP_SBROW) {
+    if (sb_rows_below == 0) {
+      max_cdf_col = -1;
+    } else if (row_mt_enabled) {
+      max_cdf_col = AOMMIN(sb_cols_in_tile - 1, sb_rows_below);
+    }
+  }
 
   const struct segmentation *const seg = &cm->seg;
   uint8_t sb_segment_ids[MAX_TILE_WIDTH >> MIN_SB_SIZE_LOG2] = { 0 };
@@ -1445,12 +1463,20 @@ static inline void encode_sb_row(AV1_COMP *cpi, ThreadData *td,
     }
 #endif
 
+    const bool need_cdf_upd =
+        tile_data->allow_update_cdf && (sb_col_in_tile <= max_cdf_col);
+    x->sb_allow_update_cdf = need_cdf_upd;
+
+    // Skip row_ctx copy/averaging under NONE: row_ctx_pool allocates 0 slots
+    // and ethread.c sets row_ctx = NULL while seeding tile_ctx from tctx.
     const int update_cdf = tile_data->allow_update_cdf && row_mt_enabled;
-    if (update_cdf && (tile_info->mi_row_start != mi_row)) {
+    if (update_cdf && cdf_dep != CDF_UPDATE_DEP_NONE &&
+        (tile_info->mi_row_start != mi_row)) {
+      assert(x->row_ctx != NULL);
       if ((tile_info->mi_col_start == mi_col)) {
         // restore frame context at the 1st column sb
         *xd->tile_ctx = *x->row_ctx;
-      } else {
+      } else if (need_cdf_upd) {
         // update context
         int wt_left = AVG_CDF_WEIGHT_LEFT;
         int wt_tr = AVG_CDF_WEIGHT_TOP_RIGHT;
@@ -1524,7 +1550,8 @@ static inline void encode_sb_row(AV1_COMP *cpi, ThreadData *td,
     }
 
     // Update the top-right context in row_mt coding
-    if (update_cdf && (tile_info->mi_row_end > (mi_row + mib_size))) {
+    if (row_mt_enabled && need_cdf_upd && (sb_rows_below > 0)) {
+      assert(x->row_ctx != NULL);
       if (sb_cols_in_tile == 1)
         x->row_ctx[0] = *xd->tile_ctx;
       else if (sb_col_in_tile >= 1)
