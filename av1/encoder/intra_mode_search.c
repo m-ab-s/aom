@@ -2240,6 +2240,7 @@ void av1_search_palette_mode_luma(const AV1_COMP *cpi, MACROBLOCK *x,
       mode_costs->mbmode_cost[size_group_lookup[bsize]];
   const int rows = block_size_high[bsize];
   const int cols = block_size_wide[bsize];
+  const MB_MODE_INFO orig_mbmi = *mbmi;
 
   mbmi->mode = DC_PRED;
   mbmi->uv_mode = UV_DC_PRED;
@@ -2258,10 +2259,6 @@ void av1_search_palette_mode_luma(const AV1_COMP *cpi, MACROBLOCK *x,
     return;
   }
 
-  av1_copy_tx_type_map(xd->tx_type_map, best_tx_type_map, ctx->num_4x4_blk);
-  memcpy(color_map, best_palette_color_map,
-         rows * cols * sizeof(best_palette_color_map[0]));
-
   rd_stats_y.rate += ref_frame_cost;
 
   if (rd_stats_y.skip_txfm) {
@@ -2277,6 +2274,16 @@ void av1_search_palette_mode_luma(const AV1_COMP *cpi, MACROBLOCK *x,
   this_rd_cost->dist = rd_stats_y.dist;
   this_rd_cost->rdcost = this_rd;
   this_rd_cost->skip_txfm = rd_stats_y.skip_txfm;
+
+  // A palette that loses must leave the best mode as it was.
+  if (this_rd >= best_rd) {
+    *mbmi = orig_mbmi;
+    return;
+  }
+
+  av1_copy_tx_type_map(xd->tx_type_map, best_tx_type_map, ctx->num_4x4_blk);
+  memcpy(color_map, best_palette_color_map,
+         rows * cols * sizeof(best_palette_color_map[0]));
 }
 
 /*!\brief Get the intra prediction by searching through tx_type and tx_size.
