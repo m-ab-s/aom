@@ -2134,4 +2134,11 @@ INSTANTIATE_TEST_SUITE_P(RTCD, SgrCachedSearchTest,
                          ::testing::Values(std::make_tuple(sgr_prepare_rtcd,
                                                            sgr_filter_rtcd)));
 
+#if HAVE_NEON && AOM_ARCH_AARCH64
+INSTANTIATE_TEST_SUITE_P(NEON, SgrCachedSearchTest,
+                         ::testing::Values(std::make_tuple(
+                             av1_sgr_prepare_search_stats_neon,
+                             av1_sgr_filter_and_proj_params_cached_neon)));
+#endif  // HAVE_NEON && AOM_ARCH_AARCH64
+
 }  // namespace sgr_cached_search_test

@@ -590,6 +590,10 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
     specialize qw/av1_lowbd_finer_search_pixel_proj_error neon/;
     add_proto qw/int av1_sgr_prepare_search_stats/, "const uint8_t *dgd8, int width, int height, int dgd_stride, int bit_depth, int highbd, void *buf, size_t buf_size, struct SgrSearchStats *stats";
     add_proto qw/int av1_sgr_filter_and_proj_params_cached/, "const struct SgrSearchStats *stats, const uint8_t *dgd8, int dgd_stride, const uint8_t *src8, int src_stride, int32_t *flt0, int32_t *flt1, int flt_stride, int sgr_params_idx, int highbd, int64_t H[2][2], int64_t C[2]";
+    if (aom_config("AOM_ARCH_AARCH64") eq "yes") {
+      specialize qw/av1_sgr_prepare_search_stats neon/;
+      specialize qw/av1_sgr_filter_and_proj_params_cached neon/;
+    }
 
     if (aom_config("CONFIG_AV1_HIGHBITDEPTH") eq "yes") {
       add_proto qw/void av1_calc_proj_params_high_bd/, "const uint8_t *src8, int width, int height, int src_stride, const uint8_t *dat8, int dat_stride, int32_t *flt0, int flt0_stride, int32_t *flt1, int flt1_stride, int64_t H[2][2], int64_t C[2], const sgr_params_type *params";
