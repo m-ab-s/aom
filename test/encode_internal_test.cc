@@ -2445,4 +2445,162 @@ TEST_F(CyclicRefreshTest, ThreshRateBypassedAtLowSpeedOrLowResolution) {
   EXPECT_EQ(cr_.thresh_dist_sb, 0);
 }
 
+#if !CONFIG_REALTIME_ONLY
+// Exercise rd_use_partition_intra_direct_sb() and its tx_type_mutated rollback
+// path (with disable_trellis_quant=1) across non-8-aligned partial edge SBs,
+// chroma formats (I420/I422/I444, and monochrome, which bypasses the direct
+// path unless intra_dct_only=1 or lossless=1), 8-bit & 10-bit, high-QP
+// textured content, and 1T == 2T / row-MT 2T == 4T parity.
+TEST(EncodeInternal, IntraDirectSbEncodingMatchesMultiThread) {
+  struct ConfigCase {
+    aom_img_fmt_t fmt;
+    int bit_depth;
+    bool monochrome;
+    bool intra_dct_only;
+    bool lossless;
+    int cq_level;
+    int width;
+    int height;
+  };
+  const ConfigCase kCases[] = {
+    { AOM_IMG_FMT_I420, 8, false, false, false, 32, 137, 135 },
+    { AOM_IMG_FMT_I420, 8, false, false, false, 55, 137, 135 },
+    { AOM_IMG_FMT_I420, 8, false, false, false, 63, 137, 135 },
+    { AOM_IMG_FMT_I420, 8, true, false, false, 55, 137, 135 },
+    { AOM_IMG_FMT_I420, 8, true, true, false, 55, 137, 135 },
+    { AOM_IMG_FMT_I420, 8, true, false, true, 55, 137, 135 },
+    { AOM_IMG_FMT_I422, 8, false, false, false, 48, 136, 135 },
+    { AOM_IMG_FMT_I444, 8, false, false, false, 48, 137, 135 },
+#if CONFIG_AV1_HIGHBITDEPTH
+    { AOM_IMG_FMT_I42016, 10, false, false, false, 50, 137, 135 },
+#endif
+  };
+
+  auto encode_once = [](const ConfigCase &tc, unsigned int threads, int row_mt,
+                        int tile_cols, std::vector<uint8_t> *bitstream) {
+    aom_codec_iface_t *iface = aom_codec_av1_cx();
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_ALL_INTRA),
+              AOM_CODEC_OK);
+    cfg.g_w = static_cast<unsigned int>(tc.width);
+    cfg.g_h = static_cast<unsigned int>(tc.height);
+    cfg.g_threads = threads;
+    cfg.g_bit_depth = static_cast<aom_bit_depth_t>(tc.bit_depth);
+    cfg.g_input_bit_depth = static_cast<unsigned int>(tc.bit_depth);
+    cfg.g_profile = (tc.fmt == AOM_IMG_FMT_I444)   ? 1
+                    : (tc.fmt == AOM_IMG_FMT_I422) ? 2
+                                                   : 0;
+    cfg.monochrome = tc.monochrome;
+    cfg.rc_end_usage = AOM_Q;
+
+    aom_codec_ctx_t enc;
+    ASSERT_EQ(
+        aom_codec_enc_init(&enc, iface, &cfg,
+                           tc.bit_depth > 8 ? AOM_CODEC_USE_HIGHBITDEPTH : 0),
+        AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 7), AOM_CODEC_OK);
+    // The direct path requires NO_TRELLIS_OPT; ALL_INTRA defaults to
+    // disable_trellis_quant=3 (NO_ESTIMATE_YRD_TRELLIS_OPT).
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_DISABLE_TRELLIS_QUANT, 1),
+              AOM_CODEC_OK);
+    if (tc.intra_dct_only) {
+      ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_INTRA_DCT_ONLY, 1),
+                AOM_CODEC_OK);
+    }
+    if (tc.lossless) {
+      ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_LOSSLESS, 1U), AOM_CODEC_OK);
+    }
+    ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CQ_LEVEL, tc.cq_level),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_DELTAQ_MODE, 0), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ROW_MT, row_mt), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TILE_COLUMNS, tile_cols),
+              AOM_CODEC_OK);
+
+    aom_image_t img;
+    ASSERT_NE(aom_img_alloc(&img, tc.fmt, tc.width, tc.height, 16), nullptr);
+    libaom_test::ACMRandom rnd(libaom_test::ACMRandom::DeterministicSeed());
+    const int num_planes = tc.monochrome ? 1 : 3;
+    const int max_val = (1 << tc.bit_depth) - 1;
+    for (int p = 0; p < num_planes; ++p) {
+      const int pw = aom_img_plane_width(&img, p);
+      const int ph = aom_img_plane_height(&img, p);
+      for (int r = 0; r < ph; ++r) {
+        if (tc.bit_depth > 8) {
+          uint16_t *row =
+              reinterpret_cast<uint16_t *>(img.planes[p] + r * img.stride[p]);
+          for (int c = 0; c < pw; ++c) {
+            row[c] = static_cast<uint16_t>(
+                ((r * 7 + c * 11 + (rnd.Rand8() & 63)) << (tc.bit_depth - 8)) &
+                max_val);
+          }
+        } else {
+          uint8_t *row = img.planes[p] + r * img.stride[p];
+          for (int c = 0; c < pw; ++c) {
+            row[c] = static_cast<uint8_t>(
+                (r * 7 + c * 11 + (rnd.Rand8() & 63)) & 0xFF);
+          }
+        }
+      }
+    }
+
+    bitstream->clear();
+    ASSERT_EQ(aom_codec_encode(&enc, &img, 0, 1, 0), AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    const aom_codec_cx_pkt_t *pkt = nullptr;
+    while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        const auto *data = static_cast<const uint8_t *>(pkt->data.frame.buf);
+        bitstream->insert(bitstream->end(), data, data + pkt->data.frame.sz);
+      }
+    }
+    ASSERT_EQ(aom_codec_encode(&enc, nullptr, 0, 0, 0), AOM_CODEC_OK);
+    iter = nullptr;
+    while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        const auto *data = static_cast<const uint8_t *>(pkt->data.frame.buf);
+        bitstream->insert(bitstream->end(), data, data + pkt->data.frame.sz);
+      }
+    }
+    aom_img_free(&img);
+    ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+    ASSERT_FALSE(bitstream->empty());
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(testing::Message()
+                 << "fmt=" << tc.fmt << " bd=" << tc.bit_depth << " mono="
+                 << tc.monochrome << " dct_only=" << tc.intra_dct_only
+                 << " lossless=" << tc.lossless << " cq=" << tc.cq_level);
+    std::vector<uint8_t> bs_1t;
+    std::vector<uint8_t> bs_2t;
+    ASSERT_NO_FATAL_FAILURE(encode_once(tc, 1, 0, 1, &bs_1t));
+    ASSERT_NO_FATAL_FAILURE(encode_once(tc, 2, 0, 1, &bs_2t));
+    EXPECT_EQ(bs_1t, bs_2t);
+    std::vector<uint8_t> bs_rowmt_2t;
+    std::vector<uint8_t> bs_rowmt_4t;
+    ASSERT_NO_FATAL_FAILURE(encode_once(tc, 2, 1, 0, &bs_rowmt_2t));
+    ASSERT_NO_FATAL_FAILURE(encode_once(tc, 4, 1, 0, &bs_rowmt_4t));
+    EXPECT_EQ(bs_rowmt_2t, bs_rowmt_4t);
+#if CONFIG_AV1_DECODER
+    for (const auto *bs : { &bs_1t, &bs_rowmt_2t }) {
+      aom_codec_ctx_t dec;
+      aom_codec_dec_cfg_t dec_cfg = {};
+      dec_cfg.allow_lowbitdepth = 1;
+      ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), &dec_cfg, 0),
+                AOM_CODEC_OK);
+      ASSERT_EQ(aom_codec_decode(&dec, bs->data(), bs->size(), nullptr),
+                AOM_CODEC_OK);
+      aom_codec_iter_t iter = nullptr;
+      const aom_image_t *decoded = aom_codec_get_frame(&dec, &iter);
+      ASSERT_NE(decoded, nullptr);
+      EXPECT_EQ(decoded->d_w, static_cast<unsigned int>(tc.width));
+      EXPECT_EQ(decoded->d_h, static_cast<unsigned int>(tc.height));
+      ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+    }
+#endif  // CONFIG_AV1_DECODER
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY
+
 }  // namespace

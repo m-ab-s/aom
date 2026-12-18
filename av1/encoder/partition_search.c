@@ -2475,6 +2475,17 @@ static void get_or_reset_split_node(ThreadData *td, PC_TREE *pc_tree, int index,
   }
 }
 
+#if !CONFIG_REALTIME_ONLY && !CONFIG_MISMATCH_DEBUG && \
+    !CONFIG_ENTROPY_STATS && !CONFIG_INTERNAL_STATS && \
+    !CONFIG_COLLECT_COMPONENT_TIMING && !CONFIG_COLLECT_RD_STATS
+static inline bool can_use_rd_intra_direct_sb(const AV1_COMP *cpi,
+                                              BLOCK_SIZE bsize, bool do_recon);
+static AOM_NOINLINE bool rd_use_partition_intra_direct_sb(
+    AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data, MB_MODE_INFO **mib,
+    TokenExtra **tp, int mi_row, int mi_col, BLOCK_SIZE bsize, int *rate,
+    int64_t *dist, PC_TREE *pc_tree);
+#endif
+
 /*!\brief AV1 block partition search (partition estimation and partial search).
 *
 * \ingroup partition_search
@@ -2514,6 +2525,16 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
                           int64_t *dist, int do_recon, PC_TREE *pc_tree) {
   AV1_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  if (mi_row >= mi_params->mi_rows || mi_col >= mi_params->mi_cols) return;
+#if !CONFIG_REALTIME_ONLY && !CONFIG_MISMATCH_DEBUG && \
+    !CONFIG_ENTROPY_STATS && !CONFIG_INTERNAL_STATS && \
+    !CONFIG_COLLECT_COMPONENT_TIMING && !CONFIG_COLLECT_RD_STATS
+  if (can_use_rd_intra_direct_sb(cpi, bsize, do_recon != 0) &&
+      rd_use_partition_intra_direct_sb(cpi, td, tile_data, mib, tp, mi_row,
+                                       mi_col, bsize, rate, dist, pc_tree)) {
+    return;
+  }
+#endif
   const int num_planes = av1_num_planes(cm);
   TileInfo *const tile_info = &tile_data->tile_info;
   MACROBLOCK *const x = &td->mb;
@@ -2533,8 +2554,6 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   BLOCK_SIZE bs_type = mib[0]->bsize;
   int use_partition_none = 0;
   x->try_merge_partition = 0;
-
-  if (mi_row >= mi_params->mi_rows || mi_col >= mi_params->mi_cols) return;
 
   assert(mi_size_wide[bsize] == mi_size_high[bsize]);
   // In rt mode, currently the min partition size is BLOCK_8X8.
@@ -2817,6 +2836,396 @@ void av1_rd_use_partition(AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   *dist = chosen_rdc.dist;
   x->rdmult = orig_rdmult;
 }
+
+// Skip intra direct fast path in realtime-only and mismatch/stats/timing
+// instrumentation builds.
+#if !CONFIG_REALTIME_ONLY && !CONFIG_MISMATCH_DEBUG && \
+    !CONFIG_ENTROPY_STATS && !CONFIG_INTERNAL_STATS && \
+    !CONFIG_COLLECT_COMPONENT_TIMING && !CONFIG_COLLECT_RD_STATS
+/*!\cond */
+// Rollback snapshot for rd_use_partition_intra_direct_sb().
+typedef struct IntraDirectRollback {
+  RD_SEARCH_MACROBLOCK_CONTEXT x_ctx;
+  FRAME_CONTEXT saved_fc;
+  RD_COUNTS saved_rd_counts;
+  MB_MODE_INFO *saved_mib_ptrs[MAX_MIB_SIZE * MAX_MIB_SIZE];
+  uint8_t saved_bsizes[MAX_MIB_SIZE * MAX_MIB_SIZE];
+} IntraDirectRollback;
+/*!\endcond */
+
+// Keep out-of-line so the recursive rd_use_partition_intra_direct_rec()
+// frame stays compact and avoids register pressure across recursion levels.
+// Precondition: the preceding pick_sb_modes() left x/xd offsets configured for
+// (mi_row, mi_col, bsize).
+static AOM_NOINLINE void encode_b_intra_direct(
+    const AV1_COMP *cpi, ThreadData *td, TokenExtra **tp, int mi_row,
+    int mi_col, BLOCK_SIZE bsize, PARTITION_TYPE partition,
+    PICK_MODE_CONTEXT *ctx, bool *tx_type_mutated) {
+  const AV1_COMMON *const cm = &cpi->common;
+  assert(frame_is_intra_only(cm) && !av1_allow_intrabc(cm));
+  assert(!cm->seg.enabled && cpi->optimize_seg_arr[0] == NO_TRELLIS_OPT);
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  assert(xd->mi_row == mi_row && xd->mi_col == mi_col);
+  assert(xd->width == mi_size_wide[bsize] && xd->height == mi_size_high[bsize]);
+  const int subsampling_x = cm->seq_params->subsampling_x;
+  const int subsampling_y = cm->seq_params->subsampling_y;
+
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  mbmi->partition = partition;
+  av1_update_state(cpi, td, ctx, mi_row, mi_col, bsize, OUTPUT_ENABLED);
+
+  set_cb_offsets(x->mbmi_ext_frame->cb_offset, x->cb_offset[PLANE_TYPE_Y],
+                 x->cb_offset[PLANE_TYPE_UV]);
+  if (x->cb_offset[PLANE_TYPE_Y] == 0) {
+    av1_zero(x->tc_pos);
+  }
+  assert(x->cb_offset[PLANE_TYPE_Y] <
+         (1 << num_pels_log2_lookup[cpi->common.seq_params->sb_size]));
+  assert(x->cb_offset[PLANE_TYPE_UV] <
+         ((1 << num_pels_log2_lookup[cpi->common.seq_params->sb_size]) >>
+          (subsampling_x + subsampling_y)));
+
+  // Baseline's DRY_RUN_NORMAL rewrites zero-eob tx types to DCT_DCT in ctx
+  // before OUTPUT_ENABLED; fall back to two-pass if the single-pass encode
+  // mutates any non-DCT tx_type_map entry in place. Intra tx sets for
+  // txsize_sqr_up_map >= TX_32X32 are DCT_DCT-only, and av1_update_state()
+  // leaves ctx->tx_type_map intact so we can compare each tx-unit top-left.
+  const TX_SIZE tx_size = mbmi->tx_size;
+  const bool check_tx_type_map = !mbmi->skip_txfm && !xd->lossless[0] &&
+                                 txsize_sqr_up_map[tx_size] < TX_32X32 &&
+                                 !cpi->oxcf.txfm_cfg.use_intra_dct_only;
+  encode_superblock(cpi, td, tp, OUTPUT_ENABLED, bsize, NULL);
+  if (check_tx_type_map) {
+    const int mi_w = mi_size_wide[bsize];
+    const int mi_h = mi_size_high[bsize];
+    const int tx_w = tx_size_wide_unit[tx_size];
+    const int tx_h = tx_size_high_unit[tx_size];
+    const int stride = xd->tx_type_map_stride;
+    for (int r = 0; r < mi_h; r += tx_h) {
+      for (int c = 0; c < mi_w; c += tx_w) {
+        if (ctx->tx_type_map[(ptrdiff_t)r * mi_w + c] !=
+            xd->tx_type_map[(ptrdiff_t)r * stride + c]) {
+          *tx_type_mutated = true;
+          r = mi_h;
+          break;
+        }
+      }
+    }
+  }
+  update_cb_offsets(x, bsize, subsampling_x, subsampling_y);
+  if (x->sb_allow_update_cdf) {
+    update_stats(cm, td);
+  }
+}
+
+static AOM_NOINLINE void rd_use_partition_intra_direct_rec(
+    AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data, TokenExtra **tp,
+    int mi_row, int mi_col, BLOCK_SIZE bsize, int *rate, int64_t *dist,
+    PC_TREE *pc_tree, bool *tx_type_mutated) {
+  AV1_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  assert((unsigned int)bsize < BLOCK_SIZES_ALL);
+  if (mi_row >= mi_params->mi_rows || mi_col >= mi_params->mi_cols) {
+    return;
+  }
+
+  TileInfo *const tile_info = &tile_data->tile_info;
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const ModeCosts *mode_costs = &x->mode_costs;
+  const int bs = mi_size_wide[bsize];
+  const int hbs = bs / 2;
+  const int pl = (bsize >= BLOCK_8X8)
+                     ? partition_plane_context(xd, mi_row, mi_col, bsize)
+                     : 0;
+  const PARTITION_TYPE partition =
+      (bsize >= BLOCK_8X8) ? get_partition(cm, mi_row, mi_col, bsize)
+                           : PARTITION_NONE;
+  const BLOCK_SIZE subsize = get_partition_subsize(bsize, partition);
+  RD_STATS last_part_rdc, invalid_rdc;
+  av1_invalid_rd_stats(&last_part_rdc);
+  av1_invalid_rd_stats(&invalid_rdc);
+  x->try_merge_partition = 0;
+
+  assert(mi_size_wide[bsize] == mi_size_high[bsize]);
+  assert(bsize >= cpi->sf.part_sf.default_min_partition_size);
+
+  pc_tree->partitioning = partition;
+  xd->above_txfm_context =
+      cm->above_contexts.txfm[tile_info->tile_row] + mi_col;
+  xd->left_txfm_context =
+      xd->left_txfm_context_buffer + (mi_row & MAX_MIB_MASK);
+
+  const int orig_rdmult = x->rdmult;
+  setup_block_rdmult(cpi, x, mi_row, mi_col, bsize, NO_AQ, NULL);
+
+  assert(partition != PARTITION_SPLIT || subsize != BLOCK_INVALID);
+
+  if (bsize >= BLOCK_8X8 && (mi_row + hbs) < mi_params->mi_rows &&
+      (mi_col + hbs) < mi_params->mi_cols && x->sb_allow_update_cdf) {
+    update_cdf(xd->tile_ctx->partition_cdf[pl], partition,
+               partition_cdf_length(bsize));
+  }
+
+  switch (partition) {
+    case PARTITION_NONE: {
+      PICK_MODE_CONTEXT *const ctx_none =
+          get_or_reset_pmc_rd(cpi, td, &pc_tree->none, bsize);
+      pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &last_part_rdc,
+                    PARTITION_NONE, bsize, ctx_none, invalid_rdc);
+      if (last_part_rdc.rate != INT_MAX && last_part_rdc.dist != INT64_MAX) {
+        encode_b_intra_direct(cpi, td, tp, mi_row, mi_col, bsize,
+                              PARTITION_NONE, ctx_none, tx_type_mutated);
+      }
+      break;
+    }
+    case PARTITION_HORZ: {
+      PICK_MODE_CONTEXT *const ctx_h0 =
+          get_or_reset_pmc_rd(cpi, td, &pc_tree->horizontal[0], subsize);
+      pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &last_part_rdc,
+                    PARTITION_HORZ, subsize, ctx_h0, invalid_rdc);
+      if (last_part_rdc.rate != INT_MAX && last_part_rdc.dist != INT64_MAX) {
+        encode_b_intra_direct(cpi, td, tp, mi_row, mi_col, subsize,
+                              PARTITION_HORZ, ctx_h0, tx_type_mutated);
+        if (*tx_type_mutated) break;
+      }
+      if (last_part_rdc.rate != INT_MAX && last_part_rdc.dist != INT64_MAX &&
+          bsize >= BLOCK_8X8 && mi_row + hbs < mi_params->mi_rows) {
+        RD_STATS tmp_rdc;
+        av1_init_rd_stats(&tmp_rdc);
+        PICK_MODE_CONTEXT *const ctx_h1 =
+            get_or_reset_pmc_rd(cpi, td, &pc_tree->horizontal[1], subsize);
+        pick_sb_modes(cpi, tile_data, x, mi_row + hbs, mi_col, &tmp_rdc,
+                      PARTITION_HORZ, subsize, ctx_h1, invalid_rdc);
+        if (tmp_rdc.rate == INT_MAX || tmp_rdc.dist == INT64_MAX) {
+          av1_invalid_rd_stats(&last_part_rdc);
+          break;
+        }
+        encode_b_intra_direct(cpi, td, tp, mi_row + hbs, mi_col, subsize,
+                              PARTITION_HORZ, ctx_h1, tx_type_mutated);
+        if (*tx_type_mutated) break;
+        last_part_rdc.rate += tmp_rdc.rate;
+        last_part_rdc.dist += tmp_rdc.dist;
+      }
+      break;
+    }
+    case PARTITION_VERT: {
+      PICK_MODE_CONTEXT *const ctx_v0 =
+          get_or_reset_pmc_rd(cpi, td, &pc_tree->vertical[0], subsize);
+      pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &last_part_rdc,
+                    PARTITION_VERT, subsize, ctx_v0, invalid_rdc);
+      if (last_part_rdc.rate != INT_MAX && last_part_rdc.dist != INT64_MAX) {
+        encode_b_intra_direct(cpi, td, tp, mi_row, mi_col, subsize,
+                              PARTITION_VERT, ctx_v0, tx_type_mutated);
+        if (*tx_type_mutated) break;
+      }
+      if (last_part_rdc.rate != INT_MAX && last_part_rdc.dist != INT64_MAX &&
+          bsize >= BLOCK_8X8 && mi_col + hbs < mi_params->mi_cols) {
+        RD_STATS tmp_rdc;
+        av1_init_rd_stats(&tmp_rdc);
+        PICK_MODE_CONTEXT *const ctx_v1 =
+            get_or_reset_pmc_rd(cpi, td, &pc_tree->vertical[1], subsize);
+        pick_sb_modes(cpi, tile_data, x, mi_row, mi_col + hbs, &tmp_rdc,
+                      PARTITION_VERT, subsize, ctx_v1, invalid_rdc);
+        if (tmp_rdc.rate == INT_MAX || tmp_rdc.dist == INT64_MAX) {
+          av1_invalid_rd_stats(&last_part_rdc);
+          break;
+        }
+        encode_b_intra_direct(cpi, td, tp, mi_row, mi_col + hbs, subsize,
+                              PARTITION_VERT, ctx_v1, tx_type_mutated);
+        if (*tx_type_mutated) break;
+        last_part_rdc.rate += tmp_rdc.rate;
+        last_part_rdc.dist += tmp_rdc.dist;
+      }
+      break;
+    }
+    case PARTITION_SPLIT:
+      last_part_rdc.rate = 0;
+      last_part_rdc.dist = 0;
+      for (int i = 0; i < SUB_PARTITIONS_SPLIT; i++) {
+        const int x_idx = (i & 1) * hbs;
+        const int y_idx = (i >> 1) * hbs;
+        RD_STATS tmp_rdc;
+        if ((mi_row + y_idx >= mi_params->mi_rows) ||
+            (mi_col + x_idx >= mi_params->mi_cols)) {
+          continue;
+        }
+
+        get_or_reset_split_node(td, pc_tree, i, subsize);
+
+        av1_init_rd_stats(&tmp_rdc);
+        rd_use_partition_intra_direct_rec(
+            cpi, td, tile_data, tp, mi_row + y_idx, mi_col + x_idx, subsize,
+            &tmp_rdc.rate, &tmp_rdc.dist, pc_tree->split[i], tx_type_mutated);
+        if (*tx_type_mutated) break;
+        if (tmp_rdc.rate == INT_MAX || tmp_rdc.dist == INT64_MAX) {
+          av1_invalid_rd_stats(&last_part_rdc);
+          break;
+        }
+        last_part_rdc.rate += tmp_rdc.rate;
+        last_part_rdc.dist += tmp_rdc.dist;
+      }
+      break;
+    case PARTITION_VERT_A:
+    case PARTITION_VERT_B:
+    case PARTITION_HORZ_A:
+    case PARTITION_HORZ_B:
+    case PARTITION_HORZ_4:
+    case PARTITION_VERT_4:
+      assert(0 && "Cannot handle extended partition types");
+      break;
+    default: assert(0); break;
+  }
+
+  if (*tx_type_mutated) {
+    x->rdmult = orig_rdmult;
+    return;
+  }
+
+  update_ext_partition_context(xd, mi_row, mi_col, subsize, bsize, partition);
+
+  if (last_part_rdc.rate < INT_MAX) {
+    last_part_rdc.rate += mode_costs->partition_cost[pl][partition];
+  }
+  if (last_part_rdc.rate == INT_MAX || last_part_rdc.dist == INT64_MAX) {
+    pc_tree->partitioning = PARTITION_NONE;
+    if (bsize == cm->seq_params->sb_size) {
+      aom_internal_error(xd->error_info, AOM_CODEC_ERROR,
+                         "No valid partition for superblock");
+    }
+  }
+
+  *rate = last_part_rdc.rate;
+  *dist = last_part_rdc.dist;
+  x->rdmult = orig_rdmult;
+}
+
+// Kept out-of-line with AOM_NOINLINE so fallback setup and cleanup stay off
+// av1_rd_use_partition. Returns true if the superblock completed directly, or
+// false after rolling back to let the standard two-pass path run.
+static AOM_NOINLINE bool rd_use_partition_intra_direct_sb(
+    AV1_COMP *cpi, ThreadData *td, TileDataEnc *tile_data, MB_MODE_INFO **mib,
+    TokenExtra **tp, int mi_row, int mi_col, BLOCK_SIZE bsize, int *rate,
+    int64_t *dist, PC_TREE *pc_tree) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int num_planes = av1_num_planes(cm);
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  TileInfo *const tile_info = &tile_data->tile_info;
+  if (td->intra_direct_rollback == NULL) {
+    AOM_CHECK_MEM_ERROR(xd->error_info, td->intra_direct_rollback,
+                        (IntraDirectRollback *)aom_calloc(
+                            1, sizeof(*td->intra_direct_rollback)));
+  }
+  IntraDirectRollback *const rollback = td->intra_direct_rollback;
+  set_cb_offsets(x->cb_offset, 0, 0);
+
+  xd->above_txfm_context =
+      cm->above_contexts.txfm[tile_info->tile_row] + mi_col;
+  xd->left_txfm_context =
+      xd->left_txfm_context_buffer + (mi_row & MAX_MIB_MASK);
+  av1_save_context(x, &rollback->x_ctx, mi_row, mi_col, bsize, num_planes);
+  const bool allow_update_cdf = x->sb_allow_update_cdf;
+  if (allow_update_cdf) {
+    rollback->saved_fc = *xd->tile_ctx;
+  }
+  TokenExtra *const saved_tp = *tp;
+  rollback->saved_rd_counts = td->rd_counts;
+  const uint64_t saved_abs_sum_level = td->abs_sum_level;
+  const unsigned int saved_split_count = x->txfm_search_info.txb_split_count;
+  const int saved_palette_pixels = x->palette_pixels;
+  const int mis = mi_params->mi_stride;
+  const int mi_h = AOMMIN(mi_params->mi_rows - mi_row, mi_size_high[bsize]);
+  const int mi_w = AOMMIN(mi_params->mi_cols - mi_col, mi_size_wide[bsize]);
+  assert(mi_h > 0 && mi_h <= MAX_MIB_SIZE);
+  assert(mi_w > 0 && mi_w <= MAX_MIB_SIZE);
+  for (int r = 0; r < mi_h; ++r) {
+    for (int c = 0; c < mi_w; ++c) {
+      MB_MODE_INFO *const p = mib[r * mis + c];
+      rollback->saved_mib_ptrs[r * MAX_MIB_SIZE + c] = p;
+      rollback->saved_bsizes[r * MAX_MIB_SIZE + c] =
+          p ? (uint8_t)p->bsize : (uint8_t)BLOCK_INVALID;
+    }
+  }
+
+  bool tx_type_mutated = false;
+  rd_use_partition_intra_direct_rec(cpi, td, tile_data, tp, mi_row, mi_col,
+                                    bsize, rate, dist, pc_tree,
+                                    &tx_type_mutated);
+  if (tx_type_mutated) {
+    set_cb_offsets(x->cb_offset, 0, 0);
+    av1_zero(x->tc_pos);
+    if (allow_update_cdf) {
+      *xd->tile_ctx = rollback->saved_fc;
+    }
+    *tp = saved_tp;
+    td->rd_counts = rollback->saved_rd_counts;
+    td->abs_sum_level = saved_abs_sum_level;
+    x->txfm_search_info.txb_split_count = saved_split_count;
+    x->palette_pixels = saved_palette_pixels;
+    for (int r = 0; r < mi_h; ++r) {
+      for (int c = 0; c < mi_w; ++c) {
+        MB_MODE_INFO *const p = rollback->saved_mib_ptrs[r * MAX_MIB_SIZE + c];
+        mib[r * mis + c] = p;
+        if (p != NULL) {
+          p->bsize = (BLOCK_SIZE)rollback->saved_bsizes[r * MAX_MIB_SIZE + c];
+        }
+      }
+    }
+    if (pc_tree->none != NULL) {
+      av1_pmc_pool_push(&td->shared_coeff_buf, pc_tree->none);
+      pc_tree->none = NULL;
+    }
+    for (int i = 0; i < SUB_PARTITIONS_RECT; ++i) {
+      if (pc_tree->horizontal[i] != NULL) {
+        av1_pmc_pool_push(&td->shared_coeff_buf, pc_tree->horizontal[i]);
+        pc_tree->horizontal[i] = NULL;
+      }
+      if (pc_tree->vertical[i] != NULL) {
+        av1_pmc_pool_push(&td->shared_coeff_buf, pc_tree->vertical[i]);
+        pc_tree->vertical[i] = NULL;
+      }
+    }
+    for (int i = 0; i < SUB_PARTITIONS_SPLIT; ++i) {
+      if (pc_tree->split[i] != NULL) {
+        av1_free_pc_tree_recursive(pc_tree->split[i], num_planes, 0, 0,
+                                   cpi->sf.part_sf.partition_search_type,
+                                   &td->shared_coeff_buf);
+        pc_tree->split[i] = NULL;
+      }
+    }
+    pc_tree->partitioning = PARTITION_NONE;
+    av1_restore_context(x, &rollback->x_ctx, mi_row, mi_col, bsize, num_planes);
+    return false;
+  }
+  return true;
+}
+
+static inline bool can_use_rd_intra_direct_sb(const AV1_COMP *cpi,
+                                              BLOCK_SIZE bsize, bool do_recon) {
+  const AV1_COMMON *const cm = &cpi->common;
+  // Perf-only: monochrome never runs the CfL luma re-encode in
+  // av1_rd_pick_intra_sbuv_mode() that rewrites zero-eob luma tx types to
+  // DCT_DCT before ctx->tx_type_map is copied, so most SBs would take a
+  // (bit-exact) tx_type_mutated rollback. DCT-only and lossless skip the
+  // tx_type_map check entirely.
+  return bsize == cm->seq_params->sb_size && do_recon &&
+         frame_is_intra_only(cm) && !av1_allow_intrabc(cm) &&
+         (!cm->seq_params->monochrome ||
+          cpi->oxcf.txfm_cfg.use_intra_dct_only ||
+          cm->features.coded_lossless) &&
+         cpi->sf.part_sf.adjust_var_based_rd_partitioning == 0 &&
+         !cm->seg.enabled && cpi->oxcf.q_cfg.aq_mode == NO_AQ &&
+         !cpi->vaq_refresh && !cm->delta_q_info.delta_q_present_flag &&
+         !cm->delta_q_info.delta_lf_present_flag &&
+         !(cpi->roi.enabled && cpi->roi.delta_qp_enabled) &&
+         cpi->optimize_seg_arr[0] == NO_TRELLIS_OPT;
+}
+#endif  // !CONFIG_REALTIME_ONLY && !CONFIG_MISMATCH_DEBUG &&
+        // !CONFIG_ENTROPY_STATS && !CONFIG_INTERNAL_STATS &&
+        // !CONFIG_COLLECT_COMPONENT_TIMING && !CONFIG_COLLECT_RD_STATS
 
 static void encode_b_nonrd(const AV1_COMP *const cpi, TileDataEnc *tile_data,
                            ThreadData *td, TokenExtra **tp, int mi_row,

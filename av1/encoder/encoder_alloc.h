@@ -387,6 +387,13 @@ static inline void dealloc_compressor_data(AV1_COMP *cpi) {
   aom_free(cpi->td.mb.sb_fp_stats);
   cpi->td.mb.sb_fp_stats = NULL;
 
+#if !CONFIG_REALTIME_ONLY && !CONFIG_MISMATCH_DEBUG && \
+    !CONFIG_ENTROPY_STATS && !CONFIG_INTERNAL_STATS && \
+    !CONFIG_COLLECT_COMPONENT_TIMING && !CONFIG_COLLECT_RD_STATS
+  aom_free(cpi->td.intra_direct_rollback);
+  cpi->td.intra_direct_rollback = NULL;
+#endif
+
 #if CONFIG_PARTITION_SEARCH_ORDER
   aom_free(cpi->td.mb.rdcost);
   cpi->td.mb.rdcost = NULL;
@@ -681,6 +688,12 @@ static inline void free_thread_data(AV1_PRIMARY *ppi) {
     td->mb.sb_stats_cache = NULL;
     aom_free(td->mb.sb_fp_stats);
     td->mb.sb_fp_stats = NULL;
+#if !CONFIG_REALTIME_ONLY && !CONFIG_MISMATCH_DEBUG && \
+    !CONFIG_ENTROPY_STATS && !CONFIG_INTERNAL_STATS && \
+    !CONFIG_COLLECT_COMPONENT_TIMING && !CONFIG_COLLECT_RD_STATS
+    aom_free(td->intra_direct_rollback);
+    td->intra_direct_rollback = NULL;
+#endif
 #if CONFIG_PARTITION_SEARCH_ORDER
     aom_free(td->mb.rdcost);
     td->mb.rdcost = NULL;

@@ -1523,6 +1523,12 @@ typedef struct ThreadData {
 #if !CONFIG_REALTIME_ONLY
   // Lazily allocated reusable superblock PC_TREE arena.
   struct PcTreeArena *sb_pc_arena;
+#if !CONFIG_MISMATCH_DEBUG && !CONFIG_ENTROPY_STATS &&            \
+    !CONFIG_INTERNAL_STATS && !CONFIG_COLLECT_COMPONENT_TIMING && \
+    !CONFIG_COLLECT_RD_STATS
+  // Lazily allocated rollback buffer for rd_use_partition_intra_direct_sb().
+  struct IntraDirectRollback *intra_direct_rollback;
+#endif
 #endif
 } ThreadData;
 
