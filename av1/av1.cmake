@@ -459,7 +459,6 @@ list(APPEND AOM_AV1_ENCODER_INTRIN_NEON_DOTPROD
 
 list(APPEND AOM_AV1_ENCODER_INTRIN_SVE
             "${AOM_ROOT}/av1/encoder/arm/av1_error_sve.c"
-            "${AOM_ROOT}/av1/encoder/arm/pickrst_sve.c"
             "${AOM_ROOT}/av1/encoder/arm/wedge_utils_sve.c")
 
 list(APPEND AOM_AV1_ENCODER_INTRIN_ARM_CRC32
@@ -722,8 +721,7 @@ if(CONFIG_REALTIME_ONLY)
                    "${AOM_ROOT}/av1/encoder/arm/temporal_filter_neon_dotprod.c")
 
   list(REMOVE_ITEM AOM_AV1_ENCODER_INTRIN_SVE
-                   "${AOM_ROOT}/av1/encoder/arm/highbd_pickrst_sve.c"
-                   "${AOM_ROOT}/av1/encoder/arm/pickrst_sve.c")
+                   "${AOM_ROOT}/av1/encoder/arm/highbd_pickrst_sve.c")
 
   list(REMOVE_ITEM AOM_AV1_ENCODER_SOURCES
                    "${AOM_ROOT}/av1/encoder/cnn.c"

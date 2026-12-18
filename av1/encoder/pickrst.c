@@ -3082,8 +3082,8 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   RestSearchCtxt rsc;
 
   // The buffers 'src_avg' and 'dgd_avg' are used to compute H and M buffers.
-  // These buffers are only required for the AVX2, NEON, and SVE
-  // implementations of av1_compute_stats (NEON_DOTPROD operates directly on
+  // These buffers are required for AVX2 (lowbd), NEON, and highbd SVE
+  // implementations of av1_compute_stats* (NEON_DOTPROD operates directly on
   // raw uint8_t samples for low bitdepth). The buffer size required is
   // calculated based on maximum width and height of the LRU (i.e., from
   // foreach_rest_unit_in_plane() 1.5 times the RESTORATION_UNITSIZE_MAX)
@@ -3096,16 +3096,16 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   // The buffers allocated below are used during Wiener filter processing.
   // Hence, allocate the same when Wiener filter is enabled. Make sure to
   // allocate these buffers only for the SIMD extensions that make use of them
-  // (i.e. AVX2 for low bitdepth and NEON and SVE for low and high bitdepth;
+  // (i.e. AVX2 and NEON for low bitdepth, and NEON and SVE for high bitdepth;
   // NEON_DOTPROD operates directly on raw uint8_t samples for low bitdepth).
 #if HAVE_AVX2
   allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
 #elif HAVE_NEON || HAVE_SVE
-#if HAVE_NEON_DOTPROD && !CONFIG_RUNTIME_CPU_DETECT && !HAVE_SVE
+#if HAVE_NEON_DOTPROD && !CONFIG_RUNTIME_CPU_DETECT
   allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && highbd;
 #elif HAVE_NEON_DOTPROD && CONFIG_RUNTIME_CPU_DETECT
-  // SVE hosts dispatch av1_compute_stats_sve and AOM_SIMD_CAPS_MASK can fall
-  // back to NEON/C, all of which still require dgd_avg/src_avg.
+  // Non-DotProd CPUs or hosts with AOM_SIMD_CAPS_MASK can fall back to NEON,
+  // which still requires dgd_avg/src_avg.
   void (*const compute_stats_fn)(
       int, const uint8_t *, const uint8_t *, int16_t *, int16_t *, int, int,
       int, int, int, int, int64_t *, int64_t *, int) = av1_compute_stats;
