@@ -12,12 +12,15 @@
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
 #include "aom_ports/aom_timer.h"
@@ -3059,5 +3062,210 @@ TEST(NEON, CNNActivate) {
   }
 }
 #endif  // HAVE_NEON
+
+using CNNActivateFunc = void (*)(float **input, int channels, int width,
+                                 int height, int stride,
+                                 ACTIVATION layer_activation);
+using CNNActivateTestFuncs = libaom_test::FuncParam<CNNActivateFunc>;
+
+class CNNActivateTest : public ::testing::TestWithParam<CNNActivateTestFuncs> {
+ protected:
+  void SetUp() override { params_ = GetParam(); }
+
+  void RunTest(int channels, int width, int height, int stride, int channel_gap,
+               ACTIVATION act) {
+    if (channels <= 0 || width <= 0 || height <= 0) {
+      if (channels <= 0) {
+        params_.ref_func(nullptr, channels, width, height, stride, act);
+        API_REGISTER_STATE_CHECK(
+            params_.tst_func(nullptr, channels, width, height, stride, act));
+        return;
+      }
+      const float kSentinel = -123.5f;
+      const size_t ch_len = 8;
+      std::vector<float> buf_ref(static_cast<size_t>(channels) * ch_len,
+                                 kSentinel);
+      std::vector<float> buf_tst = buf_ref;
+      std::vector<float *> ptr_ref(channels);
+      std::vector<float *> ptr_tst(channels);
+      for (int c = 0; c < channels; ++c) {
+        ptr_ref[c] = buf_ref.data() + static_cast<size_t>(c) * ch_len;
+        ptr_tst[c] = buf_tst.data() + static_cast<size_t>(c) * ch_len;
+      }
+      params_.ref_func(ptr_ref.data(), channels, width, height, stride, act);
+      API_REGISTER_STATE_CHECK(params_.tst_func(ptr_tst.data(), channels, width,
+                                                height, stride, act));
+      for (size_t idx = 0; idx < buf_tst.size(); ++idx) {
+        ASSERT_EQ(buf_tst[idx], kSentinel);
+      }
+      return;
+    }
+
+    ASSERT_LE(width, stride);
+    ASSERT_GE(channel_gap, 0);
+    const float kSentinel = -123.5f;
+    const size_t kPreCanary = 8;
+    const size_t kPostCanary = 16;
+    const size_t ch_size = static_cast<size_t>(stride) * height;
+    const size_t span = ch_size + static_cast<size_t>(channel_gap);
+    std::vector<float> buf_ref(
+        kPreCanary + static_cast<size_t>(channels) * span + kPostCanary,
+        kSentinel);
+    std::vector<float> buf_tst = buf_ref;
+    std::vector<float *> ptr_ref(channels);
+    std::vector<float *> ptr_tst(channels);
+    for (int c = 0; c < channels; ++c) {
+      const size_t offset = kPreCanary + static_cast<size_t>(c) * span;
+      ptr_ref[c] = buf_ref.data() + offset;
+      ptr_tst[c] = buf_tst.data() + offset;
+    }
+
+    float neg_nan;
+    const uint32_t kNegNanBits = 0xffc00001u;
+    memcpy(&neg_nan, &kNegNanBits, sizeof(neg_nan));
+    float pos_nan;
+    const uint32_t kPosNanBits = 0x7fc00001u;
+    memcpy(&pos_nan, &kPosNanBits, sizeof(pos_nan));
+    const float specials[] = { -0.0f,   0.0f,    -INFINITY, INFINITY,
+                               neg_nan, pos_nan, -1e-40f,   1e-40f };
+    const size_t kNumSpecials = sizeof(specials) / sizeof(specials[0]);
+
+    for (int c = 0; c < channels; ++c) {
+      for (int i = 0; i < height; ++i) {
+        for (int j = 0; j < width; ++j) {
+          float val = ((float)rng_.Rand31() - (1 << 30)) / (1u << 28);
+          const size_t pos = static_cast<size_t>(c) * 13 +
+                             static_cast<size_t>(i) * 7 +
+                             static_cast<size_t>(j);
+          if ((pos % 19) < kNumSpecials) {
+            val = specials[pos % 19];
+          }
+          if (i == height - 1 && j == width - 1) {
+            val = (c % 2 == 0) ? -0.0f : neg_nan;
+          }
+          const size_t elem = static_cast<size_t>(i) * stride + j;
+          ptr_ref[c][elem] = val;
+          ptr_tst[c][elem] = val;
+        }
+      }
+    }
+    params_.ref_func(ptr_ref.data(), channels, width, height, stride, act);
+    API_REGISTER_STATE_CHECK(
+        params_.tst_func(ptr_tst.data(), channels, width, height, stride, act));
+
+    uint32_t b_sentinel;
+    memcpy(&b_sentinel, &kSentinel, sizeof(b_sentinel));
+    for (size_t idx = 0; idx < buf_ref.size(); ++idx) {
+      uint32_t b_ref, b_tst;
+      memcpy(&b_ref, &buf_ref[idx], sizeof(b_ref));
+      memcpy(&b_tst, &buf_tst[idx], sizeof(b_tst));
+      ASSERT_EQ(b_ref, b_tst) << "idx=" << idx;
+    }
+    for (size_t idx = 0; idx < kPreCanary; ++idx) {
+      uint32_t b_tst;
+      memcpy(&b_tst, &buf_tst[idx], sizeof(b_tst));
+      ASSERT_EQ(b_tst, b_sentinel) << "Pre-canary overwritten at idx=" << idx;
+    }
+    for (int c = 0; c < channels; ++c) {
+      for (int i = 0; i < height; ++i) {
+        for (int j = width; j < stride; ++j) {
+          uint32_t b_tst;
+          memcpy(&b_tst, &ptr_tst[c][static_cast<size_t>(i) * stride + j],
+                 sizeof(b_tst));
+          ASSERT_EQ(b_tst, b_sentinel) << "Row padding overwritten at c=" << c
+                                       << " i=" << i << " j=" << j;
+        }
+      }
+      for (int k = 0; k < channel_gap; ++k) {
+        uint32_t b_tst;
+        memcpy(&b_tst, &ptr_tst[c][ch_size + k], sizeof(b_tst));
+        ASSERT_EQ(b_tst, b_sentinel)
+            << "Channel gap overwritten at c=" << c << " k=" << k;
+      }
+    }
+    for (size_t idx = kPreCanary + static_cast<size_t>(channels) * span;
+         idx < buf_tst.size(); ++idx) {
+      uint32_t b_tst;
+      memcpy(&b_tst, &buf_tst[idx], sizeof(b_tst));
+      ASSERT_EQ(b_tst, b_sentinel) << "Post-canary overwritten at idx=" << idx;
+    }
+  }
+
+  void RunSpeedCase(int channels, int width, int height, int stride,
+                    int iterations) {
+    const size_t ch_size = static_cast<size_t>(stride) * height;
+    std::vector<float> buf_ref(static_cast<size_t>(channels) * ch_size);
+    std::vector<float> buf_tst(static_cast<size_t>(channels) * ch_size);
+    std::vector<float *> ptr_ref(channels);
+    std::vector<float *> ptr_tst(channels);
+    for (int c = 0; c < channels; ++c) {
+      ptr_ref[c] = buf_ref.data() + static_cast<size_t>(c) * ch_size;
+      ptr_tst[c] = buf_tst.data() + static_cast<size_t>(c) * ch_size;
+      for (size_t idx = 0; idx < ch_size; ++idx) {
+        const float val = ((float)rng_.Rand31() - (1 << 30)) / (1u << 28);
+        ptr_ref[c][idx] = val;
+        ptr_tst[c][idx] = val;
+      }
+    }
+    aom_usec_timer timer;
+    aom_usec_timer_start(&timer);
+    for (int iter = 0; iter < iterations; ++iter) {
+      params_.ref_func(ptr_ref.data(), channels, width, height, stride, RELU);
+    }
+    aom_usec_timer_mark(&timer);
+    const double t_ref = static_cast<double>(aom_usec_timer_elapsed(&timer));
+
+    aom_usec_timer_start(&timer);
+    for (int iter = 0; iter < iterations; ++iter) {
+      params_.tst_func(ptr_tst.data(), channels, width, height, stride, RELU);
+    }
+    aom_usec_timer_mark(&timer);
+    const double t_tst = static_cast<double>(aom_usec_timer_elapsed(&timer));
+    printf(
+        "CNNActivate (%dx%dx%d stride=%d): ref=%.1f us tst=%.1f us (%.2fx)\n",
+        channels, width, height, stride, t_ref, t_tst, t_ref / t_tst);
+  }
+
+  CNNActivateTestFuncs params_;
+  libaom_test::ACMRandom rng_;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(CNNActivateTest);
+
+TEST_P(CNNActivateTest, CheckBitExactRelu) {
+  RunTest(20, 16, 16, 16, 0, RELU);
+  RunTest(20, 8, 8, 12, 1, RELU);
+  RunTest(20, 4, 4, 4, 0, RELU);
+  RunTest(4, 2, 2, 2, 0, RELU);
+  RunTest(20, 1, 1, 1, 0, RELU);
+  RunTest(4, 7, 3, 7, 1, RELU);
+  RunTest(4, 3, 5, 7, 1, RELU);
+  RunTest(4, 21, 3, 24, 1, RELU);
+  RunTest(7, 13, 5, 17, 1, RELU);
+  RunTest(1, 1, 1, 1, 0, RELU);
+  RunTest(0, 8, 8, 8, 0, RELU);
+  RunTest(4, 0, 8, 8, 1, RELU);
+  RunTest(4, 8, 0, 8, 1, RELU);
+}
+
+// Verify non-ReLU activation fallback to C implementation.
+TEST_P(CNNActivateTest, CheckNonReluFallback) {
+  RunTest(4, 8, 4, 12, 1, NONE);
+  RunTest(4, 9, 3, 9, 0, SOFTSIGN);
+}
+
+TEST_P(CNNActivateTest, DISABLED_Speed) {
+  const int kIters = 100000;
+  RunSpeedCase(20, 16, 16, 16, kIters);
+  RunSpeedCase(20, 8, 8, 8, kIters);
+  RunSpeedCase(20, 4, 4, 4, kIters);
+  RunSpeedCase(4, 2, 2, 2, kIters);
+  RunSpeedCase(20, 1, 1, 1, kIters);
+}
+
+#if HAVE_AVX2 && !CONFIG_EXCLUDE_SIMD_MISMATCH
+INSTANTIATE_TEST_SUITE_P(AVX2, CNNActivateTest,
+                         ::testing::Values(CNNActivateTestFuncs(
+                             &av1_cnn_activate_c, &av1_cnn_activate_avx2)));
+#endif  // HAVE_AVX2 && !CONFIG_EXCLUDE_SIMD_MISMATCH
 
 }  // namespace

@@ -1047,3 +1047,61 @@ void av1_cnn_convolve_no_maxpool_padding_valid_avx2(
         start_idx, cstep, channel_step);
   }
 }
+
+// Preserve -0.0f and NaN bit-exactness with C's (x < 0.0f) ? 0.0f : x.
+static inline __m256 relu_f32_avx2(__m256 val, __m256 zero) {
+  return _mm256_andnot_ps(_mm256_cmp_ps(val, zero, _CMP_LT_OQ), val);
+}
+
+static inline void relu_line_avx2(float *dst, size_t n, __m256 zero) {
+  size_t idx = 0;
+  for (; n - idx >= 8; idx += 8) {
+    const __m256 v = _mm256_loadu_ps(&dst[idx]);
+    _mm256_storeu_ps(&dst[idx], relu_f32_avx2(v, zero));
+  }
+  if (n - idx >= 4) {
+    const __m128 zero_sse = _mm256_castps256_ps128(zero);
+    const __m128 v = _mm_loadu_ps(&dst[idx]);
+    _mm_storeu_ps(&dst[idx],
+                  _mm_andnot_ps(_mm_cmp_ps(v, zero_sse, _CMP_LT_OQ), v));
+    idx += 4;
+  }
+  // Explicit 2 + 1 branchless scalar tail prevents vmaskmovps synthesis.
+  if (n - idx >= 2) {
+    dst[idx] = (dst[idx] < 0.0f) ? 0.0f : dst[idx];
+    dst[idx + 1] = (dst[idx + 1] < 0.0f) ? 0.0f : dst[idx + 1];
+    idx += 2;
+  }
+  if (idx < n) {
+    dst[idx] = (dst[idx] < 0.0f) ? 0.0f : dst[idx];
+  }
+}
+
+void av1_cnn_activate_avx2(float **output, int channels, int width, int height,
+                           int stride, ACTIVATION layer_activation) {
+  if (layer_activation != RELU) {
+    av1_cnn_activate_c(output, channels, width, height, stride,
+                       layer_activation);
+    return;
+  }
+  if (channels <= 0 || width <= 0 || height <= 0) return;
+  assert(output != NULL);
+  assert(height == 1 || stride >= width);
+
+  const __m256 zero = _mm256_setzero_ps();
+  if (stride == width) {
+    const size_t ch_size = (size_t)width * (size_t)height;
+    for (int c = 0; c < channels; ++c) {
+      assert(output[c] != NULL);
+      relu_line_avx2(output[c], ch_size, zero);
+    }
+    return;
+  }
+
+  for (int c = 0; c < channels; ++c) {
+    assert(output[c] != NULL);
+    for (int i = 0; i < height; ++i) {
+      relu_line_avx2(output[c] + (ptrdiff_t)i * stride, (size_t)width, zero);
+    }
+  }
+}

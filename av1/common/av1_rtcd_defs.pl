@@ -640,6 +640,9 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   # CNN functions
   if (aom_config("CONFIG_REALTIME_ONLY") ne "yes") {
     add_proto qw/void av1_cnn_activate/, "float **input, int channels, int width, int height, int stride, ACTIVATION layer_activation";
+    if (aom_config("CONFIG_EXCLUDE_SIMD_MISMATCH") ne "yes") {
+      specialize qw/av1_cnn_activate avx2/;
+    }
     specialize qw/av1_cnn_activate neon/;
     add_proto qw/void av1_cnn_add/, "float **input, int channels, int width, int height, int stride, const float **add";
     specialize qw/av1_cnn_add neon/;
