@@ -10,6 +10,7 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -2367,11 +2368,17 @@ void av1_fp_encode_tiles_row_mt(AV1_COMP *cpi) {
   dealloc_thread_data_src_diff_buf(cpi, num_workers);
 }
 
-void av1_tpl_row_mt_sync_read_dummy(AV1TplRowMultiThreadSync *tpl_mt_sync,
+// Value of num_finished_cols[r] after a worker has encountered an error. It
+// wakes up the workers waiting in av1_tpl_row_mt_sync_read() and tells them to
+// exit.
+#define TPL_SYNC_EXIT INT_MAX
+
+bool av1_tpl_row_mt_sync_read_dummy(AV1TplRowMultiThreadSync *tpl_mt_sync,
                                     int r, int c) {
   (void)tpl_mt_sync;
   (void)r;
   (void)c;
+  return true;
 }
 
 void av1_tpl_row_mt_sync_write_dummy(AV1TplRowMultiThreadSync *tpl_mt_sync,
@@ -2382,17 +2389,25 @@ void av1_tpl_row_mt_sync_write_dummy(AV1TplRowMultiThreadSync *tpl_mt_sync,
   (void)cols;
 }
 
-void av1_tpl_row_mt_sync_read(AV1TplRowMultiThreadSync *tpl_row_mt_sync, int r,
+// Returns true if the sync read is successful and the caller can continue.
+// Returns false if the caller should exit because a worker has encountered an
+// error.
+bool av1_tpl_row_mt_sync_read(AV1TplRowMultiThreadSync *tpl_row_mt_sync, int r,
                               int c) {
+  bool tpl_mt_continue = true;
 #if CONFIG_MULTITHREAD
   int nsync = tpl_row_mt_sync->sync_range;
 
   if (r) {
+    // Row 0 has no upper-row dependency and returns true, so a worker on row 0
+    // finishes its row before stopping at the tpl_worker_hook() row loop.
     pthread_mutex_t *const mutex = &tpl_row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
 
     while (c > tpl_row_mt_sync->num_finished_cols[r - 1] - nsync)
       pthread_cond_wait(&tpl_row_mt_sync->cond_[r - 1], mutex);
+    tpl_mt_continue =
+        tpl_row_mt_sync->num_finished_cols[r - 1] != TPL_SYNC_EXIT;
     pthread_mutex_unlock(mutex);
   }
 #else
@@ -2400,6 +2415,7 @@ void av1_tpl_row_mt_sync_read(AV1TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   (void)r;
   (void)c;
 #endif  // CONFIG_MULTITHREAD
+  return tpl_mt_continue;
 }
 
 void av1_tpl_row_mt_sync_write(AV1TplRowMultiThreadSync *tpl_row_mt_sync, int r,
@@ -2420,11 +2436,9 @@ void av1_tpl_row_mt_sync_write(AV1TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   if (sig) {
     pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
 
-    // When a thread encounters an error, num_finished_cols[r] is set to maximum
-    // column number. In this case, the AOMMAX operation here ensures that
-    // num_finished_cols[r] is not overwritten with a smaller value thus
-    // preventing the infinite waiting of threads in the relevant sync_read()
-    // function.
+    // After an error num_finished_cols[r] holds TPL_SYNC_EXIT. AOMMAX keeps it
+    // from being lowered, so workers waiting in av1_tpl_row_mt_sync_read()
+    // still see it and exit.
     tpl_row_mt_sync->num_finished_cols[r] =
         AOMMAX(tpl_row_mt_sync->num_finished_cols[r], cur);
 
@@ -2440,24 +2454,59 @@ void av1_tpl_row_mt_sync_write(AV1TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 }
 
 static inline void set_mode_estimation_done(AV1_COMP *cpi) {
+#if CONFIG_MULTITHREAD
   const CommonModeInfoParams *const mi_params = &cpi->common.mi_params;
   TplParams *const tpl_data = &cpi->ppi->tpl_data;
-  const BLOCK_SIZE bsize =
-      convert_length_to_bsize(cpi->ppi->tpl_data.tpl_bsize_1d);
+  AV1TplRowMultiThreadSync *const tpl_mt_sync = &tpl_data->tpl_mt_sync;
+  const BLOCK_SIZE bsize = convert_length_to_bsize(tpl_data->tpl_bsize_1d);
   const int mi_height = mi_size_high[bsize];
-  AV1TplRowMultiThreadInfo *const tpl_row_mt = &cpi->mt_info.tpl_row_mt;
-  const int tplb_cols_in_tile =
-      ROUND_POWER_OF_TWO(mi_params->mi_cols, mi_size_wide_log2[bsize]);
   // In case of tpl row-multithreading, due to top-right dependency, the worker
   // on an mb_row waits for the completion of the tpl processing of the top and
   // top-right blocks. Hence, in case a thread (main/worker) encounters an
-  // error, update that the tpl processing of every mb_row in the frame is
-  // complete in order to avoid dependent workers waiting indefinitely.
+  // error, mark every row in the frame with TPL_SYNC_EXIT. This avoids
+  // dependent workers waiting indefinitely and makes them exit instead of
+  // processing more blocks.
   for (int mi_row = 0, tplb_row = 0; mi_row < mi_params->mi_rows;
        mi_row += mi_height, tplb_row++) {
-    (*tpl_row_mt->sync_write_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
-                                  tplb_cols_in_tile - 1, tplb_cols_in_tile);
+    assert(tplb_row < tpl_mt_sync->rows);
+    pthread_mutex_lock(&tpl_mt_sync->mutex_[tplb_row]);
+    tpl_mt_sync->num_finished_cols[tplb_row] = TPL_SYNC_EXIT;
+    pthread_cond_broadcast(&tpl_mt_sync->cond_[tplb_row]);
+    pthread_mutex_unlock(&tpl_mt_sync->mutex_[tplb_row]);
   }
+#else   // !CONFIG_MULTITHREAD
+  (void)cpi;
+#endif  // CONFIG_MULTITHREAD
+}
+
+static int tpl_get_next_row(AV1TplRowMultiThreadInfo *tpl_row_mt,
+                            int *stride_mi_row, int num_active_workers,
+                            int mi_rows, int mi_height) {
+#if CONFIG_MULTITHREAD && !CONFIG_BITRATE_ACCURACY
+  // Dynamic row dispatch changes which worker accumulates each row's
+  // TplTxfmStats (double sums), so CONFIG_BITRATE_ACCURACY keeps the static
+  // stride to stay deterministic.
+  if (num_active_workers > 1) {
+    pthread_mutex_t *const mutex = tpl_row_mt->mutex_;
+    assert(mutex != NULL);
+    pthread_mutex_lock(mutex);
+    int mi_row;
+    if (tpl_row_mt->next_mi_row >= mi_rows) {
+      mi_row = mi_rows;
+    } else {
+      mi_row = tpl_row_mt->next_mi_row;
+      tpl_row_mt->next_mi_row += mi_height;
+    }
+    pthread_mutex_unlock(mutex);
+    return mi_row;
+  }
+#else   // !(CONFIG_MULTITHREAD && !CONFIG_BITRATE_ACCURACY)
+  (void)tpl_row_mt;
+  (void)mi_rows;
+#endif  // CONFIG_MULTITHREAD && !CONFIG_BITRATE_ACCURACY
+  const int mi_row = *stride_mi_row;
+  *stride_mi_row += num_active_workers * mi_height;
+  return mi_row;
 }
 
 // Each worker calls tpl_worker_hook() and computes the tpl data.
@@ -2476,21 +2525,21 @@ static int tpl_worker_hook(void *arg1, void *unused) {
   struct aom_internal_error_info *const error_info = &thread_data->error_info;
   xd->error_info = error_info;
   AV1TplRowMultiThreadInfo *const tpl_row_mt = &cpi->mt_info.tpl_row_mt;
-  (void)tpl_row_mt;
-#if CONFIG_MULTITHREAD
-  pthread_mutex_t *tpl_error_mutex_ = tpl_row_mt->mutex_;
-#endif
+#if CONFIG_MULTITHREAD && !CONFIG_BITRATE_ACCURACY
+  pthread_mutex_t *const tpl_row_mutex_ = tpl_row_mt->mutex_;
+  assert(tpl_row_mutex_ != NULL);
+#endif  // CONFIG_MULTITHREAD && !CONFIG_BITRATE_ACCURACY
 
   // The jmp_buf is valid only for the duration of the function that calls
   // setjmp(). Therefore, this function must reset the 'setjmp' field to 0
   // before it returns.
   if (setjmp(error_info->jmp)) {
     error_info->setjmp = 0;
-#if CONFIG_MULTITHREAD
-    pthread_mutex_lock(tpl_error_mutex_);
-    tpl_row_mt->tpl_mt_exit = true;
-    pthread_mutex_unlock(tpl_error_mutex_);
-#endif
+#if CONFIG_MULTITHREAD && !CONFIG_BITRATE_ACCURACY
+    pthread_mutex_lock(tpl_row_mutex_);
+    tpl_row_mt->next_mi_row = mi_params->mi_rows;
+    pthread_mutex_unlock(tpl_row_mutex_);
+#endif  // CONFIG_MULTITHREAD && !CONFIG_BITRATE_ACCURACY
     set_mode_estimation_done(cpi);
     return 0;
   }
@@ -2502,16 +2551,23 @@ static int tpl_worker_hook(void *arg1, void *unused) {
 
   av1_init_tpl_txfm_stats(tpl_txfm_stats);
 
-  for (int mi_row = thread_data->start * mi_height; mi_row < mi_params->mi_rows;
-       mi_row += num_active_workers * mi_height) {
+  int stride_mi_row = thread_data->start * mi_height;
+
+  for (;;) {
+    const int mi_row =
+        tpl_get_next_row(tpl_row_mt, &stride_mi_row, num_active_workers,
+                         mi_params->mi_rows, mi_height);
+    if (mi_row >= mi_params->mi_rows) break;
     // Motion estimation row boundary
     av1_set_mv_row_limits(mi_params, &x->mv_limits, mi_row, mi_height,
                           cpi->oxcf.border_in_pixels);
     xd->mb_to_top_edge = -GET_MV_SUBPEL(mi_row * MI_SIZE);
     xd->mb_to_bottom_edge =
         GET_MV_SUBPEL((mi_params->mi_rows - mi_height - mi_row) * MI_SIZE);
-    av1_mc_flow_dispenser_row(cpi, tpl_txfm_stats, tpl_tmp_buffers, x, mi_row,
-                              bsize, tx_size);
+    if (!av1_mc_flow_dispenser_row(cpi, tpl_txfm_stats, tpl_tmp_buffers, x,
+                                   mi_row, bsize, tx_size)) {
+      break;
+    }
   }
   error_info->setjmp = 0;
   return 1;
@@ -2646,7 +2702,7 @@ void av1_mc_flow_dispenser_mt(AV1_COMP *cpi) {
     av1_tpl_alloc(tpl_sync, cm, mb_rows);
   }
   tpl_sync->num_threads_working = num_workers;
-  mt_info->tpl_row_mt.tpl_mt_exit = false;
+  mt_info->tpl_row_mt.next_mi_row = 0;
 
   // Initialize cur_mb_col to -1 for all MB rows.
   memset(tpl_sync->num_finished_cols, -1,

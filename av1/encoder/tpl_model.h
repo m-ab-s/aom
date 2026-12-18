@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_TPL_MODEL_H_
 #define AOM_AV1_ENCODER_TPL_MODEL_H_
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -74,15 +76,16 @@ typedef struct AV1TplRowMultiThreadSync {
 } AV1TplRowMultiThreadSync;
 
 typedef struct AV1TplRowMultiThreadInfo {
-  // Initialized to false, set to true by the worker thread that encounters an
-  // error in order to abort the processing of other worker threads.
-  bool tpl_mt_exit;
+  // Next mi_row to be claimed by a worker thread in tpl_worker_hook().
+  // Protected by mutex_.
+  int next_mi_row;
 #if CONFIG_MULTITHREAD
-  // Mutex lock object used for error handling.
+  // Protects next_mi_row (dynamic row dispatch and error-exit termination
+  // when !CONFIG_BITRATE_ACCURACY).
   pthread_mutex_t *mutex_;
-#endif
+#endif  // CONFIG_MULTITHREAD
   // Row synchronization related function pointers.
-  void (*sync_read_ptr)(AV1TplRowMultiThreadSync *tpl_mt_sync, int r, int c);
+  bool (*sync_read_ptr)(AV1TplRowMultiThreadSync *tpl_mt_sync, int r, int c);
   void (*sync_write_ptr)(AV1TplRowMultiThreadSync *tpl_mt_sync, int r, int c,
                          int cols);
 } AV1TplRowMultiThreadInfo;
@@ -508,7 +511,7 @@ void av1_tpl_rdmult_setup(struct AV1_COMP *cpi);
 void av1_tpl_rdmult_setup_sb(struct AV1_COMP *cpi, MACROBLOCK *const x,
                              BLOCK_SIZE sb_size, int mi_row, int mi_col);
 
-void av1_mc_flow_dispenser_row(struct AV1_COMP *cpi,
+bool av1_mc_flow_dispenser_row(struct AV1_COMP *cpi,
                                TplTxfmStats *tpl_txfm_stats,
                                TplBuffers *tpl_tmp_buffers, MACROBLOCK *x,
                                int mi_row, BLOCK_SIZE bsize, TX_SIZE tx_size);

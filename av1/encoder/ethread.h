@@ -12,6 +12,8 @@
 #ifndef AOM_AV1_ENCODER_ETHREAD_H_
 #define AOM_AV1_ENCODER_ETHREAD_H_
 
+#include <stdbool.h>
+
 #include "aom/aom_integer.h"
 #include "aom_scale/yv12config.h"
 
@@ -64,12 +66,12 @@ void av1_row_mt_sync_mem_dealloc(AV1EncRowMultiThreadSync *row_mt_sync);
 void av1_global_motion_estimation_mt(AV1_COMP *cpi);
 
 #if !CONFIG_REALTIME_ONLY
-void av1_tpl_row_mt_sync_read_dummy(AV1TplRowMultiThreadSync *tpl_mt_sync,
+bool av1_tpl_row_mt_sync_read_dummy(AV1TplRowMultiThreadSync *tpl_mt_sync,
                                     int r, int c);
 void av1_tpl_row_mt_sync_write_dummy(AV1TplRowMultiThreadSync *tpl_mt_sync,
                                      int r, int c, int cols);
 
-void av1_tpl_row_mt_sync_read(AV1TplRowMultiThreadSync *tpl_mt_sync, int r,
+bool av1_tpl_row_mt_sync_read(AV1TplRowMultiThreadSync *tpl_mt_sync, int r,
                               int c);
 void av1_tpl_row_mt_sync_write(AV1TplRowMultiThreadSync *tpl_mt_sync, int r,
                                int c, int cols);

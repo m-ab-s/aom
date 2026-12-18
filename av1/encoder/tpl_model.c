@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <float.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "config/aom_config.h"
@@ -22,7 +23,6 @@
 #include "config/aom_scale_rtcd.h"
 
 #include "aom/aom_codec.h"
-#include "aom_util/aom_pthread.h"
 
 #include "av1/common/av1_common_int.h"
 #include "av1/common/enums.h"
@@ -1566,8 +1566,9 @@ static void tpl_store_before_propagation(AV1_COMP *cpi,
 }
 
 // This function stores the motion estimation dependencies of all the blocks in
-// a row
-void av1_mc_flow_dispenser_row(AV1_COMP *cpi, TplTxfmStats *tpl_txfm_stats,
+// a row. Returns true on normal completion, or false if another worker
+// encountered an error.
+bool av1_mc_flow_dispenser_row(AV1_COMP *cpi, TplTxfmStats *tpl_txfm_stats,
                                TplBuffers *tpl_tmp_buffers, MACROBLOCK *x,
                                int mi_row, BLOCK_SIZE bsize, TX_SIZE tx_size) {
   AV1_COMMON *const cm = &cpi->common;
@@ -1597,18 +1598,13 @@ void av1_mc_flow_dispenser_row(AV1_COMP *cpi, TplTxfmStats *tpl_txfm_stats,
 
   for (int mi_col = 0, tplb_col_in_tile = 0; mi_col < mi_params->mi_cols;
        mi_col += mi_width, tplb_col_in_tile++) {
-    (*tpl_row_mt->sync_read_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
-                                 tplb_col_in_tile);
-
-#if CONFIG_MULTITHREAD
-    if (mt_info->num_workers > 1) {
-      pthread_mutex_lock(tpl_row_mt->mutex_);
-      const bool tpl_mt_exit = tpl_row_mt->tpl_mt_exit;
-      pthread_mutex_unlock(tpl_row_mt->mutex_);
-      // Exit in case any worker has encountered an error.
-      if (tpl_mt_exit) return;
+    if (!(*tpl_row_mt->sync_read_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
+                                      tplb_col_in_tile)) {
+      // Another worker encountered an error and marked every row with
+      // TPL_SYNC_EXIT, so skipping remaining stores and sync_write_ptr is safe
+      // and the frame error discards TPL stats.
+      return false;
     }
-#endif
 
     TplDepStats tpl_stats;
 
@@ -1638,6 +1634,7 @@ void av1_mc_flow_dispenser_row(AV1_COMP *cpi, TplTxfmStats *tpl_txfm_stats,
     (*tpl_row_mt->sync_write_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
                                   tplb_col_in_tile, tplb_cols_in_tile);
   }
+  return true;
 }
 
 static inline void mc_flow_dispenser(AV1_COMP *cpi) {
