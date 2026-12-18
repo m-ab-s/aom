@@ -9,11 +9,16 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <assert.h>
+
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/entenc.h"
 #include "aom_dsp/prob.h"
+#include "aom_ports/bitops.h"
+#include "aom_util/endian_inl.h"
 
 /*A range encoder.
   See entdec.c and the references for implementation details \cite{Mar79,MNW98}.
@@ -40,9 +45,71 @@
    URL="http://researchcommons.waikato.ac.nz/bitstream/handle/10289/78/content.pdf"
   }*/
 
+static inline od_ec_enc_window od_ec_enc_flush_emit(od_ec_enc *enc,
+                                                    unsigned char *out,
+                                                    uint32_t offs,
+                                                    od_ec_enc_window low, int c,
+                                                    int s) {
+  assert(s >= 40 && s < 56);
+  assert((uint64_t)offs + 8 <= enc->storage);
+  // Need to add 1 byte here since enc->cnt always counts 1 byte less
+  // (enc->cnt = -9) to ensure correct operation
+  const uint32_t num_bytes_ready = ((uint32_t)s >> 3) + 1u;
+  const uint32_t nbits_ready = num_bytes_ready << 3;
+
+  // Update "c" to contain the number of non-ready bits in "low". Since "low"
+  // has 64-bit capacity, we need to add the (64 - 40) cushion bits and take
+  // off the number of ready bits.
+  c += 24 - (int)nbits_ready;
+  assert(c > 0 && c < 64);
+
+  // Prepare "output" and update "low"
+  const uint64_t output = low >> c;
+  low = low & (((uint64_t)1 << c) - 1);
+
+  const int carry = (int)((output >> nbits_ready) & 1u);
+#if defined(WORDS_BIGENDIAN)
+  const uint64_t reg = output << (64u - nbits_ready);
+#else
+  // Right-shift BSwap64(output) so bits >= nbits_ready drop without masking.
+  const uint64_t reg = BSwap64(output) >> (64u - nbits_ready);
+#endif
+  memcpy(&out[offs], &reg, 8);
+  enc->offs = offs + num_bytes_ready;
+  if (carry) {
+    assert(offs > 0);
+    propagate_carry_bwd(out, offs - 1);
+  }
+  return low;
+}
+
+// Out of line so od_ec_enc_flush() avoids realloc spills on the common path.
+static AOM_NOINLINE od_ec_enc_window od_ec_enc_flush_grow(od_ec_enc *enc,
+                                                          od_ec_enc_window low,
+                                                          int c, int s) {
+  const uint64_t needed = (uint64_t)enc->offs + 8;
+  uint64_t new_storage = 2 * (uint64_t)enc->storage + 8;
+  if (new_storage > UINT32_MAX) new_storage = UINT32_MAX;
+  if (new_storage < needed) {
+    enc->error = -1;
+    return low;
+  }
+  const uint32_t storage = (uint32_t)new_storage;
+  unsigned char *const out =
+      (unsigned char *)realloc(enc->buf, sizeof(*out) * storage);
+  if (out == NULL) {
+    enc->error = -1;
+    return low;
+  }
+  enc->buf = out;
+  enc->storage = storage;
+  return od_ec_enc_flush_emit(enc, out, enc->offs, low, c, s);
+}
+
 /*Writes the bytes of low that are ready to the output buffer.
-  od_ec_enc_normalize_state() calls this when s, the number of bits of data
-   in low after the normalization shift, reaches 40.
+  od_ec_enc_normalize_state() and od_ec_enc_normalize_flush() call this when
+   s, the number of bits of data in low after the normalization shift, reaches
+   40.
   We flush every time "low" cannot safely and efficiently accommodate any
    more data. Overall, c must not exceed 63 at the time of byte flush out. To
    facilitate this, "s" cannot exceed 56-bits because we have to keep 1 byte
@@ -61,45 +128,32 @@ AOM_NOINLINE od_ec_enc_window od_ec_enc_flush(od_ec_enc *enc,
                                               od_ec_enc_window low, int c,
                                               int s) {
   /*After an error the buffer may be too small, so write nothing more.*/
-  if (enc->error) return low;
-  unsigned char *out = enc->buf;
-  uint32_t storage = enc->storage;
-  uint32_t offs = enc->offs;
-  if (offs + 8 > storage) {
-    storage = 2 * storage + 8;
-    out = (unsigned char *)realloc(out, sizeof(*out) * storage);
-    if (out == NULL) {
-      enc->error = -1;
-      return low;
-    }
-    enc->buf = out;
-    enc->storage = storage;
+  if (UNLIKELY(enc->error)) return low;
+  unsigned char *const out = enc->buf;
+  const uint32_t storage = enc->storage;
+  const uint32_t offs = enc->offs;
+  if (UNLIKELY((uint64_t)offs + 8 > storage)) {
+    return od_ec_enc_flush_grow(enc, low, c, s);
   }
-  // Need to add 1 byte here since enc->cnt always counts 1 byte less
-  // (enc->cnt = -9) to ensure correct operation
-  uint8_t num_bytes_ready = (s >> 3) + 1;
-
-  // Update "c" to contain the number of non-ready bits in "low". Since "low"
-  // has 64-bit capacity, we need to add the (64 - 40) cushion bits and take
-  // off the number of ready bits.
-  c += 24 - (num_bytes_ready << 3);
-
-  // Prepare "output" and update "low"
-  uint64_t output = low >> c;
-  low = low & (((uint64_t)1 << c) - 1);
-
-  // Prepare data and carry mask
-  uint64_t mask = (uint64_t)1 << (num_bytes_ready << 3);
-  uint64_t carry = output & mask;
-
-  mask = mask - 0x01;
-  output = output & mask;
-
-  // Write data in a single operation
-  write_enc_data_to_out_buf(out, offs, output, carry, &enc->offs,
-                            num_bytes_ready);
-  return low;
+  return od_ec_enc_flush_emit(enc, out, offs, low, c, s);
 }
+
+#if !OD_MEASURE_EC_OVERHEAD
+// Out of line so od_ec_encode_{bool,cdf}_q15() stay leaf functions with no
+// stack frame (no prologue/epilogue spills) on the common non-flushing path;
+// the cold s >= 40 flush is a tail call on 64-bit ABIs.
+static AOM_NOINLINE void od_ec_enc_normalize_flush(od_ec_enc *enc,
+                                                   od_ec_enc_window low,
+                                                   unsigned rng, int d) {
+  const int c = enc->cnt;
+  const int s = c + d;
+  low = od_ec_enc_flush(enc, low, c, s);
+  enc->low = low << d;
+  enc->rng = (uint16_t)(rng << d);
+  /*The flush leaves s - 8 * ((s >> 3) + 1) bits.*/
+  enc->cnt = (int16_t)((s & 7) - 8);
+}
+#endif  // !OD_MEASURE_EC_OVERHEAD
 
 /*Initializes the encoder.
   size: The initial size of the buffer, in bytes.*/
@@ -135,9 +189,35 @@ void od_ec_enc_clear(od_ec_enc *enc) { free(enc->buf); }
   val: The value to encode (0 or 1).
   f: The probability that the val is one, scaled by 32768.*/
 void od_ec_encode_bool_q15(od_ec_enc *enc, int val, unsigned f) {
+#if OD_MEASURE_EC_OVERHEAD
   od_ec_enc_state st = od_ec_enc_get_state(enc);
   od_ec_encode_bool_q15_state(enc, &st, val, f);
   od_ec_enc_set_state(enc, &st);
+#else   // !OD_MEASURE_EC_OVERHEAD
+  // Keeps the non-flushing fast path a leaf function with no stack frame; the
+  // flush is a tail call on 64-bit ABIs. Mirrors od_ec_encode_bool_q15_state()
+  // directly on enc (checked by EC_TEST.state_functions_match).
+  od_ec_enc_window l = enc->low;
+  unsigned r = enc->rng;
+  assert(0 < f);
+  assert(f < 32768U);
+  assert(32768U <= r);
+  unsigned v =
+      ((r >> 8) * (uint32_t)(f >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT));
+  v += EC_MIN_PROB;
+  if (val) l += r - v;
+  r = val ? v : r - v;
+  assert(r > 0 && r <= 65535U);
+  const int d = 15 ^ get_msb(r);
+  const int new_cnt = enc->cnt + d;
+  if (UNLIKELY(new_cnt >= 40)) {
+    od_ec_enc_normalize_flush(enc, l, r, d);
+    return;
+  }
+  enc->low = l << d;
+  enc->rng = (uint16_t)(r << d);
+  enc->cnt = (int16_t)new_cnt;
+#endif  // OD_MEASURE_EC_OVERHEAD
 }
 
 /*Encodes a symbol given a cumulative distribution function (CDF) table in Q15.
@@ -150,9 +230,48 @@ void od_ec_encode_bool_q15(od_ec_enc *enc, int val, unsigned f) {
          This should be at most 16.*/
 void od_ec_encode_cdf_q15(od_ec_enc *enc, int s, const uint16_t *icdf,
                           int nsyms) {
+#if OD_MEASURE_EC_OVERHEAD
   od_ec_enc_state st = od_ec_enc_get_state(enc);
   od_ec_encode_cdf_q15_state(enc, &st, s, icdf, nsyms);
   od_ec_enc_set_state(enc, &st);
+#else   // !OD_MEASURE_EC_OVERHEAD
+  // Keeps the non-flushing fast path a leaf function with no stack frame; the
+  // flush is a tail call on 64-bit ABIs. Mirrors od_ec_encode_cdf_q15_state()
+  // directly on enc (checked by EC_TEST.state_functions_match).
+  const unsigned r = enc->rng;
+  assert(s >= 0);
+  assert(s < nsyms);
+  assert(icdf[nsyms - 1] == OD_ICDF(CDF_PROB_TOP));
+  assert(32768U <= r);
+  assert(7 - EC_PROB_SHIFT >= 0);
+  const int N = nsyms - 1;
+  /*icdf[s - 1] for s > 0, and a valid entry to read for s == 0.*/
+  const unsigned fl = icdf[s - (s > 0)];
+  const unsigned fh = icdf[s];
+  const unsigned r8 = r >> 8;
+  const unsigned pu =
+      r8 * (uint32_t)(fl >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT);
+  const unsigned pv =
+      r8 * (uint32_t)(fh >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT);
+  /*s spans [u, v) below rng, with u = pu + EC_MIN_PROB * (N - s + 1) and
+     v = pv + EC_MIN_PROB * (N - s). um is u without their common term. For
+     s == 0 (or fl == CDF_PROB_TOP) u is rng, so low stays as it is. Doing
+     the select first keeps the chain from rng to the new rng short.*/
+  const unsigned rk = r - EC_MIN_PROB * (N - s);
+  const unsigned um = (s > 0 && fl < CDF_PROB_TOP) ? pu + EC_MIN_PROB : rk;
+  const od_ec_enc_window l = enc->low + (rk - um);
+  const unsigned new_rng = um - pv;
+  assert(new_rng > 0 && new_rng <= 65535U);
+  const int d = 15 ^ get_msb(new_rng);
+  const int new_cnt = enc->cnt + d;
+  if (UNLIKELY(new_cnt >= 40)) {
+    od_ec_enc_normalize_flush(enc, l, new_rng, d);
+    return;
+  }
+  enc->low = l << d;
+  enc->rng = (uint16_t)(new_rng << d);
+  enc->cnt = (int16_t)new_cnt;
+#endif  // OD_MEASURE_EC_OVERHEAD
 }
 
 #if OD_MEASURE_EC_OVERHEAD

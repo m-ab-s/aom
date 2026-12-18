@@ -9,6 +9,8 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <cstdint>
+
 #include "gtest/gtest.h"
 
 #include <cstdlib>
@@ -203,4 +205,20 @@ TEST(EC_TEST, state_functions_match) {
   }
   od_ec_enc_clear(&enc_a);
   od_ec_enc_clear(&enc_b);
+}
+
+TEST(EC_TEST, flush_grow_uint32_max_overflow) {
+  od_ec_enc enc;
+  od_ec_enc_init(&enc, 16);
+  enc.storage = UINT32_MAX;
+  enc.offs = UINT32_MAX - 7;
+  enc.low = (od_ec_enc_window)1 << 40;
+  enc.rng = 32768U;
+  enc.cnt = 40;
+  const od_ec_enc_window ret = od_ec_enc_flush(&enc, enc.low, 40, 40);
+  EXPECT_EQ(ret, enc.low);
+  EXPECT_EQ(enc.error, -1);
+  EXPECT_EQ(enc.offs, UINT32_MAX - 7);
+  EXPECT_EQ(enc.storage, UINT32_MAX);
+  od_ec_enc_clear(&enc);
 }

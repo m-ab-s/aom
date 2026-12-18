@@ -13,7 +13,6 @@
 #define AOM_AOM_DSP_ENTENC_H_
 #include <stddef.h>
 #include "aom_dsp/entcode.h"
-#include "aom_util/endian_inl.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -102,22 +101,6 @@ static inline void propagate_carry_bwd(unsigned char *buf, uint32_t offs) {
     buf[offs--] = (unsigned char)sum;
     carry = sum >> 8;
   } while (carry);
-}
-
-// Convert to big-endian byte order and write data to buffer adding the
-// carry-bit
-static inline void write_enc_data_to_out_buf(unsigned char *out, uint32_t offs,
-                                             uint64_t output, uint64_t carry,
-                                             uint32_t *enc_offs,
-                                             uint8_t num_bytes_ready) {
-  const uint64_t reg = HToBE64(output << ((8 - num_bytes_ready) << 3));
-  memcpy(&out[offs], &reg, 8);
-  // Propagate carry backwards if exists
-  if (carry) {
-    assert(offs > 0);
-    propagate_carry_bwd(out, offs - 1);
-  }
-  *enc_offs = offs + num_bytes_ready;
 }
 
 OD_WARN_UNUSED_RESULT od_ec_enc_window od_ec_enc_flush(od_ec_enc *enc,
