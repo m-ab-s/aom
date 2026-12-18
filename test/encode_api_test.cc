@@ -9281,4 +9281,160 @@ TEST(EncodeAPI, SetCqQindexDefaultFixedQpOffsets) {
   ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
 }
 
+// Regression test for b/598057091: on a 2-spatial-layer L2T1_KEY screen-content
+// stream at speed 8, a 64x64 top strip with variance between 50 and 100 causes
+// all inter modes to be skipped on S1 key superframes. Intra fallback must
+// evaluate at least DC_PRED instead of committing an uninitialized stack MV.
+TEST(EncodeAPI, SvcScreenIntraFallbackIssue598057091) {
+  constexpr int kWidth = 720;
+  constexpr int kHeight = 1280;
+  constexpr int kStrip = 64;
+  constexpr int kScroll = 256;
+  constexpr int kCell = 4;
+
+  aom_codec_iface_t *const iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_threads = 4;
+  cfg.g_timebase.num = 1;
+  cfg.g_timebase.den = 90000;
+  cfg.rc_target_bitrate = 1000;
+  cfg.rc_end_usage = AOM_CBR;
+  cfg.g_pass = AOM_RC_ONE_PASS;
+  cfg.g_lag_in_frames = 0;
+  cfg.kf_mode = AOM_KF_DISABLED;
+  cfg.rc_min_quantizer = 10;
+  cfg.rc_max_quantizer = 63;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 8), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AQ_MODE, 3), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_CDEF, 1), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_PALETTE, 1), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_AUTO_TILES, 1), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ROW_MT, 1), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_ORDER_HINT, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_REF_FRAME_MVS, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_GLOBAL_MOTION, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_WARPED_MOTION, 0),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_OBMC, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_INTRABC, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_COEFF_COST_UPD_FREQ, 3),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MODE_COST_UPD_FREQ, 3),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MV_COST_UPD_FREQ, 3),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_MAX_REFERENCE_FRAMES, 3),
+            AOM_CODEC_OK);
+
+  aom_svc_params_t svc = {};
+  svc.number_spatial_layers = 2;
+  svc.number_temporal_layers = 1;
+  svc.scaling_factor_num[0] = 1;
+  svc.scaling_factor_den[0] = 2;
+  svc.scaling_factor_num[1] = 1;
+  svc.scaling_factor_den[1] = 1;
+  svc.layer_target_bitrate[0] = 300;
+  svc.layer_target_bitrate[1] = 1000;
+  svc.framerate_factor[0] = 1;
+  svc.min_quantizers[0] = svc.min_quantizers[1] = 10;
+  svc.max_quantizers[0] = svc.max_quantizers[1] = 63;
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SVC_PARAMS, &svc), AOM_CODEC_OK);
+
+#if CONFIG_AV1_DECODER
+  aom_codec_ctx_t dec;
+  ASSERT_EQ(aom_codec_dec_init(&dec, aom_codec_av1_dx(), nullptr, 0),
+            AOM_CODEC_OK);
+#endif
+
+  aom_image_t *const img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1);
+  ASSERT_NE(img, nullptr);
+  memset(img->planes[AOM_PLANE_U], 128,
+         static_cast<size_t>(img->stride[AOM_PLANE_U]) * (kHeight / 2));
+  memset(img->planes[AOM_PLANE_V], 128,
+         static_cast<size_t>(img->stride[AOM_PLANE_V]) * (kHeight / 2));
+
+  auto encode_layer = [&](int frame, int sl, int ref_slot, int refresh_slot,
+                          aom_enc_frame_flags_t flags) {
+    aom_svc_layer_id_t id = { sl, 0 };
+    aom_svc_ref_frame_config_t rc = {};
+    if (ref_slot >= 0) {
+      rc.ref_idx[0] = ref_slot;
+      rc.reference[0] = 1;
+    }
+    rc.refresh[refresh_slot] = 1;
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SVC_LAYER_ID, &id),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_SVC_REF_FRAME_CONFIG, &rc),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_encode(&enc, img, frame * 3000, 3000, flags),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    const aom_codec_cx_pkt_t *pkt;
+    while ((pkt = aom_codec_get_cx_data(&enc, &iter)) != nullptr) {
+#if CONFIG_AV1_DECODER
+      if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
+        ASSERT_EQ(aom_codec_decode(
+                      &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                      pkt->data.frame.sz, nullptr),
+                  AOM_CODEC_OK);
+      }
+#else
+      (void)pkt;
+#endif
+    }
+  };
+
+  for (int f = 0; f < 6; ++f) {
+    for (int y = 0; y < kHeight; ++y) {
+      uint8_t *const row = img->planes[AOM_PLANE_Y] + y * img->stride[0];
+      for (int x = 0; x < kWidth; ++x) {
+        if (y < kStrip) {
+          // Four flat 32x32 quadrants per 64x64 SB (luma variance 81).
+          row[x] = (((x & 63) < 32) != ((y & 63) < 32)) ? 101 : 119;
+        } else {
+          // Textured cells scrolling down by kScroll pixels per frame.
+          // Uses uint64_t intermediates masked to 32 bits to avoid unsigned
+          // overflow under -fsanitize=integer.
+          const int yy = y - kStrip - f * kScroll + (1 << 24);
+          const uint64_t hx = static_cast<uint64_t>(x / kCell) * 2654435761ull;
+          const uint64_t hy = static_cast<uint64_t>(yy / kCell) * 40503ull;
+          uint32_t h = static_cast<uint32_t>((hx ^ hy) & 0xffffffffu);
+          h ^= h >> 13;
+          h = static_cast<uint32_t>((static_cast<uint64_t>(h) * 0x5bd1e995ull) &
+                                    0xffffffffu);
+          h ^= h >> 15;
+          row[x] = static_cast<uint8_t>(40 + (h >> 7) % 176);
+        }
+      }
+    }
+    // Alternate key superframes (S1 predicts from S0) and delta superframes.
+    if ((f & 1) == 0) {
+      ASSERT_NO_FATAL_FAILURE(encode_layer(f, 0, -1, 0, AOM_EFLAG_FORCE_KF));
+      ASSERT_NO_FATAL_FAILURE(encode_layer(f, 1, 0, 1, 0));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(encode_layer(f, 0, 0, 0, 0));
+      ASSERT_NO_FATAL_FAILURE(encode_layer(f, 1, 1, 1, 0));
+    }
+  }
+
+  aom_img_free(img);
+#if CONFIG_AV1_DECODER
+  ASSERT_EQ(aom_codec_destroy(&dec), AOM_CODEC_OK);
+#endif
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
 }  // namespace

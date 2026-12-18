@@ -2999,7 +2999,8 @@ static AOM_FORCE_INLINE bool skip_inter_mode_nonrd(
     if (*this_mode != GLOBALMV || *ref_frame != ALTREF_FRAME) return true;
   }
 
-  if (cpi->sf.rt_sf.skip_newmv_mode_sad_screen && cpi->rc.high_source_sad &&
+  if (!segfeature_active(seg, segment_id, SEG_LVL_REF_FRAME) &&
+      cpi->sf.rt_sf.skip_newmv_mode_sad_screen && cpi->rc.high_source_sad &&
       x->content_state_sb.source_sad_nonrd >= kMedSad && bsize <= BLOCK_16X16 &&
       !x->sb_me_block && (*ref_frame != LAST_FRAME || *this_mode == NEWMV))
     return true;
@@ -4197,12 +4198,15 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
 
   // Evaluate Intra modes in inter frame
   unsigned int best_intra_sad_norm = UINT_MAX;
-  if (!x->force_zeromv_skip_for_blk && !inter_forced_on_segment)
+  if ((!x->force_zeromv_skip_for_blk ||
+       search_state.best_rdc.rdcost == INT64_MAX) &&
+      !inter_forced_on_segment)
     av1_estimate_intra_mode(cpi, x, bsize, best_early_term,
                             search_state.ref_costs_single[INTRA_FRAME],
                             reuse_inter_pred, &orig_dst, tmp_buffer,
                             &this_mode_pred, &search_state.best_rdc,
                             best_pickmode, &best_intra_sad_norm);
+  assert(search_state.best_rdc.rdcost != INT64_MAX);
 
   int skip_idtx_palette = (x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_U)] ||
                            x->color_sensitivity[COLOR_SENS_IDX(AOM_PLANE_V)]) &&

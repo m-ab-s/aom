@@ -930,7 +930,8 @@ void av1_estimate_intra_mode(AV1_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
         continue;
     }
 
-    if (rd_less_than_thresh(best_rdc->rdcost, mode_rd_thresh,
+    if (best_rdc->rdcost != INT64_MAX &&
+        rd_less_than_thresh(best_rdc->rdcost, mode_rd_thresh,
                             rd_thresh_freq_fact[mode_index]) &&
         (do_early_exit_rdthresh || this_mode == SMOOTH_PRED)) {
       continue;
