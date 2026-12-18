@@ -1725,7 +1725,7 @@ typedef struct {
   int16_t *dgd_avg;
 
   /*!
-   * Scratch buffer for multi-threaded loop restoration search.
+   * Scratch buffer for 1T SGR stats and multi-threaded loop restoration search.
    */
   uint8_t *mt_buf;
 

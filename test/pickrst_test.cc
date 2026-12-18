@@ -9,6 +9,8 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <tuple>
@@ -1414,3 +1416,722 @@ INSTANTIATE_TEST_SUITE_P(NEON, GetProjSubspaceTestHBD,
 }  // namespace get_proj_subspace_test_hbd
 
 #endif  // CONFIG_AV1_HIGHBITDEPTH
+
+namespace sgr_cached_search_test {
+
+using sgr_prepare_func = int (*)(const uint8_t *dgd8, int width, int height,
+                                 int dgd_stride, int bit_depth, int highbd,
+                                 void *buf, size_t buf_size,
+                                 SgrSearchStats *stats);
+using sgr_filter_cached_func = int (*)(const SgrSearchStats *stats,
+                                       const uint8_t *dgd8, int dgd_stride,
+                                       const uint8_t *src8, int src_stride,
+                                       int32_t *flt0, int32_t *flt1,
+                                       int flt_stride, int sgr_params_idx,
+                                       int highbd, int64_t H[2][2],
+                                       int64_t C[2]);
+
+using SgrCachedParam = std::tuple<sgr_prepare_func, sgr_filter_cached_func>;
+
+class SgrCachedSearchTest : public ::testing::TestWithParam<SgrCachedParam> {
+ public:
+  static constexpr int kMaxRuHeight =
+      RESTORATION_UNITSIZE_MAX * 3 / 2 + RESTORATION_UNIT_OFFSET;
+  static constexpr int kFltPad = 16;
+
+  void SetUp() override {
+    prepare_func_ = GET_PARAM(0);
+    filter_func_ = GET_PARAM(1);
+    constexpr int kBorder = SGRPROJ_BORDER_VERT + SGRPROJ_BORDER_HORZ + 8;
+    constexpr int kBufW = MAX_DATA_BLOCK + 2 * kBorder + 64;
+    constexpr int kBufH = kMaxRuHeight + 2 * kBorder + 64;
+    buf_pels_ = kBufW * kBufH;
+    dgd_offset_ = kBorder * kBufW + kBorder;
+
+    dgd8_raw_ = static_cast<uint8_t *>(aom_malloc(buf_pels_ * sizeof(uint8_t)));
+    src8_raw_ = static_cast<uint8_t *>(aom_malloc(buf_pels_ * sizeof(uint8_t)));
+    flt0_ref_ = static_cast<int32_t *>(aom_malloc(buf_pels_ * sizeof(int32_t)));
+    flt1_ref_ = static_cast<int32_t *>(aom_malloc(buf_pels_ * sizeof(int32_t)));
+    flt0_tst_ = static_cast<int32_t *>(aom_malloc(buf_pels_ * sizeof(int32_t)));
+    flt1_tst_ = static_cast<int32_t *>(aom_malloc(buf_pels_ * sizeof(int32_t)));
+#if CONFIG_AV1_HIGHBITDEPTH
+    dgd16_raw_ =
+        static_cast<uint16_t *>(aom_malloc(buf_pels_ * sizeof(uint16_t)));
+    src16_raw_ =
+        static_cast<uint16_t *>(aom_malloc(buf_pels_ * sizeof(uint16_t)));
+    ASSERT_NE(dgd16_raw_, nullptr);
+    ASSERT_NE(src16_raw_, nullptr);
+    std::memset(dgd16_raw_, 0, buf_pels_ * sizeof(uint16_t));
+    std::memset(src16_raw_, 0, buf_pels_ * sizeof(uint16_t));
+#else
+    dgd16_raw_ = nullptr;
+    src16_raw_ = nullptr;
+#endif
+    ASSERT_NE(dgd8_raw_, nullptr);
+    ASSERT_NE(src8_raw_, nullptr);
+    ASSERT_NE(flt0_ref_, nullptr);
+    ASSERT_NE(flt1_ref_, nullptr);
+    ASSERT_NE(flt0_tst_, nullptr);
+    ASSERT_NE(flt1_tst_, nullptr);
+    std::memset(dgd8_raw_, 0, buf_pels_ * sizeof(uint8_t));
+    std::memset(src8_raw_, 0, buf_pels_ * sizeof(uint8_t));
+
+    stats_buf_size_ =
+        av1_sgr_search_stats_buf_size(MAX_DATA_BLOCK, kMaxRuHeight, 12);
+    stats_buf_ref_ = static_cast<uint8_t *>(
+        aom_memalign(SGRPROJ_SGR_BUF_ALIGN, stats_buf_size_));
+    stats_buf_tst_ = static_cast<uint8_t *>(
+        aom_memalign(SGRPROJ_SGR_BUF_ALIGN, stats_buf_size_));
+    sgr_buf_ = static_cast<int32_t *>(aom_memalign(
+        SGRPROJ_SGR_BUF_ALIGN, SGRPROJ_SGR_BUF_ELTS * sizeof(*sgr_buf_)));
+    ASSERT_NE(stats_buf_ref_, nullptr);
+    ASSERT_NE(stats_buf_tst_, nullptr);
+    ASSERT_NE(sgr_buf_, nullptr);
+  }
+
+  void TearDown() override {
+    aom_free(dgd8_raw_);
+    aom_free(src8_raw_);
+    aom_free(flt0_ref_);
+    aom_free(flt1_ref_);
+    aom_free(flt0_tst_);
+    aom_free(flt1_tst_);
+#if CONFIG_AV1_HIGHBITDEPTH
+    aom_free(dgd16_raw_);
+    aom_free(src16_raw_);
+#endif
+    aom_free(stats_buf_ref_);
+    aom_free(stats_buf_tst_);
+    aom_free(sgr_buf_);
+  }
+
+ protected:
+  void VerifyCase(int width, int height, int dgd_stride, int src_stride,
+                  int flt_stride, int bit_depth, int highbd, int ep,
+                  int pattern_mode);
+  void VerifyPreparedStats(int width, int height, int dgd_stride, int bit_depth,
+                           int highbd);
+  void RunSpeedForBitDepth(int bit_depth);
+  void RunSpeed();
+
+  sgr_prepare_func prepare_func_ = nullptr;
+  sgr_filter_cached_func filter_func_ = nullptr;
+  libaom_test::ACMRandom rng_{ libaom_test::ACMRandom::DeterministicSeed() };
+  int buf_pels_ = 0;
+  int dgd_offset_ = 0;
+  uint8_t *dgd8_raw_ = nullptr;
+  uint8_t *src8_raw_ = nullptr;
+  uint16_t *dgd16_raw_ = nullptr;
+  uint16_t *src16_raw_ = nullptr;
+  int32_t *flt0_ref_ = nullptr;
+  int32_t *flt1_ref_ = nullptr;
+  int32_t *flt0_tst_ = nullptr;
+  int32_t *flt1_tst_ = nullptr;
+  int32_t *sgr_buf_ = nullptr;
+  uint8_t *stats_buf_ref_ = nullptr;
+  uint8_t *stats_buf_tst_ = nullptr;
+  size_t stats_buf_size_ = 0;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(SgrCachedSearchTest);
+
+void SgrCachedSearchTest::VerifyCase(int width, int height, int dgd_stride,
+                                     int src_stride, int flt_stride,
+                                     int bit_depth, int highbd, int ep,
+                                     int pattern_mode) {
+  const int max_val = (1 << bit_depth) - 1;
+  const uint8_t *dgd_ptr = nullptr;
+  const uint8_t *src_ptr = nullptr;
+
+  if (!highbd) {
+    for (int y = -3; y < height + 3; ++y) {
+      for (int x = -3; x < width + 3; ++x) {
+        const int idx = dgd_offset_ + y * dgd_stride + x;
+        if (pattern_mode == 0) {
+          dgd8_raw_[idx] = rng_.Rand8();
+        } else if (pattern_mode == 1) {
+          dgd8_raw_[idx] = 0;
+        } else if (pattern_mode == 2) {
+          dgd8_raw_[idx] = static_cast<uint8_t>(max_val);
+        } else {
+          dgd8_raw_[idx] = ((x + y) & 1) ? static_cast<uint8_t>(max_val) : 0;
+        }
+      }
+    }
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        const int idx = y * src_stride + x;
+        if (pattern_mode == 0) {
+          src8_raw_[idx] = rng_.Rand8();
+        } else if (pattern_mode == 1) {
+          src8_raw_[idx] = static_cast<uint8_t>(max_val);
+        } else if (pattern_mode == 2) {
+          src8_raw_[idx] = 0;
+        } else {
+          src8_raw_[idx] = ((x ^ y) & 1) ? 0 : static_cast<uint8_t>(max_val);
+        }
+      }
+    }
+    dgd_ptr = dgd8_raw_ + dgd_offset_;
+    src_ptr = src8_raw_;
+  } else {
+#if CONFIG_AV1_HIGHBITDEPTH
+    for (int y = -3; y < height + 3; ++y) {
+      for (int x = -3; x < width + 3; ++x) {
+        const int idx = dgd_offset_ + y * dgd_stride + x;
+        if (pattern_mode == 0) {
+          dgd16_raw_[idx] = static_cast<uint16_t>(rng_.Rand16() & max_val);
+        } else if (pattern_mode == 1) {
+          dgd16_raw_[idx] = 0;
+        } else if (pattern_mode == 2) {
+          dgd16_raw_[idx] = static_cast<uint16_t>(max_val);
+        } else {
+          dgd16_raw_[idx] = ((x + y) & 1) ? static_cast<uint16_t>(max_val) : 0;
+        }
+      }
+    }
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        const int idx = y * src_stride + x;
+        if (pattern_mode == 0) {
+          src16_raw_[idx] = static_cast<uint16_t>(rng_.Rand16() & max_val);
+        } else if (pattern_mode == 1) {
+          src16_raw_[idx] = static_cast<uint16_t>(max_val);
+        } else if (pattern_mode == 2) {
+          src16_raw_[idx] = 0;
+        } else {
+          src16_raw_[idx] = ((x ^ y) & 1) ? 0 : static_cast<uint16_t>(max_val);
+        }
+      }
+    }
+    dgd_ptr = CONVERT_TO_BYTEPTR(dgd16_raw_ + dgd_offset_);
+    src_ptr = CONVERT_TO_BYTEPTR(src16_raw_);
+#else
+    GTEST_SKIP() << "High bit-depth disabled";
+#endif
+  }
+
+  constexpr int32_t kSentinel = 0x5a5a5a5a;
+  const int flt_guard_pels = kFltPad + (height + 1) * flt_stride;
+  ASSERT_LE(flt_guard_pels, buf_pels_);
+  for (int idx = 0; idx < flt_guard_pels; ++idx) {
+    flt0_ref_[idx] = kSentinel;
+    flt1_ref_[idx] = kSentinel;
+    flt0_tst_[idx] = kSentinel;
+    flt1_tst_[idx] = kSentinel;
+  }
+  int32_t *const flt0_ref_ptr = flt0_ref_ + kFltPad;
+  int32_t *const flt1_ref_ptr = flt1_ref_ + kFltPad;
+  int32_t *const flt0_tst_ptr = flt0_tst_ + kFltPad;
+  int32_t *const flt1_tst_ptr = flt1_tst_ + kFltPad;
+
+  SgrSearchStats stats;
+  const size_t req_size =
+      av1_sgr_search_stats_buf_size(width, height, bit_depth);
+  ASSERT_LE(req_size, stats_buf_size_);
+  int prep_ret = -1;
+  API_REGISTER_STATE_CHECK(
+      prep_ret = prepare_func_(dgd_ptr, width, height, dgd_stride, bit_depth,
+                               highbd, stats_buf_tst_, req_size, &stats));
+  ASSERT_EQ(prep_ret, 0);
+  EXPECT_EQ(stats.width, width);
+  EXPECT_EQ(stats.height, height);
+  EXPECT_EQ(stats.stride, ALIGN_POWER_OF_TWO(width + 2, 3));
+  EXPECT_EQ(stats.r0_rows, (height + 3) >> 1);
+  EXPECT_EQ(stats.r1_rows, height + 2);
+
+  for (int pu_y = 0; pu_y < height; pu_y += RESTORATION_PROC_UNIT_SIZE) {
+    const int pu_h = AOMMIN(RESTORATION_PROC_UNIT_SIZE, height - pu_y);
+    for (int pu_x = 0; pu_x < width; pu_x += RESTORATION_PROC_UNIT_SIZE) {
+      const int pu_w = AOMMIN(RESTORATION_PROC_UNIT_SIZE, width - pu_x);
+      ASSERT_EQ(av1_selfguided_restoration_c(
+                    dgd_ptr + pu_y * dgd_stride + pu_x, pu_w, pu_h, dgd_stride,
+                    flt0_ref_ptr + pu_y * flt_stride + pu_x,
+                    flt1_ref_ptr + pu_y * flt_stride + pu_x, flt_stride, ep,
+                    bit_depth, highbd, sgr_buf_),
+                0);
+    }
+  }
+
+  const sgr_params_type *const params = &av1_sgr_params[ep];
+  int64_t H_ref[2][2] = { { 0, 0 }, { 0, 0 } };
+  int64_t C_ref[2] = { 0, 0 };
+  if (!highbd) {
+    av1_calc_proj_params_c(src_ptr, width, height, src_stride, dgd_ptr,
+                           dgd_stride, flt0_ref_ptr, flt_stride, flt1_ref_ptr,
+                           flt_stride, H_ref, C_ref, params);
+  } else {
+#if CONFIG_AV1_HIGHBITDEPTH
+    av1_calc_proj_params_high_bd_c(
+        src_ptr, width, height, src_stride, dgd_ptr, dgd_stride, flt0_ref_ptr,
+        flt_stride, flt1_ref_ptr, flt_stride, H_ref, C_ref, params);
+#endif
+  }
+
+  int32_t *const flt0_arg = (params->r[0] > 0) ? flt0_tst_ptr : nullptr;
+  int32_t *const flt1_arg = (params->r[1] > 0) ? flt1_tst_ptr : nullptr;
+  int64_t H_tst[2][2] = { { -1, -1 }, { -1, -1 } };
+  int64_t C_tst[2] = { -1, -1 };
+  int filt_ret = -1;
+  API_REGISTER_STATE_CHECK(
+      filt_ret = filter_func_(&stats, dgd_ptr, dgd_stride, src_ptr, src_stride,
+                              flt0_arg, flt1_arg, flt_stride, ep, highbd, H_tst,
+                              C_tst));
+  ASSERT_EQ(filt_ret, 0);
+
+  for (int x = -kFltPad; x < 0; ++x) {
+    ASSERT_EQ(flt0_tst_ptr[x], kSentinel) << "flt0 wrote before buffer start";
+    ASSERT_EQ(flt1_tst_ptr[x], kSentinel) << "flt1 wrote before buffer start";
+  }
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      if (params->r[0] > 0) {
+        ASSERT_EQ(flt0_tst_ptr[y * flt_stride + x],
+                  flt0_ref_ptr[y * flt_stride + x])
+            << "flt0 mismatch w=" << width << " h=" << height
+            << " bd=" << bit_depth << " highbd=" << highbd << " ep=" << ep
+            << " at (" << x << "," << y << ")";
+      }
+      if (params->r[1] > 0) {
+        ASSERT_EQ(flt1_tst_ptr[y * flt_stride + x],
+                  flt1_ref_ptr[y * flt_stride + x])
+            << "flt1 mismatch w=" << width << " h=" << height
+            << " bd=" << bit_depth << " highbd=" << highbd << " ep=" << ep
+            << " at (" << x << "," << y << ")";
+      }
+    }
+    for (int x = width; x < flt_stride; ++x) {
+      ASSERT_EQ(flt0_tst_ptr[y * flt_stride + x], kSentinel)
+          << "flt0 wrote past width at x=" << x;
+      ASSERT_EQ(flt1_tst_ptr[y * flt_stride + x], kSentinel)
+          << "flt1 wrote past width at x=" << x;
+    }
+  }
+  for (int x = 0; x < flt_stride; ++x) {
+    ASSERT_EQ(flt0_tst_ptr[height * flt_stride + x], kSentinel)
+        << "flt0 wrote past bottom row at x=" << x;
+    ASSERT_EQ(flt1_tst_ptr[height * flt_stride + x], kSentinel)
+        << "flt1 wrote past bottom row at x=" << x;
+  }
+
+  ASSERT_EQ(H_tst[0][0], H_ref[0][0]) << "H00 w=" << width << " ep=" << ep;
+  ASSERT_EQ(H_tst[0][1], H_ref[0][1]) << "H01 w=" << width << " ep=" << ep;
+  ASSERT_EQ(H_tst[1][0], H_ref[1][0]) << "H10 w=" << width << " ep=" << ep;
+  ASSERT_EQ(H_tst[1][1], H_ref[1][1]) << "H11 w=" << width << " ep=" << ep;
+  ASSERT_EQ(C_tst[0], C_ref[0]) << "C0 w=" << width << " ep=" << ep;
+  ASSERT_EQ(C_tst[1], C_ref[1]) << "C1 w=" << width << " ep=" << ep;
+}
+
+void SgrCachedSearchTest::VerifyPreparedStats(int width, int height,
+                                              int dgd_stride, int bit_depth,
+                                              int highbd) {
+  const int max_val = (1 << bit_depth) - 1;
+  const uint8_t *dgd_ptr = nullptr;
+  if (!highbd) {
+    for (int y = -3; y < height + 3; ++y) {
+      for (int x = -3; x < width + 3; ++x) {
+        dgd8_raw_[dgd_offset_ + y * dgd_stride + x] = rng_.Rand8();
+      }
+    }
+    dgd_ptr = dgd8_raw_ + dgd_offset_;
+  } else {
+#if CONFIG_AV1_HIGHBITDEPTH
+    for (int y = -3; y < height + 3; ++y) {
+      for (int x = -3; x < width + 3; ++x) {
+        dgd16_raw_[dgd_offset_ + y * dgd_stride + x] =
+            static_cast<uint16_t>(rng_.Rand16() & max_val);
+      }
+    }
+    dgd_ptr = CONVERT_TO_BYTEPTR(dgd16_raw_ + dgd_offset_);
+#else
+    (void)max_val;
+    return;
+#endif
+  }
+
+  SgrSearchStats ref_stats, tst_stats;
+  const size_t req_size =
+      av1_sgr_search_stats_buf_size(width, height, bit_depth);
+  ASSERT_LE(req_size, stats_buf_size_);
+  std::memset(stats_buf_ref_, 0xA5, req_size);
+  std::memset(stats_buf_tst_, 0xA5, req_size);
+  ASSERT_EQ(av1_sgr_prepare_search_stats_c(dgd_ptr, width, height, dgd_stride,
+                                           bit_depth, highbd, stats_buf_ref_,
+                                           req_size, &ref_stats),
+            0);
+  int prep_ret = -1;
+  API_REGISTER_STATE_CHECK(
+      prep_ret = prepare_func_(dgd_ptr, width, height, dgd_stride, bit_depth,
+                               highbd, stats_buf_tst_, req_size, &tst_stats));
+  ASSERT_EQ(prep_ret, 0);
+
+  ASSERT_EQ(tst_stats.stride, ref_stats.stride);
+  ASSERT_EQ(tst_stats.r0_rows, ref_stats.r0_rows);
+  ASSERT_EQ(tst_stats.r1_rows, ref_stats.r1_rows);
+  const int cols = width + 2;
+  for (int r = 0; r < ref_stats.r0_rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const int idx = r * ref_stats.stride + c;
+      ASSERT_EQ(tst_stats.p_r0[idx], ref_stats.p_r0[idx]);
+      if (bit_depth > 10) {
+        ASSERT_EQ(static_cast<const int32_t *>(tst_stats.sum1_r0)[idx],
+                  static_cast<const int32_t *>(ref_stats.sum1_r0)[idx]);
+      } else {
+        ASSERT_EQ(static_cast<const uint16_t *>(tst_stats.sum1_r0)[idx],
+                  static_cast<const uint16_t *>(ref_stats.sum1_r0)[idx]);
+      }
+    }
+    for (int c = cols; c < ref_stats.stride; ++c) {
+      const int idx = r * ref_stats.stride + c;
+      ASSERT_EQ(tst_stats.p_r0[idx], 0U);
+      if (bit_depth > 10) {
+        ASSERT_EQ(static_cast<const int32_t *>(tst_stats.sum1_r0)[idx], 0);
+      } else {
+        ASSERT_EQ(static_cast<const uint16_t *>(tst_stats.sum1_r0)[idx], 0U);
+      }
+    }
+  }
+  for (int r = 0; r < ref_stats.r1_rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const int idx = r * ref_stats.stride + c;
+      ASSERT_EQ(tst_stats.p_r1[idx], ref_stats.p_r1[idx]);
+      ASSERT_EQ(tst_stats.sum1_r1[idx], ref_stats.sum1_r1[idx]);
+    }
+    for (int c = cols; c < ref_stats.stride; ++c) {
+      const int idx = r * ref_stats.stride + c;
+      ASSERT_EQ(tst_stats.p_r1[idx], 0U);
+      ASSERT_EQ(tst_stats.sum1_r1[idx], 0U);
+    }
+  }
+}
+
+void SgrCachedSearchTest::RunSpeedForBitDepth(int bit_depth) {
+  const int width = 256;
+  const int height = 256;
+  const int stride = width + 16;
+  const int highbd = (bit_depth > 8) ? 1 : 0;
+  const int max_val = (1 << bit_depth) - 1;
+  const int shift = bit_depth - 8;
+
+  for (int y = -3; y < height + 3; ++y) {
+    for (int x = -3; x < width + 3; ++x) {
+      const int base = ((x * 5 + y * 3) & 0xff) >> 1;
+      const int block = ((x & 3) * 19 + (y & 7) * 13) % 53;
+      const int noise = rng_.PseudoUniform(9);
+      const int val8 = std::min(255, base + block + noise);
+      const int val = std::min(max_val, val8 << shift);
+      if (!highbd) {
+        dgd8_raw_[dgd_offset_ + y * stride + x] = static_cast<uint8_t>(val);
+      } else {
+#if CONFIG_AV1_HIGHBITDEPTH
+        dgd16_raw_[dgd_offset_ + y * stride + x] = static_cast<uint16_t>(val);
+#endif
+      }
+    }
+  }
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int delta = rng_.PseudoUniform(11) - 5;
+      if (!highbd) {
+        const int d = dgd8_raw_[dgd_offset_ + y * stride + x];
+        src8_raw_[y * stride + x] =
+            static_cast<uint8_t>(std::max(0, std::min(max_val, d + delta)));
+      } else {
+#if CONFIG_AV1_HIGHBITDEPTH
+        const int d = dgd16_raw_[dgd_offset_ + y * stride + x];
+        src16_raw_[y * stride + x] =
+            static_cast<uint16_t>(std::max(0, std::min(max_val, d + delta)));
+#endif
+      }
+    }
+  }
+
+#if CONFIG_AV1_HIGHBITDEPTH
+  const uint8_t *const dgd_ptr =
+      highbd ? CONVERT_TO_BYTEPTR(dgd16_raw_ + dgd_offset_)
+             : dgd8_raw_ + dgd_offset_;
+  const uint8_t *const src_ptr =
+      highbd ? CONVERT_TO_BYTEPTR(src16_raw_) : src8_raw_;
+#else
+  const uint8_t *const dgd_ptr = dgd8_raw_ + dgd_offset_;
+  const uint8_t *const src_ptr = src8_raw_;
+#endif
+  const bool use_c_baseline = (prepare_func_ == av1_sgr_prepare_search_stats_c);
+  const size_t req_size =
+      av1_sgr_search_stats_buf_size(width, height, bit_depth);
+  constexpr int kRuns = 200;
+  volatile int64_t sink = 0;
+
+  aom_usec_timer timer;
+  aom_usec_timer_start(&timer);
+  for (int run = 0; run < kRuns; ++run) {
+    for (int ep = 0; ep < SGRPROJ_PARAMS; ++ep) {
+      int64_t H[2][2] = { { 0, 0 }, { 0, 0 } };
+      int64_t C[2] = { 0, 0 };
+      for (int pu_y = 0; pu_y < height; pu_y += RESTORATION_PROC_UNIT_SIZE) {
+        const int pu_h = AOMMIN(RESTORATION_PROC_UNIT_SIZE, height - pu_y);
+        for (int pu_x = 0; pu_x < width; pu_x += RESTORATION_PROC_UNIT_SIZE) {
+          const int pu_w = AOMMIN(RESTORATION_PROC_UNIT_SIZE, width - pu_x);
+          if (use_c_baseline) {
+            av1_selfguided_restoration_c(
+                dgd_ptr + pu_y * stride + pu_x, pu_w, pu_h, stride,
+                flt0_ref_ + pu_y * stride + pu_x,
+                flt1_ref_ + pu_y * stride + pu_x, stride, ep, bit_depth, highbd,
+                sgr_buf_);
+          } else {
+            av1_selfguided_restoration(dgd_ptr + pu_y * stride + pu_x, pu_w,
+                                       pu_h, stride,
+                                       flt0_ref_ + pu_y * stride + pu_x,
+                                       flt1_ref_ + pu_y * stride + pu_x, stride,
+                                       ep, bit_depth, highbd, sgr_buf_);
+          }
+        }
+      }
+      if (!highbd) {
+        if (use_c_baseline) {
+          av1_calc_proj_params_c(src_ptr, width, height, stride, dgd_ptr,
+                                 stride, flt0_ref_, stride, flt1_ref_, stride,
+                                 H, C, &av1_sgr_params[ep]);
+        } else {
+          av1_calc_proj_params(src_ptr, width, height, stride, dgd_ptr, stride,
+                               flt0_ref_, stride, flt1_ref_, stride, H, C,
+                               &av1_sgr_params[ep]);
+        }
+      } else {
+#if CONFIG_AV1_HIGHBITDEPTH
+        if (use_c_baseline) {
+          av1_calc_proj_params_high_bd_c(
+              src_ptr, width, height, stride, dgd_ptr, stride, flt0_ref_,
+              stride, flt1_ref_, stride, H, C, &av1_sgr_params[ep]);
+        } else {
+          av1_calc_proj_params_high_bd(src_ptr, width, height, stride, dgd_ptr,
+                                       stride, flt0_ref_, stride, flt1_ref_,
+                                       stride, H, C, &av1_sgr_params[ep]);
+        }
+#endif
+      }
+      sink += H[0][0] + H[1][1] + C[0] + C[1];
+    }
+  }
+  aom_usec_timer_mark(&timer);
+  const double base_us = static_cast<double>(aom_usec_timer_elapsed(&timer));
+
+  aom_usec_timer_start(&timer);
+  for (int run = 0; run < kRuns; ++run) {
+    SgrSearchStats stats;
+    prepare_func_(dgd_ptr, width, height, stride, bit_depth, highbd,
+                  stats_buf_tst_, req_size, &stats);
+    for (int ep = 0; ep < SGRPROJ_PARAMS; ++ep) {
+      int64_t H[2][2] = { { 0, 0 }, { 0, 0 } };
+      int64_t C[2] = { 0, 0 };
+      filter_func_(&stats, dgd_ptr, stride, src_ptr, stride, flt0_tst_,
+                   flt1_tst_, stride, ep, highbd, H, C);
+      sink += H[0][0] + H[1][1] + C[0] + C[1];
+    }
+  }
+  aom_usec_timer_mark(&timer);
+  const double cached_us = static_cast<double>(aom_usec_timer_elapsed(&timer));
+  (void)sink;
+  printf("SGR 256x256 %db x16 ep: baseline=%.1f us cached=%.1f us (%.2fx)\n",
+         bit_depth, base_us / kRuns, cached_us / kRuns, base_us / cached_us);
+}
+
+void SgrCachedSearchTest::RunSpeed() {
+  RunSpeedForBitDepth(8);
+#if CONFIG_AV1_HIGHBITDEPTH
+  RunSpeedForBitDepth(10);
+#endif
+}
+
+TEST_P(SgrCachedSearchTest, RandomWidthsHeightsAndStrides) {
+  static constexpr int kWidths[] = { 1,   2,   3,   7,   8,   9,   15,
+                                     16,  17,  31,  63,  64,  65,  79,
+                                     127, 128, 129, 255, 257, 383, 384 };
+  static constexpr int kHeights[] = { 1,  2,  3,  4,  5,   7,   8,
+                                      17, 32, 64, 65, 129, 391, kMaxRuHeight };
+  const int num_w = static_cast<int>(sizeof(kWidths) / sizeof(kWidths[0]));
+  const int num_h = static_cast<int>(sizeof(kHeights) / sizeof(kHeights[0]));
+#if CONFIG_AV1_HIGHBITDEPTH
+  static constexpr int kBds[] = { 8, 10, 12 };
+#else
+  static constexpr int kBds[] = { 8 };
+#endif
+  for (int bd : kBds) {
+    const int highbd = (bd > 8) ? 1 : 0;
+    for (int wi = 0; wi < num_w && !HasFatalFailure(); ++wi) {
+      const int w = kWidths[wi];
+      const int h = kHeights[(wi + bd) % num_h];
+      const int dgd_stride = w + 6 + ((wi & 1) ? 0 : 19);
+      const int src_stride = w + ((wi & 2) ? 0 : 13);
+      const int flt_stride = w + ((wi % 3 == 0) ? 0 : 17);
+      const int ep = (wi * 5 + bd) % SGRPROJ_PARAMS;
+      VerifyCase(w, h, dgd_stride, src_stride, flt_stride, bd, highbd, ep, 0);
+    }
+    for (int ep = 0; ep < SGRPROJ_PARAMS && !HasFatalFailure(); ++ep) {
+      const int w = (rng_.Rand16() % MAX_DATA_BLOCK) + 1;
+      const int h = (rng_.Rand16() % kMaxRuHeight) + 1;
+      VerifyCase(w, h, w + 15, w + 11, w + 9, bd, highbd, ep, 0);
+    }
+  }
+#if CONFIG_AV1_HIGHBITDEPTH
+  VerifyCase(65, 17, 80, 72, 72, 8, 1, 0, 0);
+#endif
+}
+
+TEST_P(SgrCachedSearchTest, ExtremeValuesAndErrorHandling) {
+  EXPECT_EQ(av1_sgr_search_stats_buf_size(0, 16, 8), 0U);
+  EXPECT_EQ(av1_sgr_search_stats_buf_size(16, 0, 8), 0U);
+  EXPECT_EQ(av1_sgr_search_stats_buf_size(-1, 16, 8), 0U);
+  EXPECT_EQ(av1_sgr_search_stats_buf_size(64, 16, 9), 0U);
+  EXPECT_EQ(av1_sgr_search_stats_buf_size(INT_MAX, 16, 8), 0U);
+  EXPECT_EQ(av1_sgr_search_stats_buf_size(64, INT_MAX, 8), 0U);
+
+  SgrSearchStats stats;
+  const size_t req = av1_sgr_search_stats_buf_size(64, 16, 8);
+  EXPECT_EQ(prepare_func_(dgd8_raw_ + dgd_offset_, 64, 16, 80, 8, 0,
+                          stats_buf_tst_, req - SGRPROJ_SGR_BUF_ALIGN, &stats),
+            -1);
+  EXPECT_EQ(prepare_func_(dgd8_raw_ + dgd_offset_, 64, 16, 80, 8, 0,
+                          stats_buf_tst_ + 1, req - 1, &stats),
+            -1);
+  EXPECT_EQ(prepare_func_(dgd8_raw_ + dgd_offset_, 64, 16, 80, 8, 0,
+                          stats_buf_tst_ + 1, req, &stats),
+            0);
+  EXPECT_EQ(
+      prepare_func_(nullptr, 64, 16, 80, 8, 0, stats_buf_tst_, req, &stats),
+      -1);
+  EXPECT_EQ(prepare_func_(dgd8_raw_ + dgd_offset_, 64, 16, 63, 8, 0,
+                          stats_buf_tst_, req, &stats),
+            -1);
+
+  ASSERT_EQ(prepare_func_(dgd8_raw_ + dgd_offset_, 64, 16, 80, 8, 0,
+                          stats_buf_tst_, req, &stats),
+            0);
+  int64_t H_err[2][2];
+  int64_t C_err[2];
+  EXPECT_EQ(filter_func_(nullptr, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, nullptr, 80, src8_raw_, 64, flt0_tst_,
+                         flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, nullptr, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, -1, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(
+      filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                   flt0_tst_, flt1_tst_, 64, SGRPROJ_PARAMS, 0, H_err, C_err),
+      -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         nullptr, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, nullptr, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 63, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 63,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 63, 0, 0, H_err, C_err),
+            -1);
+  SgrSearchStats bad_stats = stats;
+  bad_stats.bit_depth = 9;
+  EXPECT_EQ(filter_func_(&bad_stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  EXPECT_EQ(prepare_func_(dgd8_raw_ + dgd_offset_, 64, 16, 80, 10, 0,
+                          stats_buf_tst_, req, &bad_stats),
+            -1);
+  EXPECT_EQ(bad_stats.bit_depth, 9);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, nullptr, C_err),
+            -1);
+  EXPECT_EQ(filter_func_(&stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, nullptr),
+            -1);
+  bad_stats = stats;
+  bad_stats.width = INT_MAX - 1;
+  EXPECT_EQ(filter_func_(&bad_stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+  bad_stats = stats;
+  bad_stats.bit_depth = 10;
+  EXPECT_EQ(filter_func_(&bad_stats, dgd8_raw_ + dgd_offset_, 80, src8_raw_, 64,
+                         flt0_tst_, flt1_tst_, 64, 0, 0, H_err, C_err),
+            -1);
+
+  static constexpr int kEdgeW[] = { 1, 7, 65, 129 };
+  static constexpr int kEdgeH[] = { 1, 2, 3, 17 };
+#if CONFIG_AV1_HIGHBITDEPTH
+  static constexpr int kBds[] = { 8, 10, 12 };
+#else
+  static constexpr int kBds[] = { 8 };
+#endif
+  for (int bd : kBds) {
+    const int highbd = (bd > 8) ? 1 : 0;
+    for (int i = 0; i < 4 && !HasFatalFailure(); ++i) {
+      const int w = kEdgeW[i];
+      const int h = kEdgeH[i];
+      for (int mode = 1; mode <= 3 && !HasFatalFailure(); ++mode) {
+        VerifyCase(w, h, w + 6, w, w, bd, highbd, 0, mode);
+        VerifyCase(w, h, w + 6, w, w, bd, highbd, 10, mode);
+        VerifyCase(w, h, w + 6, w, w, bd, highbd, 14, mode);
+      }
+    }
+  }
+}
+
+TEST_P(SgrCachedSearchTest, ComparePreparedStatsVsC) {
+  static constexpr int kWidths[] = { 1,  7,   8,   15,  16,  63,  64,
+                                     65, 128, 129, 255, 256, 383, 384 };
+  static constexpr int kHeights[] = { 1, 2, 3, 16, 17, 65 };
+  for (int w : kWidths) {
+    for (int h : kHeights) {
+      VerifyPreparedStats(w, h, w + 11, 8, 0);
+#if CONFIG_AV1_HIGHBITDEPTH
+      VerifyPreparedStats(w, h, w + 11, 10, 1);
+      VerifyPreparedStats(w, h, w + 11, 12, 1);
+#endif
+    }
+  }
+  VerifyPreparedStats(MAX_DATA_BLOCK, kMaxRuHeight, MAX_DATA_BLOCK + 11, 8, 0);
+#if CONFIG_AV1_HIGHBITDEPTH
+  VerifyPreparedStats(MAX_DATA_BLOCK, kMaxRuHeight, MAX_DATA_BLOCK + 11, 10, 1);
+  VerifyPreparedStats(MAX_DATA_BLOCK, kMaxRuHeight, MAX_DATA_BLOCK + 11, 12, 1);
+#endif
+}
+
+TEST_P(SgrCachedSearchTest, DISABLED_Speed) { RunSpeed(); }
+
+static int sgr_prepare_rtcd(const uint8_t *dgd8, int width, int height,
+                            int dgd_stride, int bit_depth, int highbd,
+                            void *buf, size_t buf_size, SgrSearchStats *stats) {
+  return av1_sgr_prepare_search_stats(dgd8, width, height, dgd_stride,
+                                      bit_depth, highbd, buf, buf_size, stats);
+}
+
+static int sgr_filter_rtcd(const SgrSearchStats *stats, const uint8_t *dgd8,
+                           int dgd_stride, const uint8_t *src8, int src_stride,
+                           int32_t *flt0, int32_t *flt1, int flt_stride,
+                           int sgr_params_idx, int highbd, int64_t H[2][2],
+                           int64_t C[2]) {
+  return av1_sgr_filter_and_proj_params_cached(
+      stats, dgd8, dgd_stride, src8, src_stride, flt0, flt1, flt_stride,
+      sgr_params_idx, highbd, H, C);
+}
+
+INSTANTIATE_TEST_SUITE_P(C, SgrCachedSearchTest,
+                         ::testing::Values(std::make_tuple(
+                             av1_sgr_prepare_search_stats_c,
+                             av1_sgr_filter_and_proj_params_cached_c)));
+
+INSTANTIATE_TEST_SUITE_P(RTCD, SgrCachedSearchTest,
+                         ::testing::Values(std::make_tuple(sgr_prepare_rtcd,
+                                                           sgr_filter_rtcd)));
+
+}  // namespace sgr_cached_search_test

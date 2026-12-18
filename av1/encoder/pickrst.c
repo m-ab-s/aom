@@ -13,7 +13,10 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "config/aom_dsp_rtcd.h"
 #include "config/aom_scale_rtcd.h"
@@ -172,6 +175,8 @@ typedef struct {
   struct aom_internal_error_info *error_info;
   int *worker_loaded_job_idx;
   int current_job_idx;
+  uint8_t *sgr_stats_buf;
+  size_t sgr_stats_buf_size;
 } RestSearchCtxt;
 
 #if CONFIG_MULTITHREAD
@@ -327,6 +332,8 @@ static inline void init_rsc(const YV12_BUFFER_CONFIG *src, const AV1_COMMON *cm,
   rsc->error_info = cm->error;
   rsc->worker_loaded_job_idx = NULL;
   rsc->current_job_idx = -1;
+  rsc->sgr_stats_buf = NULL;
+  rsc->sgr_stats_buf_size = 0;
   memset(rsc->sse, 0, sizeof(rsc->sse));
 
   const YV12_BUFFER_CONFIG *dgd = &cm->cur_frame->buf;
@@ -932,42 +939,12 @@ void av1_calc_proj_params_high_bd_c(const uint8_t *src8, int width, int height,
 }
 #endif  // CONFIG_AV1_HIGHBITDEPTH
 
-static inline void get_proj_subspace(const uint8_t *src8, int width, int height,
-                                     int src_stride, const uint8_t *dat8,
-                                     int dat_stride, int use_highbitdepth,
-                                     int32_t *flt0, int flt0_stride,
-                                     int32_t *flt1, int flt1_stride, int *xq,
-                                     const sgr_params_type *params) {
-  int64_t H[2][2] = { { 0, 0 }, { 0, 0 } };
-  int64_t C[2] = { 0, 0 };
-
+static inline void solve_proj_subspace(const int64_t H[2][2],
+                                       const int64_t C[2], int *xq,
+                                       const sgr_params_type *params) {
   // Default values to be returned if the problem becomes ill-posed
   xq[0] = 0;
   xq[1] = 0;
-
-  if (!use_highbitdepth) {
-    if ((width & 0x7) == 0) {
-      av1_calc_proj_params(src8, width, height, src_stride, dat8, dat_stride,
-                           flt0, flt0_stride, flt1, flt1_stride, H, C, params);
-    } else {
-      av1_calc_proj_params_c(src8, width, height, src_stride, dat8, dat_stride,
-                             flt0, flt0_stride, flt1, flt1_stride, H, C,
-                             params);
-    }
-  }
-#if CONFIG_AV1_HIGHBITDEPTH
-  else {  // NOLINT
-    if ((width & 0x7) == 0) {
-      av1_calc_proj_params_high_bd(src8, width, height, src_stride, dat8,
-                                   dat_stride, flt0, flt0_stride, flt1,
-                                   flt1_stride, H, C, params);
-    } else {
-      av1_calc_proj_params_high_bd_c(src8, width, height, src_stride, dat8,
-                                     dat_stride, flt0, flt0_stride, flt1,
-                                     flt1_stride, H, C, params);
-    }
-  }
-#endif
 
   if (params->r[0] == 0) {
     // H matrix is now only the scalar H[1][1]
@@ -1002,6 +979,42 @@ static inline void get_proj_subspace(const uint8_t *src8, int width, int height,
     else
       xq[1] = (int)signed_rounded_divide(div2 * (1 << SGRPROJ_PRJ_BITS), Det);
   }
+}
+
+static inline void get_proj_subspace(const uint8_t *src8, int width, int height,
+                                     int src_stride, const uint8_t *dat8,
+                                     int dat_stride, int use_highbitdepth,
+                                     int32_t *flt0, int flt0_stride,
+                                     int32_t *flt1, int flt1_stride, int *xq,
+                                     const sgr_params_type *params) {
+  int64_t H[2][2] = { { 0, 0 }, { 0, 0 } };
+  int64_t C[2] = { 0, 0 };
+
+  if (!use_highbitdepth) {
+    if ((width & 0x7) == 0) {
+      av1_calc_proj_params(src8, width, height, src_stride, dat8, dat_stride,
+                           flt0, flt0_stride, flt1, flt1_stride, H, C, params);
+    } else {
+      av1_calc_proj_params_c(src8, width, height, src_stride, dat8, dat_stride,
+                             flt0, flt0_stride, flt1, flt1_stride, H, C,
+                             params);
+    }
+  }
+#if CONFIG_AV1_HIGHBITDEPTH
+  else {  // NOLINT
+    if ((width & 0x7) == 0) {
+      av1_calc_proj_params_high_bd(src8, width, height, src_stride, dat8,
+                                   dat_stride, flt0, flt0_stride, flt1,
+                                   flt1_stride, H, C, params);
+    } else {
+      av1_calc_proj_params_high_bd_c(src8, width, height, src_stride, dat8,
+                                     dat_stride, flt0, flt0_stride, flt1,
+                                     flt1_stride, H, C, params);
+    }
+  }
+#endif
+
+  solve_proj_subspace(H, C, xq, params);
 }
 
 static inline void encode_xq(int *xq, int *xqd, const sgr_params_type *params) {
@@ -1048,6 +1061,510 @@ static inline void apply_sgr(int sgr_params_idx, const uint8_t *dat8, int width,
   }
 }
 
+static inline uint32_t sgr_compute_p_c(int32_t sum1, int32_t sum2,
+                                       int bit_depth, int n) {
+  uint32_t a, b;
+  if (bit_depth > 8) {
+    a = (uint32_t)ROUND_POWER_OF_TWO(sum2, 2 * (bit_depth - 8));
+    b = (uint32_t)ROUND_POWER_OF_TWO(sum1, bit_depth - 8);
+  } else {
+    a = (uint32_t)sum2;
+    b = (uint32_t)sum1;
+  }
+  const uint32_t an = a * (uint32_t)n;
+  const uint32_t bb = b * b;
+  return (an > bb) ? (an - bb) : 0;
+}
+
+int av1_sgr_prepare_search_stats_c(const uint8_t *dgd8, int width, int height,
+                                   int dgd_stride, int bit_depth, int highbd,
+                                   void *buf, size_t buf_size,
+                                   SgrSearchStats *stats) {
+#if !CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) return -1;
+#endif
+  // Check input preconditions before init_search_stats_ptrs touches *stats.
+  if (dgd8 == NULL || dgd_stride < width || (bit_depth > 8 && !highbd) ||
+      av1_sgr_init_search_stats_ptrs(width, height, bit_depth, buf, buf_size,
+                                     stats) != 0) {
+    return -1;
+  }
+
+  uint16_t *row_d = NULL;
+  int32_t *row_d2 = NULL;
+  uint16_t *h1_d[3];
+  uint16_t *h2_d[5];
+  int32_t *h1_d2[3];
+  int32_t *h2_d2[5];
+  av1_sgr_unpack_prep_scratch(stats, &row_d, &row_d2, h1_d, h2_d, h1_d2, h2_d2,
+                              NULL);
+
+  const int cols = width + 2;
+  const int stride = stats->stride;
+  const int y_max = 2 * stats->r0_rows - 1;
+#if CONFIG_AV1_HIGHBITDEPTH
+  const uint16_t *const dgd16 = highbd ? CONVERT_TO_SHORTPTR(dgd8) : NULL;
+#endif
+
+  // Loop restoration unit buffers provide a 3-pixel border on all 4 sides.
+  for (int y = -3; y <= y_max; ++y) {
+#if CONFIG_AV1_HIGHBITDEPTH
+    if (highbd) {
+      const uint16_t *const src_row = dgd16 + (ptrdiff_t)y * dgd_stride - 3;
+      for (int k = 0; k < width + 6; ++k) {
+        const uint16_t v = src_row[k];
+        row_d[k - 2] = v;
+        row_d2[k - 2] = (int32_t)v * v;
+      }
+    } else {
+      const uint8_t *const src_row = dgd8 + (ptrdiff_t)y * dgd_stride - 3;
+      for (int k = 0; k < width + 6; ++k) {
+        const uint16_t v = src_row[k];
+        row_d[k - 2] = v;
+        row_d2[k - 2] = (int32_t)v * v;
+      }
+    }
+#else
+    const uint8_t *const src_row = dgd8 + (ptrdiff_t)y * dgd_stride - 3;
+    for (int k = 0; k < width + 6; ++k) {
+      const uint16_t v = src_row[k];
+      row_d[k - 2] = v;
+      row_d2[k - 2] = (int32_t)v * v;
+    }
+#endif
+
+    uint16_t *const tmp_d = h2_d[0];
+    h2_d[0] = h2_d[1];
+    h2_d[1] = h2_d[2];
+    h2_d[2] = h2_d[3];
+    h2_d[3] = h2_d[4];
+    h2_d[4] = tmp_d;
+
+    int32_t *const tmp_d2 = h2_d2[0];
+    h2_d2[0] = h2_d2[1];
+    h2_d2[1] = h2_d2[2];
+    h2_d2[2] = h2_d2[3];
+    h2_d2[3] = h2_d2[4];
+    h2_d2[4] = tmp_d2;
+
+    const bool need_r1 = (y >= -2 && y <= height + 1);
+    if (need_r1) {
+      uint16_t *const tmp1_d = h1_d[0];
+      h1_d[0] = h1_d[1];
+      h1_d[1] = h1_d[2];
+      h1_d[2] = tmp1_d;
+
+      int32_t *const tmp1_d2 = h1_d2[0];
+      h1_d2[0] = h1_d2[1];
+      h1_d2[1] = h1_d2[2];
+      h1_d2[2] = tmp1_d2;
+
+      for (int c = 0; c < cols; ++c) {
+        const uint16_t s1 = (uint16_t)(row_d[c - 1] + row_d[c] + row_d[c + 1]);
+        const int32_t s2 = row_d2[c - 1] + row_d2[c] + row_d2[c + 1];
+        h1_d[2][c] = s1;
+        h1_d2[2][c] = s2;
+        h2_d[4][c] = (uint16_t)(s1 + row_d[c - 2] + row_d[c + 2]);
+        h2_d2[4][c] = s2 + row_d2[c - 2] + row_d2[c + 2];
+      }
+    } else {
+      for (int c = 0; c < cols; ++c) {
+        h2_d[4][c] = (uint16_t)(row_d[c - 2] + row_d[c - 1] + row_d[c] +
+                                row_d[c + 1] + row_d[c + 2]);
+        h2_d2[4][c] = row_d2[c - 2] + row_d2[c - 1] + row_d2[c] +
+                      row_d2[c + 1] + row_d2[c + 2];
+      }
+    }
+
+    if (y >= 0 && y <= height + 1) {
+      uint32_t *const p_row = stats->p_r1 + (ptrdiff_t)y * stride;
+      uint16_t *const s1_row = stats->sum1_r1 + (ptrdiff_t)y * stride;
+      for (int c = 0; c < cols; ++c) {
+        const int32_t sum1 = (int32_t)h1_d[0][c] + h1_d[1][c] + h1_d[2][c];
+        const int32_t sum2 = h1_d2[0][c] + h1_d2[1][c] + h1_d2[2][c];
+        p_row[c] = sgr_compute_p_c(sum1, sum2, bit_depth, 9);
+        s1_row[c] = (uint16_t)sum1;
+      }
+      for (int c = cols; c < stride; ++c) {
+        p_row[c] = 0;
+        s1_row[c] = 0;
+      }
+    }
+
+    if (y >= 1 && (y & 1) == 1) {
+      const int r0_row = (y - 1) >> 1;
+      uint32_t *const p_row = stats->p_r0 + (ptrdiff_t)r0_row * stride;
+      if (bit_depth > 10) {
+        int32_t *const s1_row =
+            (int32_t *)stats->sum1_r0 + (ptrdiff_t)r0_row * stride;
+        for (int c = 0; c < cols; ++c) {
+          const int32_t sum1 = (int32_t)h2_d[0][c] + h2_d[1][c] + h2_d[2][c] +
+                               h2_d[3][c] + h2_d[4][c];
+          const int32_t sum2 = h2_d2[0][c] + h2_d2[1][c] + h2_d2[2][c] +
+                               h2_d2[3][c] + h2_d2[4][c];
+          p_row[c] = sgr_compute_p_c(sum1, sum2, bit_depth, 25);
+          s1_row[c] = sum1;
+        }
+        for (int c = cols; c < stride; ++c) {
+          p_row[c] = 0;
+          s1_row[c] = 0;
+        }
+      } else {
+        uint16_t *const s1_row =
+            (uint16_t *)stats->sum1_r0 + (ptrdiff_t)r0_row * stride;
+        for (int c = 0; c < cols; ++c) {
+          const int32_t sum1 = (int32_t)h2_d[0][c] + h2_d[1][c] + h2_d[2][c] +
+                               h2_d[3][c] + h2_d[4][c];
+          const int32_t sum2 = h2_d2[0][c] + h2_d2[1][c] + h2_d2[2][c] +
+                               h2_d2[3][c] + h2_d2[4][c];
+          p_row[c] = sgr_compute_p_c(sum1, sum2, bit_depth, 25);
+          s1_row[c] = (uint16_t)sum1;
+        }
+        for (int c = cols; c < stride; ++c) {
+          p_row[c] = 0;
+          s1_row[c] = 0;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static inline void sgr_calc_ab_r0_row_c(const SgrSearchStats *stats, int r0_row,
+                                        int x0, int cols_ab, uint32_t s,
+                                        int32_t *a_out, int32_t *b_out) {
+  const ptrdiff_t off = (ptrdiff_t)r0_row * stats->stride + x0;
+  const uint32_t *const p_row = stats->p_r0 + off;
+  const uint32_t one_over_n = (uint32_t)av1_one_by_x[24];
+  const uint32_t rnd_z = 1U << (SGRPROJ_MTABLE_BITS - 1);
+  const uint32_t rnd_b = 1U << (SGRPROJ_RECIP_BITS - 1);
+
+  if (stats->bit_depth > 10) {
+    const int32_t *const s1_row = (const int32_t *)stats->sum1_r0 + off;
+    for (int c = 0; c < cols_ab; ++c) {
+      uint32_t z = (p_row[c] * s + rnd_z) >> SGRPROJ_MTABLE_BITS;
+      if (z > 255) z = 255;
+      const int32_t a = av1_x_by_xplus1[z];
+      const uint32_t inv = (uint32_t)(SGRPROJ_SGR - a);
+      const uint32_t sum1 = (uint32_t)s1_row[c];
+      a_out[c] = a;
+      b_out[c] =
+          (int32_t)((inv * sum1 * one_over_n + rnd_b) >> SGRPROJ_RECIP_BITS);
+    }
+  } else {
+    const uint16_t *const s1_row = (const uint16_t *)stats->sum1_r0 + off;
+    for (int c = 0; c < cols_ab; ++c) {
+      uint32_t z = (p_row[c] * s + rnd_z) >> SGRPROJ_MTABLE_BITS;
+      if (z > 255) z = 255;
+      const int32_t a = av1_x_by_xplus1[z];
+      const uint32_t inv = (uint32_t)(SGRPROJ_SGR - a);
+      const uint32_t sum1 = (uint32_t)s1_row[c];
+      a_out[c] = a;
+      b_out[c] =
+          (int32_t)((inv * sum1 * one_over_n + rnd_b) >> SGRPROJ_RECIP_BITS);
+    }
+  }
+}
+
+static inline void sgr_calc_ab_r1_row_c(const SgrSearchStats *stats, int r1_row,
+                                        int x0, int cols_ab, uint32_t s,
+                                        int32_t *a_out, int32_t *b_out) {
+  const ptrdiff_t off = (ptrdiff_t)r1_row * stats->stride + x0;
+  const uint32_t *const p_row = stats->p_r1 + off;
+  const uint16_t *const s1_row = stats->sum1_r1 + off;
+  const uint32_t one_over_n = (uint32_t)av1_one_by_x[8];
+  const uint32_t rnd_z = 1U << (SGRPROJ_MTABLE_BITS - 1);
+  const uint32_t rnd_b = 1U << (SGRPROJ_RECIP_BITS - 1);
+
+  for (int c = 0; c < cols_ab; ++c) {
+    uint32_t z = (p_row[c] * s + rnd_z) >> SGRPROJ_MTABLE_BITS;
+    if (z > 255) z = 255;
+    const int32_t a = av1_x_by_xplus1[z];
+    const uint32_t inv = (uint32_t)(SGRPROJ_SGR - a);
+    const uint32_t sum1 = (uint32_t)s1_row[c];
+    a_out[c] = a;
+    b_out[c] =
+        (int32_t)((inv * sum1 * one_over_n + rnd_b) >> SGRPROJ_RECIP_BITS);
+  }
+}
+
+static inline int32_t sgr_load_pix_c(const uint8_t *buf8, int stride, int row,
+                                     int col, int highbd) {
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) {
+    return (int32_t)CONVERT_TO_SHORTPTR(buf8)[(ptrdiff_t)row * stride + col];
+  }
+#else
+  (void)highbd;
+#endif
+  return (int32_t)buf8[(ptrdiff_t)row * stride + col];
+}
+
+int av1_sgr_filter_and_proj_params_cached_c(const SgrSearchStats *stats,
+                                            const uint8_t *dgd8, int dgd_stride,
+                                            const uint8_t *src8, int src_stride,
+                                            int32_t *flt0, int32_t *flt1,
+                                            int flt_stride, int sgr_params_idx,
+                                            int highbd, int64_t H[2][2],
+                                            int64_t C[2]) {
+#if !CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) return -1;
+#endif
+  if (stats == NULL || stats->width <= 0 || stats->height <= 0 ||
+      stats->width > INT_MAX - 64 || stats->height > INT_MAX - 3 ||
+      stats->stride < stats->width + 2 ||
+      stats->r0_rows < ((stats->height + 3) >> 1) ||
+      stats->r1_rows < stats->height + 2 ||
+      (stats->bit_depth != 8 && stats->bit_depth != 10 &&
+       stats->bit_depth != 12) ||
+      (stats->bit_depth > 8 && !highbd) || stats->p_r0 == NULL ||
+      stats->sum1_r0 == NULL || stats->p_r1 == NULL || stats->sum1_r1 == NULL ||
+      dgd8 == NULL || src8 == NULL || H == NULL || C == NULL ||
+      dgd_stride < stats->width || src_stride < stats->width ||
+      sgr_params_idx < 0 || sgr_params_idx >= SGRPROJ_PARAMS) {
+    return -1;
+  }
+
+  const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
+  const bool has_r0 = params->r[0] > 0;
+  const bool has_r1 = params->r[1] > 0;
+  if ((has_r0 && flt0 == NULL) || (has_r1 && flt1 == NULL) ||
+      ((has_r0 || has_r1) && flt_stride < stats->width)) {
+    return -1;
+  }
+
+  H[0][0] = 0;
+  H[0][1] = 0;
+  H[1][0] = 0;
+  H[1][1] = 0;
+  C[0] = 0;
+  C[1] = 0;
+
+  const int width = stats->width;
+  const int height = stats->height;
+  int64_t h00 = 0, h01 = 0, h11 = 0, c0 = 0, c1 = 0;
+
+  int32_t a0_cross[64];
+  int32_t b0_cross[64];
+  int32_t a1_343[3][64];
+  int32_t b1_343[3][64];
+  int32_t a1_444[64];
+  int32_t b1_444[64];
+  int32_t tmp_a[72];
+  int32_t tmp_b[72];
+
+  const int shift_even = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS;
+  const int shift_odd = SGRPROJ_SGR_BITS + 4 - SGRPROJ_RST_BITS;
+
+  // Process in 64-column strips so per-strip cross/row arrays stay in L1.
+  for (int x0 = 0; x0 < width; x0 += 64) {
+    const int strip_w = AOMMIN(64, width - x0);
+    const int cols_ab = strip_w + 2;
+
+    if (has_r0) {
+      sgr_calc_ab_r0_row_c(stats, 0, x0, cols_ab, (uint32_t)params->s[0], tmp_a,
+                           tmp_b);
+      for (int j = 0; j < strip_w; ++j) {
+        a0_cross[j] = 5 * (tmp_a[j] + tmp_a[j + 2]) + 6 * tmp_a[j + 1];
+        b0_cross[j] = 5 * (tmp_b[j] + tmp_b[j + 2]) + 6 * tmp_b[j + 1];
+      }
+    }
+
+    int32_t *ap0 = a1_343[0];
+    int32_t *ap1 = a1_343[1];
+    int32_t *ap2 = a1_343[2];
+    int32_t *bp0 = b1_343[0];
+    int32_t *bp1 = b1_343[1];
+    int32_t *bp2 = b1_343[2];
+
+    if (has_r1) {
+      sgr_calc_ab_r1_row_c(stats, 0, x0, cols_ab, (uint32_t)params->s[1], tmp_a,
+                           tmp_b);
+      for (int j = 0; j < strip_w; ++j) {
+        ap0[j] = 3 * (tmp_a[j] + tmp_a[j + 2]) + 4 * tmp_a[j + 1];
+        bp0[j] = 3 * (tmp_b[j] + tmp_b[j + 2]) + 4 * tmp_b[j + 1];
+      }
+      sgr_calc_ab_r1_row_c(stats, 1, x0, cols_ab, (uint32_t)params->s[1], tmp_a,
+                           tmp_b);
+      for (int j = 0; j < strip_w; ++j) {
+        const int32_t alr = tmp_a[j] + tmp_a[j + 2];
+        const int32_t blr = tmp_b[j] + tmp_b[j + 2];
+        ap1[j] = 3 * alr + 4 * tmp_a[j + 1];
+        bp1[j] = 3 * blr + 4 * tmp_b[j + 1];
+        a1_444[j] = (alr + tmp_a[j + 1]) * 4;
+        b1_444[j] = (blr + tmp_b[j + 1]) * 4;
+      }
+    }
+
+    if (has_r0 && has_r1) {
+      for (int i = 0; i < height; i += 2) {
+        const bool has_odd = (i + 1 < height);
+        sgr_calc_ab_r0_row_c(stats, (i >> 1) + 1, x0, cols_ab,
+                             (uint32_t)params->s[0], tmp_a, tmp_b);
+        int32_t *const flt0_e = flt0 + (ptrdiff_t)i * flt_stride + x0;
+        int32_t *const flt0_o =
+            has_odd ? flt0 + (ptrdiff_t)(i + 1) * flt_stride + x0 : NULL;
+        for (int j = 0; j < strip_w; ++j) {
+          const int32_t a565 = 5 * (tmp_a[j] + tmp_a[j + 2]) + 6 * tmp_a[j + 1];
+          const int32_t b565 = 5 * (tmp_b[j] + tmp_b[j + 2]) + 6 * tmp_b[j + 1];
+          const int32_t de =
+              sgr_load_pix_c(dgd8, dgd_stride, i, x0 + j, highbd);
+          const int32_t ae = a0_cross[j] + a565;
+          const int32_t be = b0_cross[j] + b565;
+          flt0_e[j] = ROUND_POWER_OF_TWO(ae * de + be, shift_even);
+          a0_cross[j] = a565;
+          b0_cross[j] = b565;
+          if (has_odd) {
+            const int32_t d_odd =
+                sgr_load_pix_c(dgd8, dgd_stride, i + 1, x0 + j, highbd);
+            flt0_o[j] = ROUND_POWER_OF_TWO(a565 * d_odd + b565, shift_odd);
+          }
+        }
+
+        const int rows_in_pair = has_odd ? 2 : 1;
+        for (int r = 0; r < rows_in_pair; ++r) {
+          const int row = i + r;
+          sgr_calc_ab_r1_row_c(stats, row + 2, x0, cols_ab,
+                               (uint32_t)params->s[1], tmp_a, tmp_b);
+          const int32_t *const f0_row = flt0 + (ptrdiff_t)row * flt_stride + x0;
+          int32_t *const f1_row = flt1 + (ptrdiff_t)row * flt_stride + x0;
+          for (int j = 0; j < strip_w; ++j) {
+            const int32_t alr = tmp_a[j] + tmp_a[j + 2];
+            const int32_t blr = tmp_b[j] + tmp_b[j + 2];
+            const int32_t a343 = 3 * alr + 4 * tmp_a[j + 1];
+            const int32_t b343 = 3 * blr + 4 * tmp_b[j + 1];
+            const int32_t ax = ap0[j] + a1_444[j] + a343;
+            const int32_t bx = bp0[j] + b1_444[j] + b343;
+            ap2[j] = a343;
+            bp2[j] = b343;
+            a1_444[j] = (alr + tmp_a[j + 1]) * 4;
+            b1_444[j] = (blr + tmp_b[j + 1]) * 4;
+            const int32_t d =
+                sgr_load_pix_c(dgd8, dgd_stride, row, x0 + j, highbd);
+            const int32_t sv =
+                sgr_load_pix_c(src8, src_stride, row, x0 + j, highbd);
+            const int32_t flt1_val =
+                ROUND_POWER_OF_TWO(ax * d + bx, shift_even);
+            const int32_t u = d << SGRPROJ_RST_BITS;
+            const int32_t f0 = f0_row[j] - u;
+            f1_row[j] = flt1_val;
+            const int32_t s = (sv << SGRPROJ_RST_BITS) - u;
+            const int32_t f1 = flt1_val - u;
+            h00 += (int64_t)f0 * f0;
+            h01 += (int64_t)f0 * f1;
+            h11 += (int64_t)f1 * f1;
+            c0 += (int64_t)f0 * s;
+            c1 += (int64_t)f1 * s;
+          }
+          int32_t *const ta = ap0;
+          ap0 = ap1;
+          ap1 = ap2;
+          ap2 = ta;
+          int32_t *const tb = bp0;
+          bp0 = bp1;
+          bp1 = bp2;
+          bp2 = tb;
+        }
+      }
+    } else if (has_r0) {
+      for (int i = 0; i < height; i += 2) {
+        const bool has_odd = (i + 1 < height);
+        sgr_calc_ab_r0_row_c(stats, (i >> 1) + 1, x0, cols_ab,
+                             (uint32_t)params->s[0], tmp_a, tmp_b);
+        int32_t *const flt0_e = flt0 + (ptrdiff_t)i * flt_stride + x0;
+        int32_t *const flt0_o =
+            has_odd ? flt0 + (ptrdiff_t)(i + 1) * flt_stride + x0 : NULL;
+        for (int j = 0; j < strip_w; ++j) {
+          const int32_t a565 = 5 * (tmp_a[j] + tmp_a[j + 2]) + 6 * tmp_a[j + 1];
+          const int32_t b565 = 5 * (tmp_b[j] + tmp_b[j + 2]) + 6 * tmp_b[j + 1];
+          const int32_t de =
+              sgr_load_pix_c(dgd8, dgd_stride, i, x0 + j, highbd);
+          const int32_t sve =
+              sgr_load_pix_c(src8, src_stride, i, x0 + j, highbd);
+          const int32_t ae = a0_cross[j] + a565;
+          const int32_t be = b0_cross[j] + b565;
+          const int32_t flt0_ev = ROUND_POWER_OF_TWO(ae * de + be, shift_even);
+          flt0_e[j] = flt0_ev;
+          a0_cross[j] = a565;
+          b0_cross[j] = b565;
+          const int32_t ue = de << SGRPROJ_RST_BITS;
+          const int32_t se = (sve << SGRPROJ_RST_BITS) - ue;
+          const int32_t f0e = flt0_ev - ue;
+          h00 += (int64_t)f0e * f0e;
+          c0 += (int64_t)f0e * se;
+          if (has_odd) {
+            const int32_t d_odd =
+                sgr_load_pix_c(dgd8, dgd_stride, i + 1, x0 + j, highbd);
+            const int32_t sv_odd =
+                sgr_load_pix_c(src8, src_stride, i + 1, x0 + j, highbd);
+            const int32_t flt0_ov =
+                ROUND_POWER_OF_TWO(a565 * d_odd + b565, shift_odd);
+            flt0_o[j] = flt0_ov;
+            const int32_t uo = d_odd << SGRPROJ_RST_BITS;
+            const int32_t so = (sv_odd << SGRPROJ_RST_BITS) - uo;
+            const int32_t f0o = flt0_ov - uo;
+            h00 += (int64_t)f0o * f0o;
+            c0 += (int64_t)f0o * so;
+          }
+        }
+      }
+    } else if (has_r1) {
+      for (int i = 0; i < height; ++i) {
+        sgr_calc_ab_r1_row_c(stats, i + 2, x0, cols_ab, (uint32_t)params->s[1],
+                             tmp_a, tmp_b);
+        int32_t *const f1_row = flt1 + (ptrdiff_t)i * flt_stride + x0;
+        for (int j = 0; j < strip_w; ++j) {
+          const int32_t alr = tmp_a[j] + tmp_a[j + 2];
+          const int32_t blr = tmp_b[j] + tmp_b[j + 2];
+          const int32_t a343 = 3 * alr + 4 * tmp_a[j + 1];
+          const int32_t b343 = 3 * blr + 4 * tmp_b[j + 1];
+          const int32_t ax = ap0[j] + a1_444[j] + a343;
+          const int32_t bx = bp0[j] + b1_444[j] + b343;
+          ap2[j] = a343;
+          bp2[j] = b343;
+          a1_444[j] = (alr + tmp_a[j + 1]) * 4;
+          b1_444[j] = (blr + tmp_b[j + 1]) * 4;
+          const int32_t d = sgr_load_pix_c(dgd8, dgd_stride, i, x0 + j, highbd);
+          const int32_t sv =
+              sgr_load_pix_c(src8, src_stride, i, x0 + j, highbd);
+          const int32_t flt1_val = ROUND_POWER_OF_TWO(ax * d + bx, shift_even);
+          f1_row[j] = flt1_val;
+          const int32_t u = d << SGRPROJ_RST_BITS;
+          const int32_t s = (sv << SGRPROJ_RST_BITS) - u;
+          const int32_t f1 = flt1_val - u;
+          h11 += (int64_t)f1 * f1;
+          c1 += (int64_t)f1 * s;
+        }
+        int32_t *const ta = ap0;
+        ap0 = ap1;
+        ap1 = ap2;
+        ap2 = ta;
+        int32_t *const tb = bp0;
+        bp0 = bp1;
+        bp1 = bp2;
+        bp2 = tb;
+      }
+    }
+  }
+
+  const int64_t size = (int64_t)width * height;
+  if (has_r0 && has_r1) {
+    H[0][0] = h00 / size;
+    H[0][1] = h01 / size;
+    H[1][0] = H[0][1];
+    H[1][1] = h11 / size;
+    C[0] = c0 / size;
+    C[1] = c1 / size;
+  } else if (has_r0) {
+    H[0][0] = h00 / size;
+    C[0] = c0 / size;
+  } else if (has_r1) {
+    H[1][1] = h11 / size;
+    C[1] = c1 / size;
+  }
+  return 0;
+}
+
 static inline void compute_sgrproj_err(
     const uint8_t *dat8, const int width, const int height,
     const int dat_stride, const uint8_t *src8, const int src_stride,
@@ -1069,6 +1586,29 @@ static inline void compute_sgrproj_err(
       flt_stride, flt1, flt_stride, 2, exqd, params);
 }
 
+static inline void compute_sgrproj_err_cached(
+    const SgrSearchStats *stats, const uint8_t *dat8, const int width,
+    const int height, const int dat_stride, const uint8_t *src8,
+    const int src_stride, const int use_highbitdepth, const int ep,
+    int32_t *flt0, int32_t *flt1, const int flt_stride, int *exqd,
+    int64_t *err) {
+  int exq[2];
+  int64_t H[2][2] = { { 0, 0 }, { 0, 0 } };
+  int64_t C[2] = { 0, 0 };
+  const sgr_params_type *const params = &av1_sgr_params[ep];
+  const int ret = av1_sgr_filter_and_proj_params_cached(
+      stats, dat8, dat_stride, src8, src_stride, flt0, flt1, flt_stride, ep,
+      use_highbitdepth, H, C);
+  assert(ret == 0);
+  (void)ret;
+  solve_proj_subspace(H, C, exq, params);
+  encode_xq(exq, exqd, params);
+  // flt0 and flt1 are dead after this call and may be overwritten as scratch.
+  *err = finer_search_pixel_proj_error(
+      src8, width, height, src_stride, dat8, dat_stride, use_highbitdepth, flt0,
+      flt_stride, flt1, flt_stride, 2, exqd, params);
+}
+
 static inline void get_best_error(int64_t *besterr, const int64_t err,
                                   const int *exqd, int *bestxqd, int *bestep,
                                   const int ep) {
@@ -1080,10 +1620,43 @@ static inline void get_best_error(int64_t *besterr, const int64_t err,
   }
 }
 
+static inline void eval_sgrproj_ep(
+    const SgrSearchStats *stats, const uint8_t *dat8, int width, int height,
+    int dat_stride, const uint8_t *src8, int src_stride, int use_highbitdepth,
+    int bit_depth, int pu_width, int pu_height, int ep, int32_t *flt0,
+    int32_t *flt1, int flt_stride, int32_t *sgr_buf, int *exqd, int64_t *err,
+    struct aom_internal_error_info *error_info) {
+  if (stats != NULL) {
+    compute_sgrproj_err_cached(stats, dat8, width, height, dat_stride, src8,
+                               src_stride, use_highbitdepth, ep, flt0, flt1,
+                               flt_stride, exqd, err);
+  } else {
+    compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
+                        use_highbitdepth, bit_depth, pu_width, pu_height, ep,
+                        flt0, flt1, flt_stride, sgr_buf, exqd, err, error_info);
+  }
+}
+
+static bool sgr_use_cached_search(void) {
+  int (*const prep_fn)(const uint8_t *, int, int, int, int, int, void *, size_t,
+                       SgrSearchStats *) = av1_sgr_prepare_search_stats;
+  if (prep_fn != av1_sgr_prepare_search_stats_c) {
+    int (*const filt_fn)(const SgrSearchStats *, const uint8_t *, int,
+                         const uint8_t *, int, int32_t *, int32_t *, int, int,
+                         int, int64_t[2][2], int64_t[2]) =
+        av1_sgr_filter_and_proj_params_cached;
+    if (filt_fn != av1_sgr_filter_and_proj_params_cached_c) return true;
+  }
+  int (*const sgr_fn)(const uint8_t *, int, int, int, int32_t *, int32_t *, int,
+                      int, int, int, int32_t *) = av1_selfguided_restoration;
+  return sgr_fn == av1_selfguided_restoration_c;
+}
+
 static SgrprojInfo search_selfguided_restoration(
     const uint8_t *dat8, int width, int height, int dat_stride,
     const uint8_t *src8, int src_stride, int use_highbitdepth, int bit_depth,
     int pu_width, int pu_height, int32_t *rstbuf, int enable_sgr_ep_pruning,
+    uint8_t *sgr_stats_buf, size_t sgr_stats_buf_size,
     struct aom_internal_error_info *error_info) {
   assert(rstbuf != NULL);
   int32_t *flt0 = rstbuf;
@@ -1098,13 +1671,22 @@ static SgrprojInfo search_selfguided_restoration(
          pu_width == RESTORATION_PROC_UNIT_SIZE);
   assert(pu_height == (RESTORATION_PROC_UNIT_SIZE >> 1) ||
          pu_height == RESTORATION_PROC_UNIT_SIZE);
+  SgrSearchStats sgr_stats = { 0 };
+  bool use_cached = false;
+  if (sgr_use_cached_search()) {
+    use_cached =
+        av1_sgr_prepare_search_stats(dat8, width, height, dat_stride, bit_depth,
+                                     use_highbitdepth, sgr_stats_buf,
+                                     sgr_stats_buf_size, &sgr_stats) == 0;
+  }
+  const SgrSearchStats *const stats_ptr = use_cached ? &sgr_stats : NULL;
   if (!enable_sgr_ep_pruning) {
     for (ep = 0; ep < SGRPROJ_PARAMS; ep++) {
       int64_t err;
-      compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
-                          use_highbitdepth, bit_depth, pu_width, pu_height, ep,
-                          flt0, flt1, flt_stride, sgr_buf, exqd, &err,
-                          error_info);
+      eval_sgrproj_ep(stats_ptr, dat8, width, height, dat_stride, src8,
+                      src_stride, use_highbitdepth, bit_depth, pu_width,
+                      pu_height, ep, flt0, flt1, flt_stride, sgr_buf, exqd,
+                      &err, error_info);
       get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
     }
   } else {
@@ -1112,10 +1694,10 @@ static SgrprojInfo search_selfguided_restoration(
     for (idx = 0; idx < SGRPROJ_EP_GRP1_SEARCH_COUNT; idx++) {
       ep = sgproj_ep_grp1_seed[idx];
       int64_t err;
-      compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
-                          use_highbitdepth, bit_depth, pu_width, pu_height, ep,
-                          flt0, flt1, flt_stride, sgr_buf, exqd, &err,
-                          error_info);
+      eval_sgrproj_ep(stats_ptr, dat8, width, height, dat_stride, src8,
+                      src_stride, use_highbitdepth, bit_depth, pu_width,
+                      pu_height, ep, flt0, flt1, flt_stride, sgr_buf, exqd,
+                      &err, error_info);
       get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
     }
     if (enable_sgr_ep_pruning < 2) {
@@ -1125,20 +1707,20 @@ static SgrprojInfo search_selfguided_restoration(
         if (ep < SGRPROJ_EP_GRP1_START_IDX || ep > SGRPROJ_EP_GRP1_END_IDX)
           continue;
         int64_t err;
-        compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
-                            use_highbitdepth, bit_depth, pu_width, pu_height,
-                            ep, flt0, flt1, flt_stride, sgr_buf, exqd, &err,
-                            error_info);
+        eval_sgrproj_ep(stats_ptr, dat8, width, height, dat_stride, src8,
+                        src_stride, use_highbitdepth, bit_depth, pu_width,
+                        pu_height, ep, flt0, flt1, flt_stride, sgr_buf, exqd,
+                        &err, error_info);
         get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
       }
       // evaluate last two group
       for (idx = 0; idx < SGRPROJ_EP_GRP2_3_SEARCH_COUNT; idx++) {
         ep = sgproj_ep_grp2_3[idx][bestep];
         int64_t err;
-        compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
-                            use_highbitdepth, bit_depth, pu_width, pu_height,
-                            ep, flt0, flt1, flt_stride, sgr_buf, exqd, &err,
-                            error_info);
+        eval_sgrproj_ep(stats_ptr, dat8, width, height, dat_stride, src8,
+                        src_stride, use_highbitdepth, bit_depth, pu_width,
+                        pu_height, ep, flt0, flt1, flt_stride, sgr_buf, exqd,
+                        &err, error_info);
         get_best_error(&besterr, err, exqd, bestxqd, &bestep, ep);
       }
     }
@@ -1192,7 +1774,8 @@ static inline int64_t search_sgrproj_unit(
       dgd_start, limits->h_end - limits->h_start,
       limits->v_end - limits->v_start, rsc->dgd_stride, src_start,
       rsc->src_stride, highbd, bit_depth, procunit_width, procunit_height,
-      tmpbuf, rsc->lpf_sf->enable_sgr_ep_pruning, error_info);
+      tmpbuf, rsc->lpf_sf->enable_sgr_ep_pruning, rsc->sgr_stats_buf,
+      rsc->sgr_stats_buf_size, error_info);
 
   ensure_worker_dgd_loaded(rsc, limits);
 
@@ -2392,6 +2975,60 @@ static inline RestorationType select_best_rtype_for_plane(
   return best_rtype;
 }
 
+typedef struct {
+  size_t zeroed_prefix_bytes;
+} PickRstMtBufHeader;
+
+static_assert(SGRPROJ_SGR_BUF_ALIGN > 0 &&
+                  (SGRPROJ_SGR_BUF_ALIGN & (SGRPROJ_SGR_BUF_ALIGN - 1)) == 0 &&
+                  (SGRPROJ_SGR_BUF_ALIGN & 31) == 0,
+              "SGRPROJ_SGR_BUF_ALIGN must be a power-of-2 multiple of 32.");
+static_assert(sizeof(PickRstMtBufHeader) <= SGRPROJ_SGR_BUF_ALIGN,
+              "PickRstMtBufHeader must fit in SGRPROJ_SGR_BUF_ALIGN.");
+
+static inline size_t align_size_buf(size_t size) {
+  return av1_sgr_align_size(size);
+}
+
+static void pickrst_calc_sgr_max_unit_size(const AV1_COMMON *cm,
+                                           int plane_start, int plane_end,
+                                           int max_lr_unit_size,
+                                           int *max_ru_w_out,
+                                           int *max_ru_h_out) {
+  int max_ru_w = 0;
+  int max_ru_h = 0;
+  const int ext_size = max_lr_unit_size * 3 / 2;
+  const int cap_w = AOMMIN(ext_size, RESTORATION_UNITSIZE_MAX * 3 / 2);
+  for (int plane = plane_start; plane <= plane_end; ++plane) {
+    const int is_uv = plane > 0;
+    const int ss_y = is_uv && cm->seq_params->subsampling_y;
+    const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
+    const int cap_h =
+        AOMMIN(ext_size + voffset,
+               RESTORATION_UNITSIZE_MAX * 3 / 2 + RESTORATION_UNIT_OFFSET);
+    int plane_w, plane_h;
+    av1_get_upsampled_plane_size(cm, is_uv, &plane_w, &plane_h);
+    max_ru_w = AOMMAX(max_ru_w, AOMMIN(plane_w, cap_w));
+    max_ru_h = AOMMAX(max_ru_h, AOMMIN(plane_h, cap_h));
+  }
+  *max_ru_w_out = max_ru_w;
+  *max_ru_h_out = max_ru_h;
+}
+
+static size_t pickrst_get_sgr_stats_bytes(const AV1_COMMON *cm, int plane_start,
+                                          int plane_end, int max_lr_unit_size,
+                                          bool disable_sgr) {
+  if (disable_sgr || !sgr_use_cached_search()) return 0;
+  int max_ru_w = 0;
+  int max_ru_h = 0;
+  pickrst_calc_sgr_max_unit_size(cm, plane_start, plane_end, max_lr_unit_size,
+                                 &max_ru_w, &max_ru_h);
+  if (max_ru_w <= 0 || max_ru_h <= 0) return 0;
+  const size_t raw_bytes = av1_sgr_search_stats_buf_size(
+      max_ru_w, max_ru_h, cm->seq_params->bit_depth);
+  return (raw_bytes > 0) ? align_size_buf(raw_bytes) : 0;
+}
+
 #if CONFIG_MULTITHREAD
 typedef struct {
   RestorationTileLimits limits;
@@ -2428,6 +3065,8 @@ typedef struct {
   int16_t *dgd_avg;
   int16_t *src_avg;
   RestorationLineBuffers rlbs;
+  uint8_t *sgr_stats_buf;
+  size_t sgr_stats_buf_size;
   int loaded_job_idx;
   struct aom_internal_error_info error_info;
 } PickRstWorkerData;
@@ -2632,11 +3271,6 @@ static int pickrst_collect_jobs(const AV1_COMMON *cm, int plane_start,
   return num_jobs;
 }
 
-static inline size_t align_size(size_t size, size_t alignment) {
-  assert(alignment > 0 && (alignment & (alignment - 1)) == 0);
-  return (size + alignment - 1) & ~(alignment - 1);
-}
-
 static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
                               int plane_start, int plane_end,
                               int min_lr_unit_size, int max_lr_unit_size,
@@ -2667,18 +3301,18 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
   }
 
   const size_t worker_data_bytes =
-      align_size((size_t)num_workers * sizeof(PickRstWorkerData), 32);
+      align_size_buf((size_t)num_workers * sizeof(PickRstWorkerData));
   const size_t jobs_bytes =
-      align_size((size_t)max_jobs * sizeof(PickRstJob), 32);
-  const size_t sgr_idx_bytes = align_size((size_t)max_jobs * sizeof(int), 32);
+      align_size_buf((size_t)max_jobs * sizeof(PickRstJob));
+  const size_t sgr_idx_bytes = align_size_buf((size_t)max_jobs * sizeof(int));
   const size_t one_buf_bytes =
-      align_size((size_t)PICKRST_MT_BUF_PELS << highbd, 32);
+      align_size_buf((size_t)PICKRST_MT_BUF_PELS << highbd);
   const size_t all_dgd_bytes = (size_t)num_workers * one_buf_bytes;
   const size_t all_dst_bytes = (size_t)num_workers * one_buf_bytes;
   const size_t dgd_avg_stride_elems =
       (size_t)6 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
   const size_t one_avg_bytes =
-      align_size(sizeof(int16_t) * dgd_avg_stride_elems, 32);
+      align_size_buf(sizeof(int16_t) * dgd_avg_stride_elems);
   const size_t extra_avg_bytes =
       allocate_avg_bufs ? (size_t)(num_workers - 1) * one_avg_bytes : 0;
 
@@ -2696,34 +3330,50 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
       }
     }
   }
-  static_assert((SGRPROJ_SGR_BUF_ALIGN & 31) == 0,
-                "SGRPROJ_SGR_BUF_ALIGN must be a multiple of 32 bytes.");
   const size_t one_tmpbuf_bytes =
-      align_size((size_t)RESTORATION_TMPBUF_SIZE, SGRPROJ_SGR_BUF_ALIGN);
+      align_size_buf((size_t)RESTORATION_TMPBUF_SIZE);
   const size_t extra_tmpbuf_bytes =
       (size_t)num_missing_tmpbufs * one_tmpbuf_bytes;
+  const size_t one_sgr_stats_bytes =
+      pickrst_get_sgr_stats_bytes(cm, plane_start, plane_end, max_lr_unit_size,
+                                  disable_lr_filter[RESTORE_SGRPROJ]);
+  const int sgr_slots =
+      (one_sgr_stats_bytes > 0) ? AOMMIN(num_workers, max_jobs) : 0;
+  const size_t all_sgr_stats_bytes = (size_t)sgr_slots * one_sgr_stats_bytes;
 
-  const size_t total_bytes = extra_tmpbuf_bytes + worker_data_bytes +
-                             jobs_bytes + sgr_idx_bytes + all_dgd_bytes +
-                             all_dst_bytes + extra_avg_bytes;
+  const size_t mt_prefix_bytes = worker_data_bytes + jobs_bytes +
+                                 sgr_idx_bytes + all_dgd_bytes + all_dst_bytes +
+                                 extra_avg_bytes + extra_tmpbuf_bytes;
+  const size_t total_bytes = mt_prefix_bytes + all_sgr_stats_bytes;
+  const size_t alloc_bytes = SGRPROJ_SGR_BUF_ALIGN + total_bytes;
 
   if (cpi->pick_lr_ctxt.mt_buf == NULL ||
-      cpi->pick_lr_ctxt.mt_buf_size < total_bytes) {
+      cpi->pick_lr_ctxt.mt_buf_size < alloc_bytes) {
     aom_free(cpi->pick_lr_ctxt.mt_buf);
     cpi->pick_lr_ctxt.mt_buf = NULL;
     cpi->pick_lr_ctxt.mt_buf_size = 0;
     CHECK_MEM_ERROR(
         cm, cpi->pick_lr_ctxt.mt_buf,
-        (uint8_t *)aom_memalign(SGRPROJ_SGR_BUF_ALIGN, total_bytes));
-    cpi->pick_lr_ctxt.mt_buf_size = total_bytes;
-    memset(cpi->pick_lr_ctxt.mt_buf, 0, total_bytes);
+        (uint8_t *)aom_memalign(SGRPROJ_SGR_BUF_ALIGN, alloc_bytes));
+    cpi->pick_lr_ctxt.mt_buf_size = alloc_bytes;
+    // Zero only the fixed MT prefix; leave per-worker SGR stat pools
+    // untouched so pruned or unused workers never fault physical pages.
+    memset(cpi->pick_lr_ctxt.mt_buf + SGRPROJ_SGR_BUF_ALIGN, 0,
+           mt_prefix_bytes);
+  } else {
+    const PickRstMtBufHeader *const cur_hdr =
+        (const PickRstMtBufHeader *)cpi->pick_lr_ctxt.mt_buf;
+    if (cur_hdr->zeroed_prefix_bytes < mt_prefix_bytes) {
+      memset(cpi->pick_lr_ctxt.mt_buf + SGRPROJ_SGR_BUF_ALIGN +
+                 cur_hdr->zeroed_prefix_bytes,
+             0, mt_prefix_bytes - cur_hdr->zeroed_prefix_bytes);
+    }
   }
+  PickRstMtBufHeader *const mt_hdr =
+      (PickRstMtBufHeader *)cpi->pick_lr_ctxt.mt_buf;
+  mt_hdr->zeroed_prefix_bytes = mt_prefix_bytes;
 
-  uint8_t *ptr = cpi->pick_lr_ctxt.mt_buf;
-  // Place tmpbufs first so they inherit mt_buf's SGRPROJ_SGR_BUF_ALIGN
-  // alignment; the remaining regions only need 32-byte alignment.
-  uint8_t *tmpbuf_ptr = ptr;
-  ptr += extra_tmpbuf_bytes;
+  uint8_t *ptr = cpi->pick_lr_ctxt.mt_buf + SGRPROJ_SGR_BUF_ALIGN;
   PickRstWorkerData *const worker_data = (PickRstWorkerData *)ptr;
   ptr += worker_data_bytes;
   PickRstJob *const jobs = (PickRstJob *)ptr;
@@ -2735,6 +3385,10 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
   uint8_t *const dst_buf_pool = ptr;
   ptr += all_dst_bytes;
   uint8_t *const avg_buf_pool = ptr;
+  ptr += extra_avg_bytes;
+  uint8_t *tmpbuf_ptr = ptr;
+  ptr += extra_tmpbuf_bytes;
+  uint8_t *const sgr_stats_pool = ptr;
 
   PickRstMtSync sync;
   sync.cm = cm;
@@ -2779,6 +3433,13 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
     } else {
       wd->rst_tmpbuf = (int32_t *)tmpbuf_ptr;
       tmpbuf_ptr += one_tmpbuf_bytes;
+    }
+    if (w < sgr_slots) {
+      wd->sgr_stats_buf = sgr_stats_pool + (size_t)w * one_sgr_stats_bytes;
+      wd->sgr_stats_buf_size = one_sgr_stats_bytes;
+    } else {
+      wd->sgr_stats_buf = NULL;
+      wd->sgr_stats_buf_size = 0;
     }
 
     if (!allocate_avg_bufs) {
@@ -2825,6 +3486,8 @@ static void pickrst_mt_search(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi,
         wrsc->worker_rlbs = &wd->rlbs;
         wrsc->error_info = &wd->error_info;
         wrsc->worker_loaded_job_idx = &wd->loaded_job_idx;
+        wrsc->sgr_stats_buf = wd->sgr_stats_buf;
+        wrsc->sgr_stats_buf_size = wd->sgr_stats_buf_size;
       }
     }
 
@@ -3149,6 +3812,30 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   }
 #endif  // CONFIG_MULTITHREAD
 
+  uint8_t *sgr_stats_buf_1t = NULL;
+  size_t sgr_stats_buf_size_1t = 0;
+  const size_t req_bytes =
+      pickrst_get_sgr_stats_bytes(cm, plane_start, plane_end, max_lr_unit_size,
+                                  disable_lr_filter[RESTORE_SGRPROJ]);
+  if (req_bytes > 0) {
+    const size_t alloc_bytes = SGRPROJ_SGR_BUF_ALIGN + req_bytes;
+    if (cpi->pick_lr_ctxt.mt_buf == NULL ||
+        cpi->pick_lr_ctxt.mt_buf_size < alloc_bytes) {
+      aom_free(cpi->pick_lr_ctxt.mt_buf);
+      cpi->pick_lr_ctxt.mt_buf = NULL;
+      cpi->pick_lr_ctxt.mt_buf_size = 0;
+      CHECK_MEM_ERROR(
+          cm, cpi->pick_lr_ctxt.mt_buf,
+          (uint8_t *)aom_memalign(SGRPROJ_SGR_BUF_ALIGN, alloc_bytes));
+      cpi->pick_lr_ctxt.mt_buf_size = alloc_bytes;
+    }
+    PickRstMtBufHeader *const hdr =
+        (PickRstMtBufHeader *)cpi->pick_lr_ctxt.mt_buf;
+    hdr->zeroed_prefix_bytes = 0;
+    sgr_stats_buf_1t = cpi->pick_lr_ctxt.mt_buf + SGRPROJ_SGR_BUF_ALIGN;
+    sgr_stats_buf_size_1t = req_bytes;
+  }
+
   double best_cost = DBL_MAX;
   int best_luma_unit_size = max_lr_unit_size;
   for (int luma_unit_size = max_lr_unit_size;
@@ -3162,6 +3849,8 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
                                 luma_unit_size);
       init_rsc(src, &cpi->common, x, lpf_sf, plane,
                cpi->pick_lr_ctxt.rusi[plane], &cpi->trial_frame_rst, &rsc);
+      rsc.sgr_stats_buf = sgr_stats_buf_1t;
+      rsc.sgr_stats_buf_size = sgr_stats_buf_size_1t;
 
       restoration_search(cm, plane, &rsc, disable_lr_filter);
 
