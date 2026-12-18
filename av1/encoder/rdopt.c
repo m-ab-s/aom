@@ -6311,8 +6311,9 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   }
 
 #if CONFIG_AV1_HIGHBITDEPTH
-  // get_sub_block_energy_diff() caches its result keyed only on bsize.
-  // Invalidate it per block so a previous block's value is never reused.
+  // get_sub_block_energy_diff() caches x->sub_block_energy_diff keyed only on
+  // x->sub_block_energy_bsize. Invalidate x->sub_block_energy_bsize per block
+  // so each block computes its own sub-block variance energy difference.
   x->sub_block_energy_bsize = BLOCK_INVALID;
 #endif
 
