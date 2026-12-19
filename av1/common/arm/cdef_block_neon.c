@@ -19,6 +19,7 @@
 #include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/arm/mem_neon.h"
 #include "aom_dsp/arm/sum_neon.h"
+#include "aom_ports/bitops.h"
 #include "av1/common/cdef_block.h"
 
 void cdef_copy_rect8_8bit_to_16bit_neon(uint16_t *dst, int dstride,
@@ -88,16 +89,18 @@ static inline uint32x4_t fold_mul_and_sum_neon(int16x8_t partiala,
                                                int16x8_t partialb,
                                                uint32x4_t const1,
                                                uint32x4_t const2) {
+#if AOM_ARCH_AARCH64
+  // Reverse lanes 0..6 and zero lane 7 (callers guarantee partialb[7] == 0).
+  const int16x8_t zero = vdupq_n_s16(0);
+  partialb = vrev64q_s16(partialb);
+  partialb = vextq_s16(partialb, partialb, 4);
+  partialb = vextq_s16(partialb, zero, 1);
+#else
   // Reverse partial B.
   // pattern = { 12 13 10 11 8 9 6 7 4 5 2 3 0 1 14 15 }.
   uint8x16_t pattern = vreinterpretq_u8_u64(
       vcombine_u64(vcreate_u64((uint64_t)0x07060908 << 32 | 0x0b0a0d0c),
                    vcreate_u64((uint64_t)0x0f0e0100 << 32 | 0x03020504)));
-
-#if AOM_ARCH_AARCH64
-  partialb =
-      vreinterpretq_s16_s8(vqtbl1q_s8(vreinterpretq_s8_s16(partialb), pattern));
-#else
   int8x8x2_t p = { { vget_low_s8(vreinterpretq_s8_s16(partialb)),
                      vget_high_s8(vreinterpretq_s8_s16(partialb)) } };
   int8x8_t shuffle_hi = vtbl2_s8(p, vget_high_s8(vreinterpretq_s8_u8(pattern)));
@@ -118,6 +121,34 @@ static inline uint32x4_t fold_mul_and_sum_neon(int16x8_t partiala,
   cost = vmlaq_u32(cost, vreinterpretq_u32_s32(cost_hi), const2);
   return cost;
 }
+
+#if AOM_ARCH_AARCH64
+// Compute directions 1/3/5/7 by packing shifted row-pair sums (rows0..rows3)
+// into partial[0..10] and folding symmetric products with const_d13 and 105.
+static inline uint32x4_t fold_mul_and_sum_dir13_neon(
+    int16x8_t rows0, int16x8_t rows1, int16x8_t rows2, int16x8_t rows3,
+    uint32x4_t const_d13, int16x8_t zero) {
+  const int16x8_t partiala = vaddq_s16(
+      vaddq_s16(rows0, vextq_s16(zero, rows1, 7)),
+      vaddq_s16(vextq_s16(zero, rows2, 6), vextq_s16(zero, rows3, 5)));
+
+  int16x8_t partialb =
+      vaddq_s16(vextq_s16(rows1, zero, 7), vextq_s16(rows2, zero, 6));
+  partialb = vaddq_s16(partialb, vextq_s16(rows3, zero, 5));
+
+  // partialb[0..2] holds partial[8..10]; reverse into [partial[10], partial[9],
+  // partial[8], 0] to pair with partiala[0..3] = [partial[0..3]].
+  const int16x4_t partialb_rev =
+      vext_s16(vrev64_s16(vget_low_s16(partialb)), vget_low_s16(zero), 1);
+
+  int32x4_t sq_lo = vmull_s16(vget_low_s16(partiala), vget_low_s16(partiala));
+  sq_lo = vmlal_s16(sq_lo, partialb_rev, partialb_rev);
+  const int32x4_t sq_hi = vmull_high_s16(partiala, partiala);
+
+  uint32x4_t cost = vmulq_u32(vreinterpretq_u32_s32(sq_lo), const_d13);
+  return vmlaq_n_u32(cost, vreinterpretq_u32_s32(sq_hi), 105);
+}
+#endif  // AOM_ARCH_AARCH64
 
 // This function computes the cost along directions 4, 5, 6, 7. (4 is diagonal
 // down-right, 6 is vertical).
@@ -150,7 +181,55 @@ static inline uint32x4_t fold_mul_and_sum_neon(int16x8_t partiala,
 // two of them to compute each half of the new configuration, and pad the empty
 // spaces with zeros. Similar shifting is done for other directions, except
 // direction 6 which is straightforward as it's the vertical direction.
-static inline uint32x4_t compute_vert_directions_neon(int16x8_t lines[8],
+#if AOM_ARCH_AARCH64
+static inline uint32x4_t compute_vert_directions_neon(const int16x8_t lines[8],
+                                                      uint32x4_t const_d13,
+                                                      uint32x4_t const0,
+                                                      uint32x4_t const1,
+                                                      int16x8_t zero) {
+  uint32x4_t costs[4];
+
+  // Pairwise vertical sums for directions 5, 6, 7.
+  const int16x8_t t01 = vaddq_s16(lines[0], lines[1]);
+  const int16x8_t t23 = vaddq_s16(lines[2], lines[3]);
+  const int16x8_t t45 = vaddq_s16(lines[4], lines[5]);
+  const int16x8_t t67 = vaddq_s16(lines[6], lines[7]);
+  const int16x8_t partial6 =
+      vaddq_s16(vaddq_s16(t01, t23), vaddq_s16(t45, t67));
+
+  int32x4_t partial6_s32 =
+      vmull_s16(vget_low_s16(partial6), vget_low_s16(partial6));
+  partial6_s32 = vmlal_high_s16(partial6_s32, partial6, partial6);
+
+  costs[1] = fold_mul_and_sum_dir13_neon(t67, t45, t23, t01, const_d13, zero);
+  costs[2] = vmulq_n_u32(vreinterpretq_u32_s32(partial6_s32), 105);
+  costs[3] = fold_mul_and_sum_dir13_neon(t01, t23, t45, t67, const_d13, zero);
+
+  // Direction 4 (45-degree down-right): pair, quad, and 8-line diagonal
+  // shift-and-add tree yielding partial[4][0..14] with partial4b[7] == 0.
+  const int16x8_t p76a = vaddq_s16(lines[7], vextq_s16(zero, lines[6], 7));
+  const int16x8_t p54a = vaddq_s16(lines[5], vextq_s16(zero, lines[4], 7));
+  const int16x8_t p32a = vaddq_s16(lines[3], vextq_s16(zero, lines[2], 7));
+  const int16x8_t p10a = vaddq_s16(lines[1], vextq_s16(zero, lines[0], 7));
+
+  const int16x8_t p76b = vextq_s16(lines[6], zero, 7);
+  const int16x8_t p54b = vextq_s16(lines[4], zero, 7);
+  const int16x8_t p32b = vextq_s16(lines[2], zero, 7);
+  const int16x8_t p10b = vextq_s16(lines[0], zero, 7);
+
+  const int16x8_t p74a = vaddq_s16(p76a, vextq_s16(zero, p54a, 6));
+  const int16x8_t p74b = vaddq_s16(p76b, vextq_s16(p54a, p54b, 6));
+  const int16x8_t p30a = vaddq_s16(p32a, vextq_s16(zero, p10a, 6));
+  const int16x8_t p30b = vaddq_s16(p32b, vextq_s16(p10a, p10b, 6));
+
+  const int16x8_t partial4a = vaddq_s16(p74a, vextq_s16(zero, p30a, 4));
+  const int16x8_t partial4b = vaddq_s16(p74b, vextq_s16(p30a, p30b, 4));
+
+  costs[0] = fold_mul_and_sum_neon(partial4a, partial4b, const0, const1);
+  return horizontal_add_4d_u32x4(costs);
+}
+#else
+static inline uint32x4_t compute_vert_directions_neon(const int16x8_t lines[8],
                                                       uint32_t cost[4]) {
   const int16x8_t zero = vdupq_n_s16(0);
 
@@ -240,16 +319,11 @@ static inline uint32x4_t fold_mul_and_sum_pairwise_neon(int16x8_t partiala,
       vcombine_u64(vcreate_u64((uint64_t)0x05040706 << 32 | 0x09080b0a),
                    vcreate_u64((uint64_t)0x0f0e0d0c << 32 | 0x01000302)));
 
-#if AOM_ARCH_AARCH64
-  partialc =
-      vreinterpretq_s16_s8(vqtbl1q_s8(vreinterpretq_s8_s16(partialc), pattern));
-#else
   int8x8x2_t p = { { vget_low_s8(vreinterpretq_s8_s16(partialc)),
                      vget_high_s8(vreinterpretq_s8_s16(partialc)) } };
   int8x8_t shuffle_hi = vtbl2_s8(p, vget_high_s8(vreinterpretq_s8_u8(pattern)));
   int8x8_t shuffle_lo = vtbl2_s8(p, vget_low_s8(vreinterpretq_s8_u8(pattern)));
   partialc = vreinterpretq_s16_s8(vcombine_s8(shuffle_lo, shuffle_hi));
-#endif
 
   int32x4_t partiala_s32 = vpaddlq_s16(partiala);
   int32x4_t partialb_s32 = vpaddlq_s16(partialb);
@@ -265,13 +339,13 @@ static inline uint32x4_t fold_mul_and_sum_pairwise_neon(int16x8_t partiala,
   cost = vmlaq_u32(cost, vreinterpretq_u32_s32(partiala_s32), const0);
   return cost;
 }
+#endif  // AOM_ARCH_AARCH64
 
 // This function computes the cost along directions 0, 1, 2, 3. (0 means
 // 45-degree up-right, 2 is horizontal).
 //
-// For direction 1 and 3 ("east northeast" and "east southeast") the shifted
-// lines need three vectors instead of two. For direction 1 for example, we need
-// to compute the sums along the line i below:
+// For direction 1 ("east northeast"), we need to compute the sums along the
+// line i below (and symmetrically for direction 3, "east southeast"):
 // 0 0 1 1 2 2 3  3
 // 1 1 2 2 3 3 4  4
 // 2 2 3 3 4 4 5  5
@@ -290,10 +364,73 @@ static inline uint32x4_t fold_mul_and_sum_pairwise_neon(int16x8_t partiala,
 //                     5 5 6 6 7 7 8 8
 //                         6 6 7 7 8 8 9 9
 //                             7 7 8 8 9 9 10 10
-//
-// Three vectors are needed to compute this, as well as some extra pairwise
-// additions.
-static uint32x4_t compute_horiz_directions_neon(int16x8_t lines[8],
+#if AOM_ARCH_AARCH64
+static inline uint32x4_t compute_horiz_directions_neon(const int16x8_t lines[8],
+                                                       uint32x4_t const_d13,
+                                                       uint32x4_t const0,
+                                                       uint32x4_t const1,
+                                                       int16x8_t zero) {
+  // Pairwise horizontal sums for directions 1, 2, 3.
+  const int16x8_t p01 = vpaddq_s16(lines[0], lines[1]);
+  const int16x8_t p23 = vpaddq_s16(lines[2], lines[3]);
+  const int16x8_t p45 = vpaddq_s16(lines[4], lines[5]);
+  const int16x8_t p67 = vpaddq_s16(lines[6], lines[7]);
+
+  // Direction 2 (horizontal).
+  const int16x8_t partial2a = vpaddq_s16(p01, p23);
+  const int16x8_t partial2b = vpaddq_s16(p45, p67);
+  const int16x8_t partial2 = vpaddq_s16(partial2a, partial2b);
+  int32x4_t partial2_sq =
+      vmull_s16(vget_low_s16(partial2), vget_low_s16(partial2));
+  partial2_sq = vmlal_high_s16(partial2_sq, partial2, partial2);
+
+  // Pack non-overlapping row pairs (r0,r4), (r1,r5), (r2,r6), (r3,r7) via
+  // vtrn{1,2}q_s64 for fold_mul_and_sum_dir13_neon().
+  const int16x8_t q04 = vreinterpretq_s16_s64(
+      vtrn1q_s64(vreinterpretq_s64_s16(p01), vreinterpretq_s64_s16(p45)));
+  const int16x8_t q15 = vreinterpretq_s16_s64(
+      vtrn2q_s64(vreinterpretq_s64_s16(p01), vreinterpretq_s64_s16(p45)));
+  const int16x8_t q26 = vreinterpretq_s16_s64(
+      vtrn1q_s64(vreinterpretq_s64_s16(p23), vreinterpretq_s64_s16(p67)));
+  const int16x8_t q37 = vreinterpretq_s16_s64(
+      vtrn2q_s64(vreinterpretq_s64_s16(p23), vreinterpretq_s64_s16(p67)));
+
+  uint32x4_t costs[4];
+  costs[1] = fold_mul_and_sum_dir13_neon(q04, q15, q26, q37, const_d13, zero);
+  costs[2] = vmulq_n_u32(vreinterpretq_u32_s32(partial2_sq), 105);
+  // Swapping halves and reversing (q37..q04) yields reversed partial[3]
+  // (symmetric weights).
+  costs[3] = fold_mul_and_sum_dir13_neon(
+      vextq_s16(q37, q37, 4), vextq_s16(q26, q26, 4), vextq_s16(q15, q15, 4),
+      vextq_s16(q04, q04, 4), const_d13, zero);
+
+  // Direction 0 (45-degree up-right): pair, quad, and 8-line diagonal
+  // shift-and-add tree yielding partial[0][0..14] with partial0b[7] == 0.
+  const int16x8_t p01a = vaddq_s16(lines[0], vextq_s16(zero, lines[1], 7));
+  const int16x8_t p23a = vaddq_s16(lines[2], vextq_s16(zero, lines[3], 7));
+  const int16x8_t p45a = vaddq_s16(lines[4], vextq_s16(zero, lines[5], 7));
+  const int16x8_t p67a = vaddq_s16(lines[6], vextq_s16(zero, lines[7], 7));
+
+  const int16x8_t p01b = vextq_s16(lines[1], zero, 7);
+  const int16x8_t p23b = vextq_s16(lines[3], zero, 7);
+  const int16x8_t p45b = vextq_s16(lines[5], zero, 7);
+  const int16x8_t p67b = vextq_s16(lines[7], zero, 7);
+
+  const int16x8_t p03a = vaddq_s16(p01a, vextq_s16(zero, p23a, 6));
+  const int16x8_t p03b = vaddq_s16(p01b, vextq_s16(p23a, p23b, 6));
+  const int16x8_t p47a = vaddq_s16(p45a, vextq_s16(zero, p67a, 6));
+  const int16x8_t p47b = vaddq_s16(p45b, vextq_s16(p67a, p67b, 6));
+
+  const int16x8_t partial0a = vaddq_s16(p03a, vextq_s16(zero, p47a, 4));
+  const int16x8_t partial0b = vaddq_s16(p03b, vextq_s16(p47a, p47b, 4));
+
+  costs[0] = fold_mul_and_sum_neon(partial0a, partial0b, const0, const1);
+  return horizontal_add_4d_u32x4(costs);
+}
+#else
+// On 32-bit Arm, directions 1 and 3 need three vectors instead of two, as well
+// as some extra pairwise additions.
+static uint32x4_t compute_horiz_directions_neon(const int16x8_t lines[8],
                                                 uint32_t cost[4]) {
   const int16x8_t zero = vdupq_n_s16(0);
 
@@ -382,12 +519,10 @@ static uint32x4_t compute_horiz_directions_neon(int16x8_t lines[8],
   vst1q_u32(cost, costs[0]);
   return costs[0];
 }
+#endif  // AOM_ARCH_AARCH64
 
 int cdef_find_dir_neon(const uint16_t *img, int stride, int32_t *var,
                        int coeff_shift) {
-  uint32_t cost[8];
-  uint32_t best_cost = 0;
-  int best_dir = 0;
   int16x8_t lines[8];
   for (int i = 0; i < 8; i++) {
     uint16x8_t s = vld1q_u16(&img[i * stride]);
@@ -395,6 +530,63 @@ int cdef_find_dir_neon(const uint16_t *img, int stride, int32_t *var,
         vsubq_u16(vshlq_u16(s, vdupq_n_s16(-coeff_shift)), vdupq_n_u16(128)));
   }
 
+  int best_dir;
+
+#if AOM_ARCH_AARCH64
+  static const uint32_t kConstD13[4] = { 420, 210, 140, 105 };
+  static const uint32_t kConst0[4] = { 840, 420, 280, 210 };
+  static const uint32_t kConst1[4] = { 168, 140, 120, 105 };
+  const uint32x4_t const_d13 = vld1q_u32(kConstD13);
+  const uint32x4_t const0 = vld1q_u32(kConst0);
+  const uint32x4_t const1 = vld1q_u32(kConst1);
+
+  const int16x8_t zero = vdupq_n_s16(0);
+
+  // Compute "mostly vertical" directions.
+  const uint32x4_t cost47 =
+      compute_vert_directions_neon(lines, const_d13, const0, const1, zero);
+
+  // Compute "mostly horizontal" directions.
+  const uint32x4_t cost03 =
+      compute_horiz_directions_neon(lines, const_d13, const0, const1, zero);
+
+  // Find max cost as well as its index to get best_dir.
+  // The max cost needs to be propagated in the whole vector to find its
+  // position in the original cost vectors cost03 and cost47.
+  const uint32x4_t cost07 = vmaxq_u32(cost03, cost47);
+  const uint32x4_t min07 = vminq_u32(cost03, cost47);
+  const uint32_t best_cost = vmaxvq_u32(cost07);
+  const uint32x4_t max_cost = vdupq_n_u32(best_cost);
+  const uint32x4_t eq03 = vceqq_u32(max_cost, cost03);
+  const uint32x4_t eq47 = vceqq_u32(max_cost, cost47);
+  const uint16x8_t eq07 =
+      vuzp1q_u16(vreinterpretq_u16_u32(eq03), vreinterpretq_u16_u32(eq47));
+  const uint8x8_t eq_bytes = vmovn_u16(eq07);
+#if CONFIG_BIG_ENDIAN || defined(__AARCH64EB__)
+  const uint64_t a = vget_lane_u64(vreinterpret_u64_u8(eq_bytes), 0);
+#else
+  const uint64_t a = vget_lane_u64(vreinterpret_u64_u8(vrev64_u8(eq_bytes)), 0);
+#endif
+  assert(a != 0);
+  best_dir = aom_clzll(a) >> 3;
+
+  // Difference between the optimal variance and the variance along the
+  // orthogonal direction (min07[best_dir & 3] == cost[(best_dir + 4) & 7]).
+  // Again, the sum(x^2) terms cancel out.
+#if CONFIG_BIG_ENDIAN || defined(__AARCH64EB__)
+  uint32_t min_arr[4];
+  vst1q_u32(min_arr, min07);
+  const uint32_t orth_cost = min_arr[best_dir & 3];
+#else
+  const uint64_t min_lo = vgetq_lane_u64(vreinterpretq_u64_u32(min07), 0);
+  const uint64_t min_hi = vgetq_lane_u64(vreinterpretq_u64_u32(min07), 1);
+  const uint64_t min_pair = (best_dir & 2) ? min_hi : min_lo;
+  const uint32_t orth_cost =
+      (uint32_t)(min_pair >> ((unsigned)(best_dir & 1) << 5));
+#endif
+  *var = (int32_t)(best_cost - orth_cost);
+#else
+  uint32_t cost[8];
   // Compute "mostly vertical" directions.
   uint32x4_t cost47 = compute_vert_directions_neon(lines, cost + 4);
 
@@ -405,23 +597,10 @@ int cdef_find_dir_neon(const uint16_t *img, int stride, int32_t *var,
   // The max cost needs to be propagated in the whole vector to find its
   // position in the original cost vectors cost03 and cost47.
   uint32x4_t cost07 = vmaxq_u32(cost03, cost47);
-#if AOM_ARCH_AARCH64
-  best_cost = vmaxvq_u32(cost07);
-  uint32x4_t max_cost = vdupq_n_u32(best_cost);
-  uint8x16x2_t costs = { { vreinterpretq_u8_u32(vceqq_u32(max_cost, cost03)),
-                           vreinterpretq_u8_u32(
-                               vceqq_u32(max_cost, cost47)) } };
-  // idx = { 28, 24, 20, 16, 12, 8, 4, 0 };
-  uint8x8_t idx = vreinterpret_u8_u64(vcreate_u64(0x0004080c1014181cULL));
-  // Get the lowest 8 bit of each 32-bit elements and reverse them.
-  uint8x8_t tbl = vqtbl2_u8(costs, idx);
-  uint64_t a = vget_lane_u64(vreinterpret_u64_u8(tbl), 0);
-  best_dir = aom_clzll(a) >> 3;
-#else
   uint32x2_t cost64 = vpmax_u32(vget_low_u32(cost07), vget_high_u32(cost07));
   cost64 = vpmax_u32(cost64, cost64);
   uint32x4_t max_cost = vcombine_u32(cost64, cost64);
-  best_cost = vget_lane_u32(cost64, 0);
+  const uint32_t best_cost = vget_lane_u32(cost64, 0);
   uint16x8_t costs = vcombine_u16(vmovn_u32(vceqq_u32(max_cost, cost03)),
                                   vmovn_u32(vceqq_u32(max_cost, cost47)));
   uint8x8_t idx =
@@ -429,11 +608,12 @@ int cdef_find_dir_neon(const uint16_t *img, int stride, int32_t *var,
               vreinterpret_u8_u64(vcreate_u64(0x8040201008040201ULL)));
   int sum = horizontal_add_u8x8(idx);
   best_dir = get_msb(sum ^ (sum - 1));
-#endif
 
   // Difference between the optimal variance and the variance along the
   // orthogonal direction. Again, the sum(x^2) terms cancel out.
   *var = best_cost - cost[(best_dir + 4) & 7];
+#endif
+
   // We'd normally divide by 840, but dividing by 1024 is close enough
   // for what we're going to do with this.
   *var >>= 10;
@@ -444,11 +624,10 @@ void cdef_find_dir_dual_neon(const uint16_t *img1, const uint16_t *img2,
                              int stride, int32_t *var_out_1st,
                              int32_t *var_out_2nd, int coeff_shift,
                              int *out_dir_1st_8x8, int *out_dir_2nd_8x8) {
-  // Process first 8x8.
-  *out_dir_1st_8x8 = cdef_find_dir(img1, stride, var_out_1st, coeff_shift);
-
-  // Process second 8x8.
-  *out_dir_2nd_8x8 = cdef_find_dir(img2, stride, var_out_2nd, coeff_shift);
+  // Call cdef_find_dir_neon() directly to avoid indirect RTCD dispatch and
+  // allow inlining.
+  *out_dir_1st_8x8 = cdef_find_dir_neon(img1, stride, var_out_1st, coeff_shift);
+  *out_dir_2nd_8x8 = cdef_find_dir_neon(img2, stride, var_out_2nd, coeff_shift);
 }
 
 // sign(a-b) * min(abs(a-b), max(0, threshold - (abs(a-b) >> adjdamp)))
