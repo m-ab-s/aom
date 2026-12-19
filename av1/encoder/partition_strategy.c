@@ -9,15 +9,19 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <float.h>
+#include <stdbool.h>
+#include <string.h>
 
 #include "config/aom_config.h"
+#include "config/aom_dsp_rtcd.h"
 
+#include "aom_dsp/aom_dsp_common.h"
 #include "av1/encoder/encodeframe_utils.h"
 #if CONFIG_THREE_PASS
 #include "av1/encoder/thirdpass.h"
 #endif
-#include "config/aom_dsp_rtcd.h"
 
 #include "av1/common/enums.h"
 #include "av1/common/reconinter.h"
@@ -40,13 +44,13 @@ static inline void simple_motion_search_prune_part_features(
     int mi_row, int mi_col, BLOCK_SIZE bsize, float *features,
     int features_to_get);
 
-static bool ext_ml_model_decision_before_none(
+static AOM_NOINLINE bool ext_ml_model_decision_before_none(
     AV1_COMP *cpi, const float features_from_motion[FEATURE_SIZE_SMS_SPLIT],
     int *partition_none_allowed, int *partition_horz_allowed,
     int *partition_vert_allowed, int *do_rectangular_split,
     int *do_square_split);
 
-static bool ext_ml_model_decision_before_none_part2(
+static AOM_NOINLINE bool ext_ml_model_decision_before_none_part2(
     AV1_COMP *cpi,
     const float features_from_motion[FEATURE_SIZE_SMS_PRUNE_PART],
     int *prune_horz, int *prune_vert);
@@ -108,14 +112,11 @@ static char *get_feature_file_name(int id) {
   return feature_file_names[id];
 }
 
-static void write_features_to_file(const char *const path,
-                                   const bool is_test_mode,
-                                   const float *features,
-                                   const int feature_size, const int id,
-                                   const BLOCK_SIZE bsize, const int mi_row,
-                                   const int mi_col) {
-  if (!WRITE_FEATURE_TO_FILE && !is_test_mode) return;
-
+// Kept out-of-line so cold file-dump buffers/fprintf loops do not inflate hot
+// partition pruning stack frames.
+static AOM_NOINLINE void write_features_to_file_impl(
+    const char *path, bool is_test_mode, const float *features,
+    int feature_size, int id, BLOCK_SIZE bsize, int mi_row, int mi_col) {
   char filename[256];
   snprintf(filename, sizeof(filename), "%s/%s", path,
            get_feature_file_name(id));
@@ -131,6 +132,17 @@ static void write_features_to_file(const char *const path,
   }
   fprintf(pfile, "\n");
   fclose(pfile);
+}
+
+static inline void write_features_to_file(const char *path, bool is_test_mode,
+                                          const float *features,
+                                          int feature_size, int id,
+                                          BLOCK_SIZE bsize, int mi_row,
+                                          int mi_col) {
+  if (UNLIKELY(WRITE_FEATURE_TO_FILE || is_test_mode)) {
+    write_features_to_file_impl(path, is_test_mode, features, feature_size, id,
+                                bsize, mi_row, mi_col);
+  }
 }
 
 // TODO(chiyotsai@google.com): This is very much a work in progress. We still
@@ -368,10 +380,17 @@ static inline int get_simple_motion_search_prune_agg(int qindex,
 
 // Performs a simple_motion_search with a single reference frame and extract
 // the variance of residues. Then use the features to determine whether we want
-// to go straight to splitting without trying PARTITION_NONE
+// to go straight to splitting without trying PARTITION_NONE.
+// Saves the unnormalized split features to raw_features_out for reuse by
+// simple_motion_search_prune_rect() and sets *raw_features_valid accordingly.
 static void simple_motion_search_based_split(AV1_COMP *const cpi, MACROBLOCK *x,
                                              SIMPLE_MOTION_DATA_TREE *sms_tree,
-                                             PartitionSearchState *part_state) {
+                                             PartitionSearchState *part_state,
+                                             float *raw_features_out,
+                                             bool *raw_features_valid) {
+  assert(raw_features_out != NULL);
+  assert(raw_features_valid != NULL);
+  *raw_features_valid = false;
   const AV1_COMMON *const cm = &cpi->common;
   const PartitionBlkParams *blk_params = &part_state->part_blk_params;
   const int mi_row = blk_params->mi_row, mi_col = blk_params->mi_col;
@@ -406,33 +425,35 @@ static void simple_motion_search_based_split(AV1_COMP *const cpi, MACROBLOCK *x,
   const float no_split_thresh =
       av1_simple_motion_search_no_split_thresh[agg][res_idx][bsize_idx];
 
-  float features[FEATURE_SIZE_SMS_SPLIT] = { 0.0f };
   simple_motion_search_prune_part_features(cpi, x, sms_tree, mi_row, mi_col,
-                                           bsize, features,
+                                           bsize, raw_features_out,
                                            FEATURE_SMS_SPLIT_MODEL_FLAG);
+  *raw_features_valid = true;
 
   // Write features to file
   write_features_to_file(cpi->oxcf.partition_info_path,
-                         cpi->ext_part_controller.test_mode, features,
+                         cpi->ext_part_controller.test_mode, raw_features_out,
                          FEATURE_SIZE_SMS_SPLIT, 0, bsize, mi_row, mi_col);
 
   // Note: it is intended to not normalize the features here, to keep it
   // consistent for all features collected and passed to the external model.
-  if (ext_ml_model_decision_before_none(
-          cpi, features, &part_state->partition_none_allowed,
+  if (UNLIKELY(cpi->ext_part_controller.ready) &&
+      ext_ml_model_decision_before_none(
+          cpi, raw_features_out, &part_state->partition_none_allowed,
           &part_state->partition_rect_allowed[HORZ],
           &part_state->partition_rect_allowed[VERT],
           &part_state->do_rectangular_split, &part_state->do_square_split)) {
     return;
   }
 
+  float norm_features[FEATURE_SIZE_SMS_SPLIT];
   for (int idx = 0; idx < FEATURE_SIZE_SMS_SPLIT; idx++) {
-    features[idx] = (features[idx] - ml_mean[idx]) / ml_std[idx];
+    norm_features[idx] = (raw_features_out[idx] - ml_mean[idx]) / ml_std[idx];
   }
 
   float score = 0.0f;
 
-  av1_nn_predict(features, nn_config, 1, &score);
+  av1_nn_predict(norm_features, nn_config, 1, &score);
 
   if (score > split_only_thresh) {
     av1_set_square_split_only(part_state);
@@ -674,12 +695,13 @@ static inline void simple_motion_search_prune_part_features(
   features[f_idx++] = (float)mi_size_high_log2[left_bsize];
 }
 
-// Performs a simple_motion_search with two reference frames and extract
-// the variance of residues. Then use the features to determine whether we want
-// to prune some partitions.
-static void simple_motion_search_prune_rect(AV1_COMP *const cpi, MACROBLOCK *x,
-                                            SIMPLE_MOTION_DATA_TREE *sms_tree,
-                                            PartitionSearchState *part_state) {
+// Performs a simple_motion_search and extracts residue variance features to
+// decide whether to prune rectangular partitions. When non-NULL,
+// cached_split_features supplies the 17 unnormalized
+// FEATURE_SMS_SPLIT_MODEL_FLAG features already computed for this block.
+static void simple_motion_search_prune_rect(
+    AV1_COMP *const cpi, MACROBLOCK *x, SIMPLE_MOTION_DATA_TREE *sms_tree,
+    PartitionSearchState *part_state, const float *cached_split_features) {
   const AV1_COMMON *const cm = &cpi->common;
   const PartitionBlkParams *blk_params = &part_state->part_blk_params;
   const int mi_row = blk_params->mi_row, mi_col = blk_params->mi_col;
@@ -711,15 +733,55 @@ static void simple_motion_search_prune_rect(AV1_COMP *const cpi, MACROBLOCK *x,
     return;
   }
 
-  // Get features
-  float features[FEATURE_SIZE_SMS_PRUNE_PART] = { 0.0f };
-  simple_motion_search_prune_part_features(cpi, x, sms_tree, mi_row, mi_col,
-                                           bsize, features,
-                                           FEATURE_SMS_PRUNE_PART_FLAG);
+  // Get features (reusing NONE/SPLIT/dc_q/neighbor features when already
+  // computed by simple_motion_search_based_split() for this exact block).
+  float features[FEATURE_SIZE_SMS_PRUNE_PART];
+  if (cached_split_features != NULL) {
+    // Layout in simple_motion_search_prune_part_features():
+    //   [0..9]   NONE + SPLIT variance/residual stats (10 features)
+    //   [10..17] HORZ + VERT rect SMS stats (8 features)
+    //   [18..24] dc_q + 6 neighbor stats (7 features, [10..16] in SMS_SPLIT)
+    enum {
+      SPLIT_PREFIX_COUNT = 10,
+      RECT_FEAT_COUNT = 8,
+      SPLIT_SUFFIX_OFFSET = SPLIT_PREFIX_COUNT + RECT_FEAT_COUNT,
+      SPLIT_SUFFIX_COUNT = FEATURE_SIZE_SMS_SPLIT - SPLIT_PREFIX_COUNT,
+    };
+    static_assert(FEATURE_SIZE_SMS_SPLIT == 17,
+                  "Unexpected SMS split feature count");
+    static_assert(FEATURE_SIZE_SMS_PRUNE_PART == 25,
+                  "Unexpected SMS prune-part feature count");
+    static_assert(SUB_PARTITIONS_SPLIT == 4,
+                  "SPLIT_PREFIX_COUNT assumes 4 split sub-partitions");
+    static_assert(NELEMENTS(sms_tree->sms_rect_feat) == RECT_FEAT_COUNT,
+                  "Unexpected sms_rect_feat count");
+    static_assert(
+        SPLIT_SUFFIX_OFFSET + SPLIT_SUFFIX_COUNT == FEATURE_SIZE_SMS_PRUNE_PART,
+        "Unexpected stitched SMS prune-part feature count");
+    simple_motion_search_prune_part_features(
+        cpi, x, sms_tree, mi_row, mi_col, bsize, NULL, FEATURE_SMS_RECT_FLAG);
+    memcpy(features, cached_split_features,
+           SPLIT_PREFIX_COUNT * sizeof(*features));
+    for (int sub_idx = 0; sub_idx < RECT_FEAT_COUNT; ++sub_idx) {
+      features[SPLIT_PREFIX_COUNT + sub_idx] =
+          log1pf((float)sms_tree->sms_rect_feat[sub_idx]);
+    }
+    memcpy(features + SPLIT_SUFFIX_OFFSET,
+           cached_split_features + SPLIT_PREFIX_COUNT,
+           SPLIT_SUFFIX_COUNT * sizeof(*features));
+    // Restore block offsets overwritten by rect sub-partition SMS calls above.
+    set_offsets_for_motion_search(cpi, x, mi_row, mi_col, bsize);
+  } else {
+    simple_motion_search_prune_part_features(cpi, x, sms_tree, mi_row, mi_col,
+                                             bsize, features,
+                                             FEATURE_SMS_PRUNE_PART_FLAG);
+  }
 
   // Note: it is intended to not normalize the features here, to keep it
   // consistent for all features collected and passed to the external model.
-  if (cpi->sf.part_sf.simple_motion_search_prune_rect &&
+  if (UNLIKELY(WRITE_FEATURE_TO_FILE || cpi->ext_part_controller.test_mode ||
+               cpi->ext_part_controller.ready) &&
+      cpi->sf.part_sf.simple_motion_search_prune_rect &&
       !frame_is_intra_only(cm) &&
       (part_state->partition_rect_allowed[HORZ] ||
        part_state->partition_rect_allowed[VERT]) &&
@@ -729,7 +791,8 @@ static void simple_motion_search_prune_rect(AV1_COMP *const cpi, MACROBLOCK *x,
         cpi->oxcf.partition_info_path, cpi->ext_part_controller.test_mode,
         features, FEATURE_SIZE_SMS_PRUNE_PART, 1, bsize, mi_row, mi_col);
 
-    if (ext_ml_model_decision_before_none_part2(
+    if (cpi->ext_part_controller.ready &&
+        ext_ml_model_decision_before_none_part2(
             cpi, features, &part_state->prune_rect_part[HORZ],
             &part_state->prune_rect_part[VERT])) {
       return;
@@ -1829,8 +1892,12 @@ void av1_prune_partitions_before_search(AV1_COMP *const cpi,
       av1_is_whole_blk_in_frame(blk_params, mi_params) &&
       !frame_is_intra_only(cm) && !av1_superres_scaled(cm);
 
+  float cached_split_features[FEATURE_SIZE_SMS_SPLIT];
+  bool cached_split_valid = false;
   if (try_split_only) {
-    simple_motion_search_based_split(cpi, x, sms_tree, part_state);
+    simple_motion_search_based_split(cpi, x, sms_tree, part_state,
+                                     cached_split_features,
+                                     &cached_split_valid);
   }
 
   // Use simple motion search to prune out rectangular partition in some
@@ -1854,7 +1921,9 @@ void av1_prune_partitions_before_search(AV1_COMP *const cpi,
                              !av1_superres_scaled(cm);
 
   if (try_prune_rect) {
-    simple_motion_search_prune_rect(cpi, x, sms_tree, part_state);
+    simple_motion_search_prune_rect(
+        cpi, x, sms_tree, part_state,
+        cached_split_valid ? cached_split_features : NULL);
   }
 }
 
@@ -2162,13 +2231,16 @@ static void prepare_features_after_part_ab(
 // partition_vert_allowed
 // do_rectangular_split
 // do_square_split
-static bool ext_ml_model_decision_before_none(
+// Kept out-of-line so cold ~10.8 KiB aom_partition_features_t and
+// aom_partition_decision_t structs do not inflate the
+// simple_motion_search_based_split() stack frame.
+static AOM_NOINLINE bool ext_ml_model_decision_before_none(
     AV1_COMP *cpi, const float features_from_motion[FEATURE_SIZE_SMS_SPLIT],
     int *partition_none_allowed, int *partition_horz_allowed,
     int *partition_vert_allowed, int *do_rectangular_split,
     int *do_square_split) {
   ExtPartController *const ext_part_controller = &cpi->ext_part_controller;
-  if (!ext_part_controller->ready) return false;
+  assert(ext_part_controller->ready);
 
   // Setup features.
   aom_partition_features_t features;
@@ -2200,12 +2272,15 @@ static bool ext_ml_model_decision_before_none(
 // decisions before partition none. Specifically, these parameters:
 // prune_horz
 // prune_vert
-static bool ext_ml_model_decision_before_none_part2(
+// Kept out-of-line so cold ~10.8 KiB aom_partition_features_t and
+// aom_partition_decision_t structs do not inflate the
+// simple_motion_search_prune_rect() stack frame.
+static AOM_NOINLINE bool ext_ml_model_decision_before_none_part2(
     AV1_COMP *cpi,
     const float features_from_motion[FEATURE_SIZE_SMS_PRUNE_PART],
     int *prune_horz, int *prune_vert) {
   ExtPartController *const ext_part_controller = &cpi->ext_part_controller;
-  if (!ext_part_controller->ready) return false;
+  assert(ext_part_controller->ready);
 
   // Setup features.
   aom_partition_features_t features;
