@@ -975,6 +975,13 @@ static void adjust_cost(const AV1_COMP *cpi, const MACROBLOCK *x,
   *rd_cost += RDCOST(x->rdmult, 0, var_offset);
 }
 
+// Keep in sync with adjust_rdcost() and adjust_cost().
+static inline bool needs_rdcost_adjust(const AV1_COMP *cpi) {
+  return cpi->oxcf.algo_cfg.sharpness == 3 ||
+         cpi->oxcf.tune_cfg.tuning == AOM_TUNE_IQ ||
+         cpi->oxcf.tune_cfg.tuning == AOM_TUNE_SSIMULACRA2;
+}
+
 static int64_t get_sse(const AV1_COMP *cpi, const MACROBLOCK *x,
                        int64_t *sse_y) {
   const AV1_COMMON *cm = &cpi->common;
@@ -1294,11 +1301,15 @@ static inline void store_coding_context(
 
 static inline void setup_buffer_ref_mvs_inter(
     const AV1_COMP *const cpi, MACROBLOCK *x, MV_REFERENCE_FRAME ref_frame,
-    BLOCK_SIZE block_size, struct buf_2d yv12_mb[REF_FRAMES][MAX_MB_PLANE]) {
+    BLOCK_SIZE block_size, struct buf_2d yv12_mb[REF_FRAMES][MAX_MB_PLANE],
+    uint8_t *scaled_ref_mask) {
   const AV1_COMMON *cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
+  static_assert(REF_FRAMES <= 8, "scaled_ref_mask requires REF_FRAMES <= 8");
+  assert(ref_frame >= LAST_FRAME && ref_frame < REF_FRAMES);
   const YV12_BUFFER_CONFIG *scaled_ref_frame =
       av1_get_scaled_ref_frame(cpi, ref_frame);
+  if (scaled_ref_frame) *scaled_ref_mask |= (uint8_t)(1U << ref_frame);
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   MB_MODE_INFO_EXT *const mbmi_ext = &x->mbmi_ext;
@@ -1592,6 +1603,62 @@ static inline void increase_motion_mode_rdstats(const AV1_COMP *cpi,
   scale_rdstats(rd_stats_uv, rd_bias_scale);
 }
 
+/*!\cond */
+enum {
+  OBMC_STATE_NEIGHBOR_PREDS = 1 << 0,
+  OBMC_STATE_WEIGHTED_PRED = 1 << 1,
+};
+/*!\endcond */
+
+// Kept out-of-line so cold OBMC setup loops do not inflate motion_mode_rd().
+static AOM_NOINLINE void calc_target_weighted_pred(
+    const AV1_COMMON *cm, const MACROBLOCK *x, const MACROBLOCKD *xd,
+    const uint8_t *above, int above_stride, const uint8_t *left,
+    int left_stride);
+
+static inline void init_neighbor_pred_buf(const OBMCBuffer *obmc_buffer,
+                                          HandleInterModeArgs *args,
+                                          int is_hbd);
+
+// Lazily populates OBMC above/left neighbor prediction buffers on first
+// OBMC_CAUSAL evaluation for a block, preserving xd->plane[].{dst,pre[0]} and
+// xd->block_ref_scale_factors[0] which setup_address_for_obmc() overwrites.
+// Kept out-of-line so OBMC setup does not inflate motion_mode_rd().
+static AOM_NOINLINE void ensure_obmc_neighbor_preds(const AV1_COMP *cpi,
+                                                    MACROBLOCK *x,
+                                                    HandleInterModeArgs *args) {
+  const AV1_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const int num_planes = av1_num_planes(cm);
+  init_neighbor_pred_buf(&x->obmc_buffer, args, is_cur_buf_hbd(xd));
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    args->above_pred_stride[p] = MAX_SB_SIZE;
+    args->left_pred_stride[p] = MAX_SB_SIZE >> 1;
+  }
+  int dst_width1[MAX_MB_PLANE] = { MAX_SB_SIZE, MAX_SB_SIZE, MAX_SB_SIZE };
+  int dst_width2[MAX_MB_PLANE] = { MAX_SB_SIZE >> 1, MAX_SB_SIZE >> 1,
+                                   MAX_SB_SIZE >> 1 };
+  int dst_height1[MAX_MB_PLANE] = { MAX_SB_SIZE >> 1, MAX_SB_SIZE >> 1,
+                                    MAX_SB_SIZE >> 1 };
+  int dst_height2[MAX_MB_PLANE] = { MAX_SB_SIZE, MAX_SB_SIZE, MAX_SB_SIZE };
+  struct buf_2d saved_dst[MAX_MB_PLANE];
+  struct buf_2d saved_pre0[MAX_MB_PLANE];
+  for (int p = 0; p < num_planes; ++p) {
+    saved_dst[p] = xd->plane[p].dst;
+    saved_pre0[p] = xd->plane[p].pre[0];
+  }
+  const struct scale_factors *const saved_sf0 = xd->block_ref_scale_factors[0];
+  av1_build_prediction_by_above_preds(cm, xd, args->above_pred_buf, dst_width1,
+                                      dst_height1, args->above_pred_stride);
+  av1_build_prediction_by_left_preds(cm, xd, args->left_pred_buf, dst_width2,
+                                     dst_height2, args->left_pred_stride);
+  for (int p = 0; p < num_planes; ++p) {
+    xd->plane[p].dst = saved_dst[p];
+    xd->plane[p].pre[0] = saved_pre0[p];
+  }
+  xd->block_ref_scale_factors[0] = saved_sf0;
+}
+
 /*!\brief AV1 motion mode search
  *
  * \ingroup inter_mode_search
@@ -1656,6 +1723,9 @@ static inline void increase_motion_mode_rdstats(const AV1_COMP *cpi,
  *                                  motion modes other than SIMPLE_TRANSLATION.
  * \param[out]    yrd               Stores the rdcost corresponding to encoding
  *                                  the luma plane.
+ * \param[in,out] obmc_state        Bitmask tracking lazy OBMC buffer setup
+ *                                  (bit 0: neighbor preds, bit 1: weighted
+ *                                  pred).
  * \return Returns INT64_MAX if the determined motion mode is invalid and the
  * current motion mode being tested should be skipped. It returns 0 if the
  * motion mode search is a success.
@@ -1666,7 +1736,7 @@ static int64_t motion_mode_rd(
     RD_STATS *rd_stats_uv, HandleInterModeArgs *const args, int64_t ref_best_rd,
     int64_t *ref_skip_rd, int *rate_mv, const BUFFER_SET *orig_dst,
     int64_t *best_est_rd, int do_tx_search, InterModesInfo *inter_modes_info,
-    int eval_motion_mode, int64_t *yrd) {
+    int eval_motion_mode, int64_t *yrd, uint8_t *obmc_state) {
   assert(rd_stats != NULL && rd_stats_y != NULL && rd_stats_uv != NULL);
   const AV1_COMMON *const cm = &cpi->common;
   const FeatureFlags *const features = &cm->features;
@@ -1717,7 +1787,7 @@ static int64_t motion_mode_rd(
     last_motion_mode_allowed = OBMC_CAUSAL;
   }
 
-  const MB_MODE_INFO base_mbmi = *mbmi;
+  MB_MODE_INFO base_mbmi;
   MB_MODE_INFO best_mbmi;
   const int interp_filter = features->interp_filter;
   const int switchable_rate =
@@ -1742,18 +1812,22 @@ static int64_t motion_mode_rd(
   update_mode_start_end_index(cpi, mbmi, &mode_index_start, &mode_index_end,
                               last_motion_mode_allowed, interintra_allowed,
                               eval_motion_mode);
+  if (args->skip_motion_mode) {
+    mode_index_end = AOMMIN(mode_index_end, (int)SIMPLE_TRANSLATION);
+  }
+  if (mode_index_start < mode_index_end) base_mbmi = *mbmi;
+  bool best_in_place = false;
   // Main function loop. This loops over all of the possible motion modes and
   // computes RD to determine the best one. This process includes computing
   // any necessary side information for the motion mode and performing the
   // transform search.
   for (int mode_index = mode_index_start; mode_index <= mode_index_end;
        mode_index++) {
-    if (args->skip_motion_mode && mode_index) continue;
     int tmp_rate2 = rate2_nocoeff;
     const int is_interintra_mode = mode_index > (int)last_motion_mode_allowed;
     int tmp_rate_mv = rate_mv0;
 
-    *mbmi = base_mbmi;
+    if (mode_index > mode_index_start) *mbmi = base_mbmi;
     if (is_interintra_mode) {
       // Only use SIMPLE_TRANSLATION for interintra
       mbmi->motion_mode = SIMPLE_TRANSLATION;
@@ -1767,37 +1841,45 @@ static int64_t motion_mode_rd(
          mbmi->motion_mode == WARPED_CAUSAL))
       continue;
 
-    // Do not search OBMC if the probability of selecting it is below a
-    // predetermined threshold for this update_type and block size.
-    const FRAME_UPDATE_TYPE update_type =
-        get_frame_update_type(&cpi->ppi->gf_group, cpi->gf_frame_index);
-    int use_actual_frame_probs = 1;
-    int prune_obmc;
-#if CONFIG_FPMT_TEST
-    use_actual_frame_probs =
-        (cpi->ppi->fpmt_unit_test_cfg == PARALLEL_SIMULATION_ENCODE) ? 0 : 1;
-    if (!use_actual_frame_probs) {
-      prune_obmc = cpi->ppi->temp_frame_probs.obmc_probs[update_type][bsize] <
-                   cpi->sf.inter_sf.prune_obmc_prob_thresh;
-    }
-#endif
-    if (use_actual_frame_probs) {
-      prune_obmc = cpi->ppi->frame_probs.obmc_probs[update_type][bsize] <
-                   cpi->sf.inter_sf.prune_obmc_prob_thresh;
-    }
-    if ((!cpi->oxcf.motion_mode_cfg.enable_obmc || prune_obmc) &&
-        mbmi->motion_mode == OBMC_CAUSAL)
-      continue;
-
     if (mbmi->motion_mode == SIMPLE_TRANSLATION && !is_interintra_mode) {
       // SIMPLE_TRANSLATION mode: no need to recalculate.
       // The prediction is calculated before motion_mode_rd() is called in
       // handle_inter_mode()
     } else if (mbmi->motion_mode == OBMC_CAUSAL) {
+      if (!cpi->oxcf.motion_mode_cfg.enable_obmc) continue;
+      // Do not search OBMC if the probability of selecting it is below a
+      // predetermined threshold for this update_type and block size.
+      const FRAME_UPDATE_TYPE update_type =
+          get_frame_update_type(&cpi->ppi->gf_group, cpi->gf_frame_index);
+      bool prune_obmc;
+#if CONFIG_FPMT_TEST
+      if (cpi->ppi->fpmt_unit_test_cfg == PARALLEL_SIMULATION_ENCODE) {
+        prune_obmc = cpi->ppi->temp_frame_probs.obmc_probs[update_type][bsize] <
+                     cpi->sf.inter_sf.prune_obmc_prob_thresh;
+      } else
+#endif
+      {
+        prune_obmc = cpi->ppi->frame_probs.obmc_probs[update_type][bsize] <
+                     cpi->sf.inter_sf.prune_obmc_prob_thresh;
+      }
+      if (prune_obmc) continue;
+
+      if (!(*obmc_state & OBMC_STATE_NEIGHBOR_PREDS)) {
+        ensure_obmc_neighbor_preds(cpi, x, args);
+        *obmc_state |= OBMC_STATE_NEIGHBOR_PREDS;
+      }
       const uint32_t cur_mv = mbmi->mv[0].as_int;
       // OBMC_CAUSAL not allowed for compound prediction
       assert(!is_comp_pred);
       if (have_newmv_in_inter_mode(this_mode)) {
+        if (!(*obmc_state & OBMC_STATE_WEIGHTED_PRED)) {
+          calc_target_weighted_pred(cm, x, xd,
+                                    args->above_pred_buf[AOM_PLANE_Y],
+                                    args->above_pred_stride[AOM_PLANE_Y],
+                                    args->left_pred_buf[AOM_PLANE_Y],
+                                    args->left_pred_stride[AOM_PLANE_Y]);
+          *obmc_state |= OBMC_STATE_WEIGHTED_PRED;
+        }
         av1_single_motion_search(cpi, x, bsize, 0, &tmp_rate_mv, INT_MAX, NULL,
                                  &mbmi->mv[0], NULL);
         tmp_rate2 = rate2_nocoeff - rate_mv0 + tmp_rate_mv;
@@ -2030,13 +2112,16 @@ static int64_t motion_mode_rd(
       }
     }
 
-    if (this_yrd < INT64_MAX) {
-      adjust_cost(cpi, x, &this_yrd, /*is_inter_pred=*/true);
-    }
-    adjust_rdcost(cpi, x, rd_stats, /*is_inter_pred=*/true);
-    // If do_tx_search is 0, rd_stats_y does not hold valid luma-only RD stats.
-    if (do_tx_search) {
-      adjust_rdcost(cpi, x, rd_stats_y, /*is_inter_pred=*/true);
+    if (UNLIKELY(needs_rdcost_adjust(cpi))) {
+      if (this_yrd < INT64_MAX) {
+        adjust_cost(cpi, x, &this_yrd, /*is_inter_pred=*/true);
+      }
+      adjust_rdcost(cpi, x, rd_stats, /*is_inter_pred=*/true);
+      // If do_tx_search is 0, rd_stats_y does not hold valid luma-only RD
+      // stats.
+      if (do_tx_search) {
+        adjust_rdcost(cpi, x, rd_stats_y, /*is_inter_pred=*/true);
+      }
     }
 
     const int64_t tmp_rd = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
@@ -2045,18 +2130,25 @@ static int64_t motion_mode_rd(
     }
     if (mode_index == 0 || tmp_rd < best_rd) {
       // Update best_rd data if this is the best motion mode so far
-      best_mbmi = *mbmi;
       best_rd = tmp_rd;
-      best_rd_stats = *rd_stats;
-      best_rd_stats_y = *rd_stats_y;
       best_rate_mv = tmp_rate_mv;
       *yrd = this_yrd;
-      if (num_planes > 1) best_rd_stats_uv = *rd_stats_uv;
-      av1_copy_array(best_tx_type_map, xd->tx_type_map, xd->height * xd->width);
-      best_xskip_txfm = mbmi->skip_txfm;
+      if (mode_index == mode_index_end) {
+        best_in_place = true;
+      } else {
+        best_in_place = false;
+        best_mbmi = *mbmi;
+        best_rd_stats = *rd_stats;
+        best_rd_stats_y = *rd_stats_y;
+        if (num_planes > 1) best_rd_stats_uv = *rd_stats_uv;
+        av1_copy_array(best_tx_type_map, xd->tx_type_map,
+                       xd->height * xd->width);
+        best_xskip_txfm = mbmi->skip_txfm;
+      }
     }
   }
   // Update RD and mbmi stats for selected motion mode
+  const MV_REFERENCE_FRAME winner_ref_frame_1 = mbmi->ref_frame[1];
   mbmi->ref_frame[1] = ref_frame_1;
   *rate_mv = best_rate_mv;
   if (best_rd == INT64_MAX || !av1_check_newmv_joint_nonzero(cm, x)) {
@@ -2064,12 +2156,17 @@ static int64_t motion_mode_rd(
     restore_dst_buf(xd, *orig_dst, num_planes);
     return INT64_MAX;
   }
-  *mbmi = best_mbmi;
-  *rd_stats = best_rd_stats;
-  *rd_stats_y = best_rd_stats_y;
-  if (num_planes > 1) *rd_stats_uv = best_rd_stats_uv;
-  av1_copy_array(xd->tx_type_map, best_tx_type_map, xd->height * xd->width);
-  txfm_info->skip_txfm = best_xskip_txfm;
+  if (best_in_place) {
+    mbmi->ref_frame[1] = winner_ref_frame_1;
+    txfm_info->skip_txfm = mbmi->skip_txfm;
+  } else {
+    *mbmi = best_mbmi;
+    *rd_stats = best_rd_stats;
+    *rd_stats_y = best_rd_stats_y;
+    if (num_planes > 1) *rd_stats_uv = best_rd_stats_uv;
+    av1_copy_array(xd->tx_type_map, best_tx_type_map, xd->height * xd->width);
+    txfm_info->skip_txfm = best_xskip_txfm;
+  }
 
   restore_dst_buf(xd, *orig_dst, num_planes);
   return 0;
@@ -2689,13 +2786,33 @@ static inline void get_block_level_tpl_stats(
                  cpi->gf_frame_index < cpi->ppi->gf_group.size));
   const int tpl_idx = cpi->gf_frame_index;
   TplParams *const tpl_data = &cpi->ppi->tpl_data;
-  if (!av1_tpl_stats_ready(tpl_data, tpl_idx)) return;
+  assert(av1_tpl_stats_ready(tpl_data, tpl_idx));
   const TplDepFrame *tpl_frame = &tpl_data->tpl_frame[tpl_idx];
   const TplDepStats *tpl_stats = tpl_frame->tpl_stats_ptr;
   const int mi_wide = mi_size_wide[bsize];
   const int mi_high = mi_size_high[bsize];
   const int tpl_stride = tpl_frame->stride;
   const int step = 1 << tpl_data->tpl_stats_block_mis_log2;
+  int64_t best_inter_cost = INT64_MAX;
+  if (mi_high <= step && mi_wide <= step &&
+      cm->superres_scale_denominator == SCALE_NUMERATOR &&
+      !av1_superres_scaled(cm) && mi_row < cm->mi_params.mi_rows &&
+      mi_col < cm->mi_params.mi_cols) {
+    const TplDepStats *this_stats = &tpl_stats[av1_tpl_ptr_pos(
+        mi_row, mi_col, tpl_stride, tpl_data->tpl_stats_block_mis_log2)];
+    for (int ref_idx = 0; ref_idx < INTER_REFS_PER_FRAME; ref_idx++) {
+      const int64_t cur_inter_cost = this_stats->pred_error[ref_idx];
+      inter_cost_info_from_tpl->ref_inter_cost[ref_idx] = cur_inter_cost;
+      if (cur_inter_cost != 0 && cur_inter_cost < best_inter_cost &&
+          valid_refs[ref_idx]) {
+        best_inter_cost = cur_inter_cost;
+      }
+    }
+    inter_cost_info_from_tpl->best_inter_cost = best_inter_cost;
+    return;
+  }
+
+  av1_zero(inter_cost_info_from_tpl->ref_inter_cost);
   const int mi_col_sr =
       coded_to_superres_mi(mi_col, cm->superres_scale_denominator);
   const int mi_col_end_sr =
@@ -2721,7 +2838,6 @@ static inline void get_block_level_tpl_stats(
   }
 
   // Computes the best inter cost (minimum inter_cost)
-  int64_t best_inter_cost = INT64_MAX;
   for (int ref_idx = 0; ref_idx < INTER_REFS_PER_FRAME; ref_idx++) {
     const int64_t cur_inter_cost =
         inter_cost_info_from_tpl->ref_inter_cost[ref_idx];
@@ -3196,6 +3312,9 @@ static inline bool fast_interp_search(const AV1_COMP *cpi, MACROBLOCK *x,
  *                                         collected in the TPL model.
  * \param[out]    yrd               Stores the rdcost corresponding to encoding
  *                                  the luma plane.
+ * \param[in,out] obmc_state        Bitmask tracking lazy OBMC buffer setup
+ *                                  (bit 0: neighbor preds, bit 1: weighted
+ *                                  pred).
  *
  * \return The RD cost for the mode being searched. If the return value is
  *         INT64_MAX, the output parameters are not set; do not use them.
@@ -3207,8 +3326,8 @@ static int64_t handle_inter_mode(
     uint8_t *const tmp_buf, const CompoundTypeRdBuffers *rd_buffers,
     int64_t *best_est_rd, const int do_tx_search,
     InterModesInfo *inter_modes_info, motion_mode_candidate *motion_mode_cand,
-    int64_t *skip_rd, PruneInfoFromTpl *inter_cost_info_from_tpl,
-    int64_t *yrd) {
+    int64_t *skip_rd, PruneInfoFromTpl *inter_cost_info_from_tpl, int64_t *yrd,
+    uint8_t *obmc_state) {
   assert(rd_stats != NULL && rd_stats_y != NULL && rd_stats_uv != NULL);
   const AV1_COMMON *cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
@@ -3225,6 +3344,7 @@ static int64_t handle_inter_mode(
   const TplParams *const tpl_data = &cpi->ppi->tpl_data;
   const int prune_modes_based_on_tpl =
       cpi->sf.inter_sf.prune_inter_modes_based_on_tpl &&
+      inter_cost_info_from_tpl->best_inter_cost != INT64_MAX &&
       av1_tpl_stats_ready(tpl_data, cpi->gf_frame_index);
 #endif  // CONFIG_REALTIME_ONLY
   int i;
@@ -3253,14 +3373,16 @@ static int64_t handle_inter_mode(
   int64_t best_rd = INT64_MAX;
   uint8_t best_tx_type_map[MAX_MIB_SIZE * MAX_MIB_SIZE];
   int64_t best_yrd = INT64_MAX;
-  MB_MODE_INFO best_mbmi = *mbmi;
+  MB_MODE_INFO best_mbmi;
   int best_xskip_txfm = 0;
+  bool best_in_place = false;
   int64_t newmv_ret_val = INT64_MAX;
   inter_mode_info mode_info[MAX_REF_MV_SEARCH];
 
   // Do not prune the mode based on inter cost from tpl if the current ref frame
   // is the winner ref in neighbouring blocks.
   const int ref_set = get_drl_refmv_count(x, mbmi->ref_frame, this_mode);
+  assert(ref_set >= 1 && ref_set <= MAX_REF_MV_SEARCH);
   int tpl_prune_mask = 0;
   if (prune_modes_based_on_tpl &&
       !find_ref_match_in_above_nbs(cm->mi_params.mi_cols, xd) &&
@@ -3288,6 +3410,10 @@ static int64_t handle_inter_mode(
   int best_ref_mv_idx = -1;
   const int idx_mask =
       ref_mv_idx_to_search(cpi, x, args, ref_best_rd, bsize, ref_set);
+  int last_ref_mv_idx = ref_set - 1;
+  while (last_ref_mv_idx >= 0 && !mask_check_bit(idx_mask, last_ref_mv_idx)) {
+    --last_ref_mv_idx;
+  }
   const int16_t mode_ctx =
       av1_mode_context_analyzer(mbmi_ext->mode_context, mbmi->ref_frame);
   const ModeCosts *mode_costs = &x->mode_costs;
@@ -3310,7 +3436,7 @@ static int64_t handle_inter_mode(
   //    5.) Pick the motion mode (SIMPLE_TRANSLATION, OBMC_CAUSAL,
   //        WARPED_CAUSAL)
   //    6.) Update stats if best so far
-  for (int ref_mv_idx = 0; ref_mv_idx < ref_set; ++ref_mv_idx) {
+  for (int ref_mv_idx = 0; ref_mv_idx <= last_ref_mv_idx; ++ref_mv_idx) {
     mbmi->ref_mv_idx = ref_mv_idx;
 
     mode_info[ref_mv_idx].full_search_mv.as_int = INVALID_MV;
@@ -3506,7 +3632,7 @@ static int64_t handle_inter_mode(
     ret_val = motion_mode_rd(cpi, tile_data, x, bsize, rd_stats, rd_stats_y,
                              rd_stats_uv, args, ref_best_rd, skip_rd, &rate_mv,
                              &orig_dst, best_est_rd, do_tx_search,
-                             inter_modes_info, 0, &this_yrd);
+                             inter_modes_info, 0, &this_yrd, obmc_state);
 #if CONFIG_COLLECT_COMPONENT_TIMING
     end_timing(cpi, motion_mode_rd_time);
 #endif
@@ -3524,17 +3650,22 @@ static int64_t handle_inter_mode(
                               do_tx_search);
       if (tmp_rd < best_rd) {
         best_yrd = this_yrd;
-        // Update the best rd stats if we found the best mode so far
-        best_rd_stats = *rd_stats;
-        best_rd_stats_y = *rd_stats_y;
-        best_rd_stats_uv = *rd_stats_uv;
         best_rd = tmp_rd;
-        best_mbmi = *mbmi;
-        best_xskip_txfm = txfm_info->skip_txfm;
-        av1_copy_array(best_tx_type_map, xd->tx_type_map,
-                       xd->height * xd->width);
         motion_mode_cand->rate_mv = rate_mv;
         motion_mode_cand->rate2_nocoeff = rate2_nocoeff;
+        if (ref_mv_idx == last_ref_mv_idx) {
+          best_in_place = true;
+        } else {
+          best_in_place = false;
+          // Update the best rd stats if we found the best mode so far
+          best_rd_stats = *rd_stats;
+          best_rd_stats_y = *rd_stats_y;
+          best_rd_stats_uv = *rd_stats_uv;
+          best_mbmi = *mbmi;
+          best_xskip_txfm = txfm_info->skip_txfm;
+          av1_copy_array(best_tx_type_map, xd->tx_type_map,
+                         xd->height * xd->width);
+        }
       }
 
       if (tmp_rd < ref_best_rd) {
@@ -3548,15 +3679,17 @@ static int64_t handle_inter_mode(
   if (best_rd == INT64_MAX) return INT64_MAX;
 
   // re-instate status of the best choice
-  *rd_stats = best_rd_stats;
-  *rd_stats_y = best_rd_stats_y;
-  *rd_stats_uv = best_rd_stats_uv;
   *yrd = best_yrd;
-  *mbmi = best_mbmi;
-  txfm_info->skip_txfm = best_xskip_txfm;
+  if (!best_in_place) {
+    *rd_stats = best_rd_stats;
+    *rd_stats_y = best_rd_stats_y;
+    *rd_stats_uv = best_rd_stats_uv;
+    *mbmi = best_mbmi;
+    txfm_info->skip_txfm = best_xskip_txfm;
+    av1_copy_array(xd->tx_type_map, best_tx_type_map, xd->height * xd->width);
+  }
   assert(IMPLIES(mbmi->comp_group_idx == 1,
                  mbmi->interinter_comp.type != COMPOUND_AVERAGE));
-  av1_copy_array(xd->tx_type_map, best_tx_type_map, xd->height * xd->width);
 
   rd_stats->rdcost = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
 
@@ -3851,11 +3984,6 @@ void av1_rd_pick_intra_mode_sb(const struct AV1_COMP *cpi, struct macroblock *x,
                                       av1_ref_frame_type(xd->mi[0]->ref_frame));
   av1_copy_array(ctx->tx_type_map, xd->tx_type_map, ctx->num_4x4_blk);
 }
-
-static inline void calc_target_weighted_pred(
-    const AV1_COMMON *cm, const MACROBLOCK *x, const MACROBLOCKD *xd,
-    const uint8_t *above, int above_stride, const uint8_t *left,
-    int left_stride);
 
 static inline void rd_pick_skip_mode(
     RD_STATS *rd_cost, InterModeSearchState *search_state,
@@ -4522,20 +4650,18 @@ static inline void set_params_rd_pick_inter_mode(
     const AV1_COMP *cpi, MACROBLOCK *x, HandleInterModeArgs *args,
     BLOCK_SIZE bsize, mode_skip_mask_t *mode_skip_mask, int skip_ref_frame_mask,
     unsigned int *ref_costs_single, unsigned int (*ref_costs_comp)[REF_FRAMES],
-    struct buf_2d (*yv12_mb)[MAX_MB_PLANE]) {
+    struct buf_2d (*yv12_mb)[MAX_MB_PLANE], uint8_t *scaled_ref_mask) {
   const AV1_COMMON *const cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   MB_MODE_INFO_EXT *const mbmi_ext = &x->mbmi_ext;
   unsigned char segment_id = mbmi->segment_id;
 
-  init_neighbor_pred_buf(&x->obmc_buffer, args, is_cur_buf_hbd(&x->e_mbd));
+  *scaled_ref_mask = 0;
   av1_collect_neighbors_ref_counts(xd);
   estimate_ref_frame_costs(cm, xd, &x->mode_costs, segment_id, ref_costs_single,
                            ref_costs_comp);
 
-  const int mi_row = xd->mi_row;
-  const int mi_col = xd->mi_col;
   x->best_pred_mv_sad[0] = INT_MAX;
   x->best_pred_mv_sad[1] = INT_MAX;
 
@@ -4553,7 +4679,8 @@ static inline void set_params_rd_pick_inter_mode(
         continue;
       }
       assert(get_ref_frame_yv12_buf(cm, ref_frame) != NULL);
-      setup_buffer_ref_mvs_inter(cpi, x, ref_frame, bsize, yv12_mb);
+      setup_buffer_ref_mvs_inter(cpi, x, ref_frame, bsize, yv12_mb,
+                                 scaled_ref_mask);
     }
     if (cpi->sf.inter_sf.alt_ref_search_fp ||
         cpi->sf.inter_sf.prune_single_ref ||
@@ -4600,45 +4727,6 @@ static inline void set_params_rd_pick_inter_mode(
   }
 
   av1_count_overlappable_neighbors(cm, xd);
-  const FRAME_UPDATE_TYPE update_type =
-      get_frame_update_type(&cpi->ppi->gf_group, cpi->gf_frame_index);
-  int use_actual_frame_probs = 1;
-  int prune_obmc;
-#if CONFIG_FPMT_TEST
-  use_actual_frame_probs =
-      (cpi->ppi->fpmt_unit_test_cfg == PARALLEL_SIMULATION_ENCODE) ? 0 : 1;
-  if (!use_actual_frame_probs) {
-    prune_obmc = cpi->ppi->temp_frame_probs.obmc_probs[update_type][bsize] <
-                 cpi->sf.inter_sf.prune_obmc_prob_thresh;
-  }
-#endif
-  if (use_actual_frame_probs) {
-    prune_obmc = cpi->ppi->frame_probs.obmc_probs[update_type][bsize] <
-                 cpi->sf.inter_sf.prune_obmc_prob_thresh;
-  }
-  if (cpi->oxcf.motion_mode_cfg.enable_obmc && !prune_obmc) {
-    if (check_num_overlappable_neighbors(mbmi) &&
-        is_motion_variation_allowed_bsize(bsize)) {
-      int dst_width1[MAX_MB_PLANE] = { MAX_SB_SIZE, MAX_SB_SIZE, MAX_SB_SIZE };
-      int dst_width2[MAX_MB_PLANE] = { MAX_SB_SIZE >> 1, MAX_SB_SIZE >> 1,
-                                       MAX_SB_SIZE >> 1 };
-      int dst_height1[MAX_MB_PLANE] = { MAX_SB_SIZE >> 1, MAX_SB_SIZE >> 1,
-                                        MAX_SB_SIZE >> 1 };
-      int dst_height2[MAX_MB_PLANE] = { MAX_SB_SIZE, MAX_SB_SIZE, MAX_SB_SIZE };
-      av1_build_prediction_by_above_preds(cm, xd, args->above_pred_buf,
-                                          dst_width1, dst_height1,
-                                          args->above_pred_stride);
-      av1_build_prediction_by_left_preds(cm, xd, args->left_pred_buf,
-                                         dst_width2, dst_height2,
-                                         args->left_pred_stride);
-      const int num_planes = av1_num_planes(cm);
-      av1_setup_dst_planes(xd->plane, bsize, &cm->cur_frame->buf, mi_row,
-                           mi_col, 0, num_planes);
-      calc_target_weighted_pred(
-          cm, x, xd, args->above_pred_buf[0], args->above_pred_stride[0],
-          args->left_pred_buf[0], args->left_pred_stride[0]);
-    }
-  }
 
   init_mode_skip_mask(mode_skip_mask, cpi, x, bsize);
 
@@ -5341,7 +5429,7 @@ static inline void evaluate_motion_mode_for_winner_candidates(
     struct buf_2d yv12_mb[REF_FRAMES][MAX_MB_PLANE],
     const motion_mode_best_st_candidate *const best_motion_mode_cands,
     int do_tx_search, const BLOCK_SIZE bsize, int64_t *const best_est_rd,
-    InterModeSearchState *const search_state, int64_t *yrd) {
+    InterModeSearchState *search_state, int64_t *yrd, uint8_t *obmc_state) {
   const AV1_COMMON *const cm = &cpi->common;
   const int num_planes = av1_num_planes(cm);
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -5391,7 +5479,7 @@ static inline void evaluate_motion_mode_for_winner_candidates(
     int64_t ret_value = motion_mode_rd(
         cpi, tile_data, x, bsize, &rd_stats, &rd_stats_y, &rd_stats_uv, args,
         search_state->best_rd, skip_rd, &rate_mv, &orig_dst, best_est_rd,
-        do_tx_search, inter_modes_info, 1, &this_yrd);
+        do_tx_search, inter_modes_info, 1, &this_yrd, obmc_state);
 
     if (ret_value != INT64_MAX) {
       rd_stats.rdcost = RDCOST(x->rdmult, rd_stats.rate, rd_stats.dist);
@@ -6260,32 +6348,27 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   init_top_tx_no_split_rd_for_inter_modes(
       x, sf->tx_sf.prune_inter_tx_split_rd_eval_lvl);
 
-  HandleInterModeArgs args = { { NULL },
-                               { MAX_SB_SIZE, MAX_SB_SIZE, MAX_SB_SIZE },
-                               { NULL },
-                               { MAX_SB_SIZE >> 1, MAX_SB_SIZE >> 1,
-                                 MAX_SB_SIZE >> 1 },
-                               NULL,
-                               NULL,
-                               NULL,
-                               search_state.modelled_rd,
-                               INT_MAX,
-                               INT_MAX,
-                               search_state.simple_rd,
-                               0,
-                               false,
-                               interintra_modes,
-                               { { { 0 }, { { 0 } }, { 0 }, 0, 0, 0, 0 } },
-                               { { 0, 0 } },
-                               { 0 },
-                               0,
-                               0,
-                               -1,
-                               -1,
-                               -1,
-                               { 0 },
-                               { 0 },
-                               UINT_MAX };
+  // Intentionally leave large per-mode scratch arrays uninitialized:
+  // above_pred_*/left_pred_* (initialized lazily via obmc_state),
+  // single_newmv*/best_single_sse_in_refs (set in set_params_rd_pick_inter_mode
+  // / single-ref pass), interp_filter_stats/start_mv_stack/ref_mv_idx_stack
+  // (length-guarded by *_idx/*_cnt = 0), and cmp_mode (set before compound
+  // use).
+  HandleInterModeArgs args;
+  args.modelled_rd = search_state.modelled_rd;
+  args.ref_frame_cost = INT_MAX;
+  args.single_comp_cost = INT_MAX;
+  args.simple_rd = search_state.simple_rd;
+  args.skip_motion_mode = 0;
+  args.skip_ifs = false;
+  args.inter_intra_mode = interintra_modes;
+  args.start_mv_cnt = 0;
+  args.interp_filter_stats_idx = 0;
+  args.wedge_index = -1;
+  args.wedge_sign = -1;
+  args.diffwtd_index = -1;
+  args.best_pred_sse = UINT_MAX;
+  uint8_t obmc_state = 0;
   // Currently, is_low_temp_var is used in real time encoding.
   const int is_low_temp_var = get_block_temp_var(cpi, x, bsize);
 
@@ -6342,10 +6425,11 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   unsigned int ref_costs_single[REF_FRAMES];
   unsigned int ref_costs_comp[REF_FRAMES][REF_FRAMES];
   struct buf_2d yv12_mb[REF_FRAMES][MAX_MB_PLANE];
+  uint8_t scaled_ref_mask = 0;
   // init params, set frame modes, speed features
   set_params_rd_pick_inter_mode(cpi, x, &args, bsize, &mode_skip_mask,
                                 skip_ref_frame_mask, ref_costs_single,
-                                ref_costs_comp, yv12_mb);
+                                ref_costs_comp, yv12_mb, &scaled_ref_mask);
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, set_params_rd_pick_inter_mode_time);
 #endif
@@ -6380,25 +6464,36 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   // Obtain the relevant tpl stats for pruning inter modes
   PruneInfoFromTpl inter_cost_info_from_tpl;
 #if !CONFIG_REALTIME_ONLY
-  if (sf->inter_sf.prune_inter_modes_based_on_tpl) {
-    // x->tpl_keep_ref_frame[id] = 1 => no pruning in
-    // prune_ref_by_selective_ref_frame()
-    // x->tpl_keep_ref_frame[id] = 0  => ref frame can be pruned in
-    // prune_ref_by_selective_ref_frame()
-    // Populating valid_refs[idx] = 1 ensures that
-    // 'inter_cost_info_from_tpl.best_inter_cost' does not correspond to a
-    // pruned ref frame.
-    int valid_refs[INTER_REFS_PER_FRAME];
-    for (MV_REFERENCE_FRAME frame = LAST_FRAME; frame < REF_FRAMES; frame++) {
-      const MV_REFERENCE_FRAME refs[2] = { frame, NONE_FRAME };
-      valid_refs[frame - 1] =
-          x->tpl_keep_ref_frame[frame] ||
-          !prune_ref_by_selective_ref_frame(
-              cpi, x, refs, cm->cur_frame->ref_display_order_hint);
+  const int tpl_prune_lvl = sf->inter_sf.prune_inter_modes_based_on_tpl;
+  if (tpl_prune_lvl &&
+      av1_tpl_stats_ready(&cpi->ppi->tpl_data, cpi->gf_frame_index)) {
+    const bool skip_tpl_stats =
+        !xd->up_available || !xd->left_available ||
+        (tpl_prune_lvl == 1 &&
+         !(cpi->ref_frame_flags & av1_ref_frame_flag_list[LAST2_FRAME]));
+    if (skip_tpl_stats) {
+      inter_cost_info_from_tpl.best_inter_cost = INT64_MAX;
+    } else {
+      // x->tpl_keep_ref_frame[id] = 1 => no pruning in
+      // prune_ref_by_selective_ref_frame()
+      // x->tpl_keep_ref_frame[id] = 0  => ref frame can be pruned in
+      // prune_ref_by_selective_ref_frame()
+      // Populating valid_refs[idx] = 1 ensures that
+      // 'inter_cost_info_from_tpl.best_inter_cost' does not correspond to a
+      // pruned ref frame.
+      int valid_refs[INTER_REFS_PER_FRAME];
+      for (MV_REFERENCE_FRAME frame = LAST_FRAME; frame < REF_FRAMES; frame++) {
+        const MV_REFERENCE_FRAME refs[2] = { frame, NONE_FRAME };
+        valid_refs[frame - 1] =
+            x->tpl_keep_ref_frame[frame] ||
+            !prune_ref_by_selective_ref_frame(
+                cpi, x, refs, cm->cur_frame->ref_display_order_hint);
+      }
+      get_block_level_tpl_stats(cpi, bsize, mi_row, mi_col, valid_refs,
+                                &inter_cost_info_from_tpl);
     }
-    av1_zero(inter_cost_info_from_tpl);
-    get_block_level_tpl_stats(cpi, bsize, mi_row, mi_col, valid_refs,
-                              &inter_cost_info_from_tpl);
+  } else {
+    inter_cost_info_from_tpl.best_inter_cost = INT64_MAX;
   }
 
   if (sf->intra_sf.ml_skip_intra_in_inter &&
@@ -6470,6 +6565,7 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
   init_smooth_interintra_est_rd(
       x, sf->inter_sf.skip_interintra_using_top_smooth_rd_lvl);
   bool last_mode_skipped = true;
+  int prev_ref_pair = -1;
   for (THR_MODES midx = mode_start; midx < loop_mode_end; ++midx) {
     // Get the actual prediction mode we are trying in this iteration
     const THR_MODES mode_enum = av1_default_mode_order[midx];
@@ -6501,12 +6597,27 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
     txfm_info->skip_txfm = 0;
     mbmi->skip_txfm = 0;
     init_mbmi(mbmi, this_mode, ref_frames, cm);
-    set_ref_ptrs(cm, xd, ref_frame, second_ref_frame);
-
-    // Select prediction reference frames.
-    for (i = 0; i < num_planes; i++) {
-      xd->plane[i].pre[0] = yv12_mb[ref_frame][i];
-      if (comp_pred) xd->plane[i].pre[1] = yv12_mb[second_ref_frame][i];
+    // Unscaled compound evaluation preserves xd->plane[].pre[0..1] and
+    // block_ref_scale_factors[0..1], so consecutive compound modes sharing the
+    // same unscaled ref pair can reuse them without re-running set_ref_ptrs().
+    if (!comp_pred) {
+      set_ref_ptrs(cm, xd, ref_frame, second_ref_frame);
+      for (i = 0; i < num_planes; i++) {
+        xd->plane[i].pre[0] = yv12_mb[ref_frame][i];
+      }
+      prev_ref_pair = -1;
+    } else {
+      const uint8_t cur_ref_mask =
+          (uint8_t)((1U << ref_frame) | (1U << second_ref_frame));
+      const int cur_ref_pair = ((int)ref_frame << 4) | (int)second_ref_frame;
+      if (cur_ref_pair != prev_ref_pair || (scaled_ref_mask & cur_ref_mask)) {
+        set_ref_ptrs(cm, xd, ref_frame, second_ref_frame);
+        for (i = 0; i < num_planes; i++) {
+          xd->plane[i].pre[0] = yv12_mb[ref_frame][i];
+          xd->plane[i].pre[1] = yv12_mb[second_ref_frame][i];
+        }
+        prev_ref_pair = (scaled_ref_mask & cur_ref_mask) ? -1 : cur_ref_pair;
+      }
     }
 
     mbmi->angle_delta[PLANE_TYPE_Y] = 0;
@@ -6547,7 +6658,7 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
         cpi, tile_data, x, bsize, &rd_stats, &rd_stats_y, &rd_stats_uv, &args,
         ref_best_rd, tmp_buf, &x->comp_rd_buffer, &best_est_rd, do_tx_search,
         inter_modes_info, &motion_mode_cand, skip_rd, &inter_cost_info_from_tpl,
-        &this_yrd);
+        &this_yrd, &obmc_state);
 #if CONFIG_COLLECT_COMPONENT_TIMING
     end_timing(cpi, handle_inter_mode_time);
 #endif
@@ -6617,7 +6728,7 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
     evaluate_motion_mode_for_winner_candidates(
         cpi, x, rd_cost, &args, tile_data, ctx, yv12_mb,
         &best_motion_mode_cands, do_tx_search, bsize, &best_est_rd,
-        &search_state, &best_inter_yrd);
+        &search_state, &best_inter_yrd, &obmc_state);
   }
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, evaluate_motion_mode_for_winner_candidates_time);
@@ -6940,9 +7051,10 @@ static inline void calc_target_weighted_pred_above(
     for (int row = 0; row < ctxt->overlap; ++row) {
       const uint8_t m0 = mask1d[row];
       const uint8_t m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
+      const int32_t m0_scaled = m0 << AOM_BLEND_A64_ROUND_BITS;
       for (int col = 0; col < op_mi_size * MI_SIZE; ++col) {
-        wsrc[col] = m1 * tmp[col];
-        mask[col] = m0;
+        wsrc[col] = (m1 * tmp[col]) << AOM_BLEND_A64_ROUND_BITS;
+        mask[col] = m0_scaled;
       }
       wsrc += bw;
       mask += bw;
@@ -6954,9 +7066,10 @@ static inline void calc_target_weighted_pred_above(
     for (int row = 0; row < ctxt->overlap; ++row) {
       const uint8_t m0 = mask1d[row];
       const uint8_t m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
+      const int32_t m0_scaled = m0 << AOM_BLEND_A64_ROUND_BITS;
       for (int col = 0; col < op_mi_size * MI_SIZE; ++col) {
-        wsrc[col] = m1 * tmp16[col];
-        mask[col] = m0;
+        wsrc[col] = (m1 * tmp16[col]) << AOM_BLEND_A64_ROUND_BITS;
+        mask[col] = m0_scaled;
       }
       wsrc += bw;
       mask += bw;
@@ -7053,7 +7166,7 @@ static inline void calc_target_weighted_pred_left(
 //  error(x, y) =
 //    wsrc(x, y) - mask(x, y) * P(x, y) / (AOM_BLEND_A64_MAX_ALPHA ** 2)
 //
-static inline void calc_target_weighted_pred(
+static AOM_NOINLINE void calc_target_weighted_pred(
     const AV1_COMMON *cm, const MACROBLOCK *x, const MACROBLOCKD *xd,
     const uint8_t *above, int above_stride, const uint8_t *left,
     int left_stride) {
@@ -7072,7 +7185,7 @@ static inline void calc_target_weighted_pred(
   assert(xd->plane[0].subsampling_y == 0);
 
   av1_zero_array(wsrc_buf, bw * bh);
-  for (int i = 0; i < bw * bh; ++i) mask_buf[i] = AOM_BLEND_A64_MAX_ALPHA;
+  for (int i = 0; i < bw * bh; ++i) mask_buf[i] = src_scale;
 
   // handle above row
   if (xd->up_available) {
@@ -7083,11 +7196,6 @@ static inline void calc_target_weighted_pred(
     foreach_overlappable_nb_above(cm, (MACROBLOCKD *)xd,
                                   max_neighbor_obmc[mi_size_wide_log2[bsize]],
                                   calc_target_weighted_pred_above, &ctxt);
-  }
-
-  for (int i = 0; i < bw * bh; ++i) {
-    wsrc_buf[i] *= AOM_BLEND_A64_MAX_ALPHA;
-    mask_buf[i] *= AOM_BLEND_A64_MAX_ALPHA;
   }
 
   // handle left column
