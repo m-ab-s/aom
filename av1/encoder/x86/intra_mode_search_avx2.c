@@ -370,7 +370,9 @@ void av1_lowbd_generate_hog_avx2(const uint8_t *src, int stride, int rows,
           const int temp = abs(dx) + abs(dy);
           total += (float)temp;
           if (dx == 0) {
-            const float half = (float)(temp / 2);
+            // dx + dy is always even, so temp = |dy| is even when dx == 0.
+            assert((temp & 1) == 0);
+            const float half = (float)(temp >> 1);
             hist[0] += half;
             hist[HOG_BINS - 1] += half;
           } else {
@@ -540,7 +542,9 @@ void av1_highbd_generate_hog_avx2(const uint8_t *src8, int stride, int rows,
           const int temp = abs(dx) + abs(dy);
           total += (float)temp;
           if (dx == 0) {
-            const float half = (float)(temp / 2);
+            // dx + dy is always even, so temp = |dy| is even when dx == 0.
+            assert((temp & 1) == 0);
+            const float half = (float)(temp >> 1);
             hist[0] += half;
             hist[HOG_BINS - 1] += half;
           } else {
