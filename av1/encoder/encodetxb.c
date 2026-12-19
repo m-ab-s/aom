@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "aom_ports/bitops.h"
 #include "aom_ports/mem.h"
 #include "av1/common/blockd.h"
 #include "av1/common/idct.h"
@@ -117,21 +118,27 @@ void av1_free_txb_buf(AV1_COMP *cpi) {
   coeff_buf_pool->entropy_ctx = NULL;
 }
 
-static AOM_FORCE_INLINE void write_golomb(aom_writer *w, od_ec_enc_state *s,
-                                          int level) {
-  int x = level + 1;
-  int i = x;
-  int length = 0;
-
-  while (i) {
-    i >>= 1;
-    ++length;
-  }
+// Kept out-of-line and passing od_ec_enc_state by value so st never escapes
+// via &st and stays in registers on the hot non-Golomb path of
+// av1_write_coeffs_txb().
+static AOM_NOINLINE od_ec_enc_state write_golomb(aom_writer *w,
+                                                 od_ec_enc_state st,
+                                                 int level) {
+  assert(level >= 0);
+#if OD_EC_HAS_FP_BITS
+  od_ec_enc_golomb_fp_state(&w->ec, &st, (unsigned int)level);
+#else   // !OD_EC_HAS_FP_BITS
+  const unsigned int x = (unsigned int)level + 1u;
+  const int length = get_msb(x) + 1;
   assert(length > 0);
 
-  for (i = 0; i < length - 1; ++i) aom_write_bit_state(w, s, 0);
+  for (int i = 0; i < length - 1; ++i) aom_write_bit_state(w, &st, 0);
 
-  for (i = length - 1; i >= 0; --i) aom_write_bit_state(w, s, (x >> i) & 0x01);
+  for (int i = length - 1; i >= 0; --i) {
+    aom_write_bit_state(w, &st, (x >> i) & 0x01);
+  }
+#endif  // OD_EC_HAS_FP_BITS
+  return st;
 }
 
 // Writes the base range symbols of a level above NUM_BASE_LEVELS.
@@ -463,11 +470,25 @@ void av1_write_coeffs_txb(const AV1_COMMON *const cm, MACROBLOCK *const x,
     int bit = (eob_extra & (1 << eob_shift)) ? 1 : 0;
     aom_write_symbol_state(
         w, &st, bit, ec_ctx->eob_extra_cdf[txs_ctx][plane_type][eob_ctx], 2);
+#if OD_EC_HAS_FP_BITS
+    while (eob_shift > 0 && (st.rng & 0xFFu) != 8u) {
+      --eob_shift;
+      aom_write_bit_state(w, &st, (eob_extra >> eob_shift) & 1);
+    }
+    if (eob_shift > 0) {
+      assert(eob_extra >= 0);
+      od_ec_enc_bits_fp_state(
+          &w->ec, &st,
+          (uint32_t)((unsigned int)eob_extra & ((1u << eob_shift) - 1u)),
+          eob_shift);
+    }
+#else   // !OD_EC_HAS_FP_BITS
     for (int i = 1; i < eob_offset_bits; i++) {
       eob_shift = eob_offset_bits - 1 - i;
       bit = (eob_extra & (1 << eob_shift)) ? 1 : 0;
       aom_write_bit_state(w, &st, bit);
     }
+#endif  // OD_EC_HAS_FP_BITS
   }
 
   const int bhl = get_txb_bhl(tx_size);
@@ -534,15 +555,53 @@ void av1_write_coeffs_txb(const AV1_COMMON *const cm, MACROBLOCK *const x,
     aom_write_symbol_state(w, &st, v < 0,
                            ec_ctx->dc_sign_cdf[plane_type][dc_sign_ctx], 2);
     if (UNLIKELY(level > COEFF_BASE_RANGE + NUM_BASE_LEVELS))
-      write_golomb(w, &st, level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
+      st = write_golomb(w, st, level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
   }
+#if OD_EC_HAS_FP_BITS
+  while (i >= 0 && (st.rng & 0xFFu) != 8u) {
+    const tran_low_t v = nz_coeffs[i--];
+    const tran_low_t level = abs(v);
+    aom_write_bit_state(w, &st, v < 0);
+    if (UNLIKELY(level > COEFF_BASE_RANGE + NUM_BASE_LEVELS)) {
+      st = write_golomb(w, st, level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
+      break;
+    }
+  }
+  if (i >= 0) {
+    assert((st.rng & 0xFFu) == 8u);
+    uint32_t bits = 0;
+    int nbits = 0;
+    for (; i >= 0; --i) {
+      const tran_low_t v = nz_coeffs[i];
+      const tran_low_t level = abs(v);
+      const uint32_t sign = (uint32_t)(v < 0);
+      bits = (bits << 1) | sign;
+      ++nbits;
+      if (UNLIKELY(level > COEFF_BASE_RANGE + NUM_BASE_LEVELS)) {
+        od_ec_enc_bits_fp_state(&w->ec, &st, bits, nbits);
+        bits = 0;
+        nbits = 0;
+        st =
+            write_golomb(w, st, level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
+      } else if (UNLIKELY(nbits == 32)) {
+        od_ec_enc_bits_fp_state(&w->ec, &st, bits, 32);
+        bits = 0;
+        nbits = 0;
+      }
+    }
+    if (nbits > 0) {
+      od_ec_enc_bits_fp_state(&w->ec, &st, bits, nbits);
+    }
+  }
+#else   // !OD_EC_HAS_FP_BITS
   for (; i >= 0; --i) {
     const tran_low_t v = nz_coeffs[i];
     const tran_low_t level = abs(v);
     aom_write_bit_state(w, &st, v < 0);
     if (UNLIKELY(level > COEFF_BASE_RANGE + NUM_BASE_LEVELS))
-      write_golomb(w, &st, level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
+      st = write_golomb(w, st, level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
   }
+#endif  // OD_EC_HAS_FP_BITS
   od_ec_enc_set_state(&w->ec, &st);
 }
 

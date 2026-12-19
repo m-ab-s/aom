@@ -11,7 +11,12 @@
 
 #ifndef AOM_AOM_DSP_ENTENC_H_
 #define AOM_AOM_DSP_ENTENC_H_
+#include <assert.h>
+#include <limits.h>
 #include <stddef.h>
+
+#include "config/aom_config.h"
+
 #include "aom_dsp/entcode.h"
 
 #ifdef __cplusplus
@@ -95,12 +100,13 @@ OD_WARN_UNUSED_RESULT uint32_t od_ec_enc_tell_frac(const od_ec_enc *enc)
 
 // buf is the frame bitbuffer, offs is where carry to be added
 static inline void propagate_carry_bwd(unsigned char *buf, uint32_t offs) {
-  uint16_t sum, carry = 1;
-  do {
-    sum = (uint16_t)buf[offs] + 1;
-    buf[offs--] = (unsigned char)sum;
-    carry = sum >> 8;
-  } while (carry);
+  for (;;) {
+    const uint16_t sum = (uint16_t)buf[offs] + 1;
+    buf[offs] = (unsigned char)sum;
+    if (!(sum >> 8)) break;
+    assert(offs > 0);
+    --offs;
+  }
 }
 
 OD_WARN_UNUSED_RESULT od_ec_enc_window od_ec_enc_flush(od_ec_enc *enc,
@@ -172,6 +178,72 @@ static AOM_FORCE_INLINE void od_ec_encode_bool_q15_state(od_ec_enc *enc,
   enc->nb_symbols++;
 #endif
 }
+
+#if !CONFIG_BITSTREAM_DEBUG && !OD_MEASURE_EC_OVERHEAD && EC_MIN_PROB == 4 && \
+    EC_PROB_SHIFT == 6 && CDF_PROB_BITS == 15
+#define OD_EC_HAS_FP_BITS 1
+#else
+#define OD_EC_HAS_FP_BITS 0
+#endif
+
+#if OD_EC_HAS_FP_BITS
+
+static_assert(sizeof(od_ec_enc_window) * CHAR_BIT == 64,
+              "od_ec_enc_window must be 64 bits");
+
+OD_WARN_UNUSED_RESULT od_ec_enc_window
+od_ec_enc_bits_fp_flush(od_ec_enc *enc, od_ec_enc_window low, unsigned rng,
+                        int cnt, uint32_t bits, int k) OD_ARG_NONNULL(1);
+
+/*Encodes k equi-probable bits (MSB-first in bits[k - 1 : 0], 1 <= k <= 32)
+  when the range coder is on the 50/50 fixed point (st->rng & 0xFF) == 8.
+  On this fixed point, v == rng - v == rng >> 1 for every 50/50 bit, so rng
+  is invariant and all k bits collapse into one shift and multiply-add.*/
+static AOM_FORCE_INLINE void od_ec_enc_bits_fp_state(od_ec_enc *enc,
+                                                     od_ec_enc_state *st,
+                                                     uint32_t bits, int k) {
+  assert((st->rng & 0xFFu) == 8u && st->rng >= 32768u && st->rng <= 65535u);
+  assert(st->cnt >= -9 && st->cnt < 40 && k >= 1 && k <= 32);
+  assert((uint64_t)bits < ((uint64_t)1 << k));
+  const int nc = st->cnt + k;
+  if (nc >= 40) {
+    st->low = od_ec_enc_bits_fp_flush(enc, st->low, st->rng, st->cnt, bits, k);
+    st->cnt = nc - 48;
+  } else {
+    st->low = (st->low << k) + (od_ec_enc_window)st->rng * bits;
+    st->cnt = nc;
+  }
+}
+
+/*Encodes a non-negative integer level using exponential-Golomb coding,
+  reaching and exploiting the (st->rng & 0xFF) == 8 fixed point.*/
+static inline void od_ec_enc_golomb_fp_state(od_ec_enc *enc,
+                                             od_ec_enc_state *st,
+                                             unsigned int level) {
+  assert(level < UINT_MAX);
+  const unsigned int x = level + 1u;
+  const int length = get_msb(x) + 1;
+  assert(length > 0 && length <= 32);
+  if ((st->rng & 0xFFu) == 8u) {
+    if (LIKELY(length <= 16)) {
+      od_ec_enc_bits_fp_state(enc, st, (uint32_t)x, 2 * length - 1);
+    } else {
+      od_ec_enc_bits_fp_state(enc, st, 0u, length - 1);
+      od_ec_enc_bits_fp_state(enc, st, (uint32_t)x, length);
+    }
+    return;
+  }
+  for (int i = 0; i < length - 1; ++i) {
+    od_ec_encode_bool_q15_state(enc, st, 0, 16384);
+  }
+  od_ec_encode_bool_q15_state(enc, st, 1, 16384);
+  assert((st->rng & 0xFFu) == 8u);
+  if (length > 1) {
+    const int tail = length - 1;
+    od_ec_enc_bits_fp_state(enc, st, (uint32_t)(x & ((1u << tail) - 1u)), tail);
+  }
+}
+#endif  // OD_EC_HAS_FP_BITS
 
 /*Encodes a symbol given a cumulative distribution function (CDF) table in Q15,
    like od_ec_encode_cdf_q15().

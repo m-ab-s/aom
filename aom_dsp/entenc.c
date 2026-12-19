@@ -107,9 +107,9 @@ static AOM_NOINLINE od_ec_enc_window od_ec_enc_flush_grow(od_ec_enc *enc,
 }
 
 /*Writes the bytes of low that are ready to the output buffer.
-  od_ec_enc_normalize_state() and od_ec_enc_normalize_flush() call this when
-   s, the number of bits of data in low after the normalization shift, reaches
-   40.
+  od_ec_enc_normalize_state(), od_ec_enc_normalize_flush(), and
+   od_ec_enc_bits_fp_flush() call this when s, the number of bits of data in
+   low after the normalization shift, reaches 40.
   We flush every time "low" cannot safely and efficiently accommodate any
    more data. Overall, c must not exceed 63 at the time of byte flush out. To
    facilitate this, "s" cannot exceed 56-bits because we have to keep 1 byte
@@ -154,6 +154,34 @@ static AOM_NOINLINE void od_ec_enc_normalize_flush(od_ec_enc *enc,
   enc->cnt = (int16_t)((s & 7) - 8);
 }
 #endif  // !OD_MEASURE_EC_OVERHEAD
+
+#if OD_EC_HAS_FP_BITS
+/*Flushes ready bytes for od_ec_enc_bits_fp_state() when cnt + k reaches 40.
+  Splits the k fixed-point bits into (k1 - 1) pre-flush bits, the bit b_fl that
+  triggers od_ec_enc_flush(..., c=39, s=40), and the remaining k2 post-flush
+  bits. Kept out of line so the common non-flushing path stays small.*/
+AOM_NOINLINE od_ec_enc_window od_ec_enc_bits_fp_flush(od_ec_enc *enc,
+                                                      od_ec_enc_window low,
+                                                      unsigned rng, int cnt,
+                                                      uint32_t bits, int k) {
+  assert((rng & 0xFFu) == 8u && rng >= 32768u && rng <= 65535u);
+  assert(cnt >= -9 && cnt < 40 && k >= 1 && k <= 32 && cnt + k >= 40);
+  assert((uint64_t)bits < ((uint64_t)1 << k));
+  if (UNLIKELY(enc->error)) return 0;
+  const int k1 = 40 - cnt;
+  const int k2 = k - k1;
+  const uint64_t pre = (uint64_t)bits >> (k2 + 1);
+  const int b_fl = (int)((bits >> k2) & 1u);
+  const od_ec_enc_window l_pre =
+      (low << (k1 - 1)) + (od_ec_enc_window)rng * pre;
+  const unsigned rh = rng >> 1;
+  const od_ec_enc_window l_fl =
+      od_ec_enc_flush(enc, b_fl ? (l_pre + rh) : l_pre, 39, 40) << 1;
+  if (UNLIKELY(enc->error)) return 0;
+  const uint32_t rem = bits & (uint32_t)(((uint64_t)1 << k2) - 1u);
+  return (l_fl << k2) + (od_ec_enc_window)rng * rem;
+}
+#endif  // OD_EC_HAS_FP_BITS
 
 /*Initializes the encoder.
   size: The initial size of the buffer, in bytes.*/
