@@ -12,6 +12,7 @@
 #include "av1/encoder/encodetxb.h"
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "aom_ports/mem.h"
@@ -316,6 +317,39 @@ static inline int is_fast_eob2(int eob, TX_CLASS tx_class, tran_low_t dc) {
 #endif
 }
 
+// Packs nonzero eob==1 DC values in [-16, 15] into bits 11..15 of uint16_t
+// cb_coef_buff->eobs[plane] (valid eob <= 1024 only uses bits 0..10).
+// XOR with 16 maps [-16..-1, 1..15] to nonzero 5-bit codes [1..31] so any
+// packed entry has raw_eob > kPackedEobMask.
+enum {
+  kPackedEobMask = 0x7ff,
+  kPackedEob1DcShift = 11,
+  kPackedEob1DcBits = 5,
+};
+static_assert(kPackedEobMask == (1 << kPackedEob1DcShift) - 1,
+              "kPackedEobMask must match kPackedEob1DcShift");
+static_assert(1024 <= kPackedEobMask,
+              "Max coded AV1 eob (1024) must fit in kPackedEobMask");
+static_assert(kPackedEob1DcShift + kPackedEob1DcBits <= 16,
+              "Packed eob==1 DC field must fit in uint16_t");
+
+static inline bool can_pack_eob1_dc(tran_low_t dc) {
+  return (unsigned int)(dc + 16) < 32;
+}
+
+static inline uint16_t pack_eob1_dc(tran_low_t dc) {
+  assert(dc != 0 && can_pack_eob1_dc(dc));
+  const uint32_t code = (uint32_t)(dc + 16) ^ 16u;
+  return (uint16_t)((code << kPackedEob1DcShift) | 1u);
+}
+
+static inline tran_low_t unpack_eob1_dc(uint16_t raw_eob) {
+  assert(raw_eob > kPackedEobMask);
+  assert((raw_eob & kPackedEobMask) == 1);
+  const uint32_t code = (uint32_t)raw_eob >> kPackedEob1DcShift;
+  return (tran_low_t)((int32_t)(code ^ 16u) - 16);
+}
+
 void av1_write_coeffs_txb(const AV1_COMMON *const cm, MACROBLOCK *const x,
                           aom_writer *w, int blk_row, int blk_col, int plane,
                           int block, TX_SIZE tx_size) {
@@ -325,13 +359,17 @@ void av1_write_coeffs_txb(const AV1_COMMON *const cm, MACROBLOCK *const x,
   const int txb_offset = x->mbmi_ext_frame->cb_offset[plane_type] /
                          (TX_SIZE_W_MIN * TX_SIZE_H_MIN);
   const uint16_t *eob_txb = cb_coef_buff->eobs[plane] + txb_offset;
-  const uint16_t eob = eob_txb[block];
+  const uint16_t raw_eob = eob_txb[block];
   const uint8_t *entropy_ctx = cb_coef_buff->entropy_ctx[plane] + txb_offset;
   const int txb_skip_ctx = entropy_ctx[block] & TXB_SKIP_CTX_MASK;
   const TX_SIZE txs_ctx = get_txsize_entropy_ctx(tx_size);
   FRAME_CONTEXT *ec_ctx = xd->tile_ctx;
-  aom_write_symbol(w, eob == 0, ec_ctx->txb_skip_cdf[txs_ctx][txb_skip_ctx], 2);
-  if (eob == 0) return;
+  aom_write_symbol(w, raw_eob == 0, ec_ctx->txb_skip_cdf[txs_ctx][txb_skip_ctx],
+                   2);
+  if (raw_eob == 0) return;
+
+  const uint16_t eob = raw_eob & kPackedEobMask;
+  assert(eob > 0);
 
   const TX_TYPE tx_type =
       av1_get_tx_type(xd, plane_type, blk_row, blk_col, tx_size,
@@ -359,9 +397,14 @@ void av1_write_coeffs_txb(const AV1_COMMON *const cm, MACROBLOCK *const x,
   DECLARE_ALIGNED(16, int8_t, coeff_contexts[MAX_TX_SQUARE]);
   tran_low_t last_coeff;
   if (eob == 1) {
-    advance_tc_pos(cm, x, plane, 1);
     coeff_contexts[0] = 0;
-    last_coeff = tcoeff[0];
+    if (raw_eob > kPackedEobMask) {
+      last_coeff = unpack_eob1_dc(raw_eob);
+    } else {
+      advance_tc_pos(cm, x, plane, 1);
+      last_coeff = tcoeff[0];
+    }
+    assert(last_coeff != 0);
   } else if (is_fast_eob2(eob, tx_class, tcoeff[0])) {
     advance_tc_pos(cm, x, plane, 2);
     coeff_contexts[0] = 0;
@@ -483,7 +526,7 @@ void av1_write_coeffs_txb(const AV1_COMMON *const cm, MACROBLOCK *const x,
   // Code all signs in the transform block, starting with the sign of DC (if
   // applicable). nz_coeffs holds them in the reverse order.
   int i = num_nz - 1;
-  if (tcoeff[scan[0]] != 0) {
+  if (eob == 1 || tcoeff[0] != 0) {
     const tran_low_t v = nz_coeffs[i--];
     const tran_low_t level = abs(v);
     const int dc_sign_ctx =
@@ -807,9 +850,10 @@ static void update_and_record_txb_context_output(
   uint16_t *eob_txb = cb_coef_buff->eobs[plane] + txb_offset;
   uint8_t *const entropy_ctx = cb_coef_buff->entropy_ctx[plane] + txb_offset;
   entropy_ctx[block] = txb_ctx.txb_skip_ctx;
-  eob_txb[block] = eob;
+  assert(eob >= 0 && eob <= kPackedEobMask);
 
   if (eob == 0) {
+    eob_txb[block] = 0;
     av1_set_entropy_contexts(xd, pd, plane, plane_bsize, tx_size, 0, blk_col,
                              blk_row);
     return;
@@ -839,10 +883,15 @@ static void update_and_record_txb_context_output(
 
   uint8_t cul_level;
   if (eob == 1) {
-    tran_low_t *const tcoeff = advance_tc_pos(cm, x, plane, 1);
     const tran_low_t v = qcoeff[0];
     assert(v != 0);
-    tcoeff[0] = v;
+    if (can_pack_eob1_dc(v)) {
+      eob_txb[block] = pack_eob1_dc(v);
+    } else {
+      eob_txb[block] = 1;
+      tran_low_t *const tcoeff = advance_tc_pos(cm, x, plane, 1);
+      tcoeff[0] = v;
+    }
     const tran_low_t level = abs(v);
     if (allow_update_cdf) {
       update_cdf(ec_ctx->coeff_base_eob_cdf[txsize_ctx][plane_type][0],
@@ -888,6 +937,7 @@ static void update_and_record_txb_context_output(
     cul_level = (uint8_t)(AOMMIN(level, COEFF_CONTEXT_MASK) |
                           ((2 - dc_sign) << COEFF_CONTEXT_BITS));
   } else {
+    eob_txb[block] = eob;
     const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type);
     assert(seg_eob == av1_get_max_eob(tx_size));
     const int fast_eob2 = is_fast_eob2(eob, tx_class, qcoeff[0]);
@@ -937,9 +987,10 @@ static void record_txb_context_output(int plane, int block, int blk_row,
   uint16_t *eob_txb = cb_coef_buff->eobs[plane] + txb_offset;
   uint8_t *const entropy_ctx = cb_coef_buff->entropy_ctx[plane] + txb_offset;
   entropy_ctx[block] = txb_ctx.txb_skip_ctx;
-  eob_txb[block] = eob;
+  assert(eob >= 0 && eob <= kPackedEobMask);
 
   if (eob == 0) {
+    eob_txb[block] = 0;
     av1_set_entropy_contexts(xd, pd, plane, plane_bsize, tx_size, 0, blk_col,
                              blk_row);
     return;
@@ -957,15 +1008,24 @@ static void record_txb_context_output(int plane, int block, int blk_row,
   const int16_t *const scan = scan_order->scan;
   if (eob == 1) {
     assert(scan[0] == 0);
-    tcoeff = advance_tc_pos(cm, x, plane, 1);
-    tcoeff[0] = qcoeff[0];
+    const tran_low_t dc = qcoeff[0];
+    assert(dc != 0);
+    if (can_pack_eob1_dc(dc)) {
+      eob_txb[block] = pack_eob1_dc(dc);
+    } else {
+      eob_txb[block] = 1;
+      tcoeff = advance_tc_pos(cm, x, plane, 1);
+      tcoeff[0] = dc;
+    }
   } else if (is_fast_eob2(eob, tx_class, qcoeff[0])) {
     assert(scan[0] == 0);
+    eob_txb[block] = eob;
     tcoeff = advance_tc_pos(cm, x, plane, 2);
     tcoeff[0] = qcoeff[0];
     tcoeff[1] = qcoeff[scan[1]];
   } else {
     assert(seg_eob == av1_get_max_eob(tx_size));
+    eob_txb[block] = eob;
     tcoeff = advance_tc_pos(cm, x, plane, seg_eob);
     memcpy(tcoeff, qcoeff, sizeof(*tcoeff) * seg_eob);
   }

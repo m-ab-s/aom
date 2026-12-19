@@ -207,9 +207,16 @@ typedef struct {
 /*! \brief Stores the transforms coefficients for the whole superblock.
  */
 typedef struct {
-  //! The transformed coefficients.
+  //! The transformed coefficients (omitted for packed eob == 1 DC entries).
   tran_low_t *tcoeff[MAX_MB_PLANE];
-  //! Where the transformed coefficients end.
+  /*! \brief Where the transformed coefficients end.
+   *
+   * Each element is used as a bit field.
+   * - Bits 0~10: eob (valid eob <= 1024).
+   * - Bits 11~15: if nonzero, eob is 1 and the quantized DC coefficient dc
+   *   (nonzero, in [-16, 15]) is stored here as ((dc + 16) ^ 16) instead of in
+   *   tcoeff[].
+   */
   uint16_t *eobs[MAX_MB_PLANE];
   /*! \brief Transform block entropy contexts.
    *
