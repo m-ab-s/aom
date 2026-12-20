@@ -756,8 +756,7 @@ static int denoise_and_encode(AV1_COMP *const cpi, uint8_t *const dest,
       // TODO(angiebird): Move the noise level check to av1_tf_info_filtering.
       // Decide whether it is allowed to perform key frame filtering
       int allow_kf_filtering = oxcf->kf_cfg.enable_keyframe_filtering &&
-                               !frame_params->show_existing_frame &&
-                               !is_lossless_requested(&oxcf->rc_cfg);
+                               !frame_params->show_existing_frame;
       if (allow_kf_filtering) {
         double y_noise_level = 0.0;
         av1_estimate_noise_level(

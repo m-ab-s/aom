@@ -1683,13 +1683,14 @@ void av1_temporal_filter(AV1_COMP *cpi, const int filter_frame_lookahead_idx,
 }
 
 int av1_is_temporal_filter_on(const AV1EncoderConfig *oxcf) {
-  return oxcf->algo_cfg.arnr_max_frames > 0 && oxcf->gf_cfg.lag_in_frames > 1;
+  return oxcf->algo_cfg.arnr_max_frames > 0 && oxcf->gf_cfg.lag_in_frames > 1 &&
+         !is_lossless_requested(&oxcf->rc_cfg);
 }
 
 bool av1_tf_info_alloc(TEMPORAL_FILTER_INFO *tf_info, const AV1_COMP *cpi) {
   const AV1EncoderConfig *oxcf = &cpi->oxcf;
-  tf_info->is_temporal_filter_on = av1_is_temporal_filter_on(oxcf);
-  if (tf_info->is_temporal_filter_on == 0) return true;
+  tf_info->is_temporal_filter_on = 0;
+  if (!av1_is_temporal_filter_on(oxcf)) return true;
 
   const AV1_COMMON *cm = &cpi->common;
   const SequenceHeader *const seq_params = cm->seq_params;
@@ -1703,15 +1704,16 @@ bool av1_tf_info_alloc(TEMPORAL_FILTER_INFO *tf_info, const AV1_COMP *cpi) {
       return false;
     }
   }
+  tf_info->is_temporal_filter_on = 1;
   return true;
 }
 
 void av1_tf_info_free(TEMPORAL_FILTER_INFO *tf_info) {
-  if (tf_info->is_temporal_filter_on == 0) return;
   for (int i = 0; i < TF_INFO_BUF_COUNT; ++i) {
     aom_free_frame_buffer(&tf_info->tf_buf[i]);
   }
   aom_free_frame_buffer(&tf_info->tf_buf_second_arf);
+  tf_info->is_temporal_filter_on = 0;
 }
 
 void av1_tf_info_reset(TEMPORAL_FILTER_INFO *tf_info) {
@@ -1722,7 +1724,16 @@ void av1_tf_info_reset(TEMPORAL_FILTER_INFO *tf_info) {
 
 void av1_tf_info_filtering(TEMPORAL_FILTER_INFO *tf_info, AV1_COMP *cpi,
                            const GF_GROUP *gf_group) {
-  if (tf_info->is_temporal_filter_on == 0) return;
+  // Check av1_is_temporal_filter_on() first because lossless / arnr_max_frames
+  // can change after av1_tf_info_alloc(). Lazily allocate tf_buf[] if temporal
+  // filtering was enabled after initial setup.
+  if (!av1_is_temporal_filter_on(&cpi->oxcf)) return;
+  if (!tf_info->is_temporal_filter_on) {
+    if (!av1_tf_info_alloc(tf_info, cpi)) {
+      aom_internal_error(cpi->common.error, AOM_CODEC_MEM_ERROR,
+                         "Failed to allocate temporal filter buffers");
+    }
+  }
   const AV1_COMMON *const cm = &cpi->common;
   for (int gf_index = 0; gf_index < gf_group->size; ++gf_index) {
     int update_type = gf_group->update_type[gf_index];

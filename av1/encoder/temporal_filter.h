@@ -163,9 +163,8 @@ typedef struct {
  */
 typedef struct TEMPORAL_FILTER_INFO {
   /*!
-   * A flag indicate whether temporal filter shoud be applied.
-   * This flag will stored the result of
-   * av1_is_temporal_filter_on()
+   * Indicates whether tf_buf[] has been allocated for temporal filtering.
+   * Initialized in av1_tf_info_alloc() based on av1_is_temporal_filter_on().
    */
   int is_temporal_filter_on;
   /*!
