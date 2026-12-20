@@ -487,86 +487,36 @@ static vuint32m1_t compute_horiz_directions_rvv(
   return costs_0;
 }
 
+// Loads 8 pixels into elements 0 to 7. All other elements are 0, as the callers
+// slide more than 8 elements.
+static inline vint16m1_t load_line_s16_rvv(const uint16_t *img, int coeff_shift,
+                                           vint16m1_t vec_zero, size_t vl) {
+  const vuint16m1_t s =
+      __riscv_vsrl_vx_u16m1(__riscv_vle16_v_u16m1(img, vl), coeff_shift, vl);
+  return __riscv_vsub_vx_i16m1_tu(
+      vec_zero, __riscv_vreinterpret_v_u16m1_i16m1(s), 128, vl);
+}
+
 int cdef_find_dir_rvv(const uint16_t *img, int stride, int32_t *var,
                       int coeff_shift) {
-  size_t vl = 8;
-  size_t vlmax = __riscv_vsetvlmax_e16m1();
-  vuint16m1_t s;
-  vint16m1_t lines_0, lines_1, lines_2, lines_3;
-  vint16m1_t lines_4, lines_5, lines_6, lines_7;
-  vuint16m1_t vec_zero_u16m1 =
-      __riscv_vmv_v_x_u16m1(0, __riscv_vsetvl_e16m1(16));
-
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_0 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_0 = __riscv_vsub_vx_i16m1(lines_0, 128, vl);
-
-  img += stride;
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_1 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_1 = __riscv_vsub_vx_i16m1(lines_1, 128, vl);
-
-  img += stride;
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_2 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_2 = __riscv_vsub_vx_i16m1(lines_2, 128, vl);
-
-  img += stride;
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_3 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_3 = __riscv_vsub_vx_i16m1(lines_3, 128, vl);
-
-  img += stride;
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_4 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_4 = __riscv_vsub_vx_i16m1(lines_4, 128, vl);
-
-  img += stride;
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_5 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_5 = __riscv_vsub_vx_i16m1(lines_5, 128, vl);
-
-  img += stride;
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_6 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_6 = __riscv_vsub_vx_i16m1(lines_6, 128, vl);
-
-  img += stride;
-  if (vlmax == 8)
-    s = __riscv_vle16_v_u16m1(img, vl);
-  else
-    s = __riscv_vle16_v_u16m1_tu(vec_zero_u16m1, img, vl);
-  lines_7 = __riscv_vreinterpret_v_u16m1_i16m1(
-      __riscv_vsrl_vx_u16m1(s, coeff_shift, vl));
-  lines_7 = __riscv_vsub_vx_i16m1(lines_7, 128, vl);
+  const size_t vl = 8;
+  const vint16m1_t vec_zero =
+      __riscv_vmv_v_x_i16m1(0, __riscv_vsetvlmax_e16m1());
+  const vint16m1_t lines_0 = load_line_s16_rvv(img, coeff_shift, vec_zero, vl);
+  const vint16m1_t lines_1 =
+      load_line_s16_rvv(img + stride, coeff_shift, vec_zero, vl);
+  const vint16m1_t lines_2 =
+      load_line_s16_rvv(img + 2 * stride, coeff_shift, vec_zero, vl);
+  const vint16m1_t lines_3 =
+      load_line_s16_rvv(img + 3 * stride, coeff_shift, vec_zero, vl);
+  const vint16m1_t lines_4 =
+      load_line_s16_rvv(img + 4 * stride, coeff_shift, vec_zero, vl);
+  const vint16m1_t lines_5 =
+      load_line_s16_rvv(img + 5 * stride, coeff_shift, vec_zero, vl);
+  const vint16m1_t lines_6 =
+      load_line_s16_rvv(img + 6 * stride, coeff_shift, vec_zero, vl);
+  const vint16m1_t lines_7 =
+      load_line_s16_rvv(img + 7 * stride, coeff_shift, vec_zero, vl);
 
   // Compute "mostly vertical" directions.
   uint32_t cost[8];
