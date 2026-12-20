@@ -1841,8 +1841,9 @@ static void av1_search_intrabc_nonrd(AV1_COMP *cpi, MACROBLOCK *x,
       this_rdc->rate += x->mode_costs.intrabc_cost[1];
       this_rdc->dist = 0;
       int skippable;
+      // The palette search may leave a rectangular transform size.
       av1_block_yrd(x, this_rdc, &skippable, bsize,
-                    AOMMIN(mi->tx_size, TX_16X16));
+                    AOMMIN(txsize_sqr_map[mi->tx_size], TX_16X16));
       if (num_planes > 1) {
         RD_STATS rdc_uv;
         av1_invalid_rd_stats(&rdc_uv);

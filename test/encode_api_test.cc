@@ -8342,6 +8342,50 @@ void ConfigSetKeyFrameDistanceFromZeroTest(unsigned int usage, int speed,
   }
 }
 
+// The frame height leaves a row of 16x8 blocks at the bottom edge, where
+// palette picks a 16x8 transform and IntraBC finds copies.
+TEST(EncodeAPI, IntraBCRectBlockAtFrameEdgeRealtime) {
+  constexpr int kWidth = 320;
+  constexpr int kHeight = 72;
+  aom_codec_iface_t *iface = aom_codec_av1_cx();
+  aom_codec_enc_cfg_t cfg;
+  ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_REALTIME),
+            AOM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_lag_in_frames = 0;
+  cfg.rc_end_usage = AOM_Q;
+
+  aom_codec_ctx_t enc;
+  ASSERT_EQ(aom_codec_enc_init(&enc, iface, &cfg, 0), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CPUUSED, 10), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AOME_SET_CQ_LEVEL, 40), AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN),
+            AOM_CODEC_OK);
+  ASSERT_EQ(aom_codec_control(&enc, AV1E_SET_ENABLE_INTRABC, 1), AOM_CODEC_OK);
+
+  aom_image_t *img =
+      aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1);
+  ASSERT_NE(img, nullptr);
+  for (int y = 0; y < kHeight; ++y) {
+    uint8_t *row = img->planes[0] + y * img->stride[0];
+    for (int x = 0; x < kWidth; ++x) {
+      // A checkerboard under a ramp that repeats every 16 columns.
+      row[x] = (((x ^ y) & 1) ? 80 : 176) + (x % 16) / 2 - 4;
+    }
+  }
+  for (int plane = 1; plane < 3; ++plane) {
+    for (int y = 0; y < kHeight / 2; ++y) {
+      memset(img->planes[plane] + y * img->stride[plane], 128, kWidth / 2);
+    }
+  }
+
+  ASSERT_EQ(aom_codec_encode(&enc, img, 0, 1, 0), AOM_CODEC_OK);
+
+  aom_img_free(img);
+  ASSERT_EQ(aom_codec_destroy(&enc), AOM_CODEC_OK);
+}
+
 TEST(EncodeAPI, ConfigSetKeyFrameDistanceFromZeroRealtime) {
   for (const int speed : { 7, 10 }) {
     SCOPED_TRACE(speed);
