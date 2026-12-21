@@ -853,6 +853,7 @@ static inline void stats_left_win7_neon(const int16x8_t src[2],
 static inline void step3_win7_neon(const int16_t *d, const int32_t d_stride,
                                    const int32_t width, const int32_t height,
                                    int16x8_t *ds, int32x4_t *deltas) {
+  assert(width > 0 && height > 0);
   int32_t y = height;
   do {
     ds[12] = vld1q_s16(d);

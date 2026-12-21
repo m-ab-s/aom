@@ -10,6 +10,7 @@
  */
 
 #include <cinttypes>
+#include <cstdint>
 #include <cstring>
 #include <tuple>
 #include <utility>
@@ -368,9 +369,9 @@ void WienerTest::RunWienerTest_ExtremeValues(const int32_t wiener_win) {
 
 void WienerTest::RunWienerTest_BoundaryValues(const int32_t wiener_win) {
   static constexpr int kCases[][2] = {
-    { 1, 1 },     { 1, 3 },     { 15, 2 },    { 16, 4 },
-    { 17, 5 },    { 121, 33 },  { 122, 17 },  { 128, 16 },
-    { 255, 257 }, { 256, 256 }, { 257, 260 },
+    { 1, 1 },    { 1, 3 },     { 15, 2 },    { 16, 4 },
+    { 17, 1 },   { 17, 5 },    { 121, 33 },  { 122, 17 },
+    { 128, 16 }, { 255, 257 }, { 256, 256 }, { 257, 260 },
   };
   const int32_t wiener_halfwin = wiener_win >> 1;
   const int32_t wiener_win2 = wiener_win * wiener_win;
@@ -378,6 +379,7 @@ void WienerTest::RunWienerTest_BoundaryValues(const int32_t wiener_win) {
   DECLARE_ALIGNED(32, int64_t, H_ref[WIENER_WIN2 * WIENER_WIN2]);
   DECLARE_ALIGNED(32, int64_t, M_test[WIENER_WIN2]);
   DECLARE_ALIGNED(32, int64_t, H_test[WIENER_WIN2 * WIENER_WIN2]);
+  constexpr int64_t kCanary = INT64_C(0x5A5A5A5A5A5A5A5A);
   for (int i = 0; i < MAX_DATA_BLOCK * MAX_DATA_BLOCK; ++i) {
     dgd_buf[i] = rng_.Rand8();
     src_buf[i] = rng_.Rand8();
@@ -388,6 +390,8 @@ void WienerTest::RunWienerTest_BoundaryValues(const int32_t wiener_win) {
   const int src_stride = MAX_DATA_BLOCK;
   const int h_start = 16;
   const int v_start = 16;
+  constexpr size_t kBufSize =
+      sizeof(*buf) * 6 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
   int16_t *dgd_avg = buf;
   int16_t *src_avg =
       buf + (3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX);
@@ -402,6 +406,9 @@ void WienerTest::RunWienerTest_BoundaryValues(const int32_t wiener_win) {
       av1_compute_stats_c(wiener_win, dgd, src, dgd_avg, src_avg, h_start,
                           h_end, v_start, v_end, dgd_stride, src_stride, M_ref,
                           H_ref, use_downsampled_stats);
+      // Poison scratch so zero-init cannot mask reads past populated rows
+      // (height + 2 * wiener_halfwin) on height == 1 cases.
+      memset(buf, 0x33, kBufSize);
       target_func_(wiener_win, dgd, src, dgd_avg, src_avg, h_start, h_end,
                    v_start, v_end, dgd_stride, src_stride, M_test, H_test,
                    use_downsampled_stats);
@@ -410,10 +417,21 @@ void WienerTest::RunWienerTest_BoundaryValues(const int32_t wiener_win) {
             << "win=" << wiener_win << " w=" << dims[0] << " h=" << dims[1]
             << " ds=" << use_downsampled_stats << " M[" << i << "]";
       }
+      for (int i = wiener_win2; i < WIENER_WIN2; ++i) {
+        ASSERT_EQ(M_test[i], kCanary)
+            << "win=" << wiener_win << " w=" << dims[0] << " h=" << dims[1]
+            << " ds=" << use_downsampled_stats << " M overrun[" << i << "]";
+      }
       for (int i = 0; i < wiener_win2 * wiener_win2; ++i) {
         ASSERT_EQ(H_ref[i], H_test[i])
             << "win=" << wiener_win << " w=" << dims[0] << " h=" << dims[1]
             << " ds=" << use_downsampled_stats << " H[" << i << "]";
+      }
+      for (int i = wiener_win2 * wiener_win2; i < WIENER_WIN2 * WIENER_WIN2;
+           ++i) {
+        ASSERT_EQ(H_test[i], kCanary)
+            << "win=" << wiener_win << " w=" << dims[0] << " h=" << dims[1]
+            << " ds=" << use_downsampled_stats << " H overrun[" << i << "]";
       }
     }
   }
@@ -475,8 +493,7 @@ TEST(NEON_DOTPROD_WienerTest, BoundaryValues) {
   DECLARE_ALIGNED(32, int64_t, H_ref[WIENER_WIN2 * WIENER_WIN2]);
   DECLARE_ALIGNED(32, int64_t, M_test[WIENER_WIN2]);
   DECLARE_ALIGNED(32, int64_t, H_test[WIENER_WIN2 * WIENER_WIN2]);
-  int64_t kCanary;
-  std::memset(&kCanary, 0x5A, sizeof(kCanary));
+  constexpr int64_t kCanary = INT64_C(0x5A5A5A5A5A5A5A5A);
 
   for (const auto &sz : kSizes) {
     const int width = sz[0];
@@ -941,8 +958,7 @@ void WienerTestHighbd::RunWienerTest_BoundaryValues(const int32_t wiener_win,
   DECLARE_ALIGNED(32, int64_t, H_ref[WIENER_WIN2 * WIENER_WIN2]);
   DECLARE_ALIGNED(32, int64_t, M_test[WIENER_WIN2]);
   DECLARE_ALIGNED(32, int64_t, H_test[WIENER_WIN2 * WIENER_WIN2]);
-  int64_t kCanary;
-  memset(&kCanary, 0x5A, sizeof(kCanary));
+  constexpr int64_t kCanary = INT64_C(0x5A5A5A5A5A5A5A5A);
   for (int i = 0; i < MAX_DATA_BLOCK * MAX_DATA_BLOCK; ++i) {
     dgd_buf[i] = rng_.Rand16() % (1 << bit_depth);
     src_buf[i] = rng_.Rand16() % (1 << bit_depth);
@@ -954,6 +970,8 @@ void WienerTestHighbd::RunWienerTest_BoundaryValues(const int32_t wiener_win,
   const int src_stride = MAX_DATA_BLOCK;
   const int h_start = 16;
   const int v_start = 16;
+  constexpr size_t kBufSize =
+      sizeof(*buf) * 6 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
   int16_t *dgd_avg = buf;
   int16_t *src_avg =
       buf + (3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX);
@@ -966,6 +984,9 @@ void WienerTestHighbd::RunWienerTest_BoundaryValues(const int32_t wiener_win,
     av1_compute_stats_highbd_c(wiener_win, dgd8, src8, dgd_avg, src_avg,
                                h_start, h_end, v_start, v_end, dgd_stride,
                                src_stride, M_ref, H_ref, bit_depth);
+    // Poison scratch so zero-init cannot mask reads past populated rows
+    // (height + 2 * wiener_halfwin) on height == 1 cases.
+    memset(buf, 0x33, kBufSize);
     target_func_(wiener_win, dgd8, src8, dgd_avg, src_avg, h_start, h_end,
                  v_start, v_end, dgd_stride, src_stride, M_test, H_test,
                  bit_depth);
