@@ -332,6 +332,23 @@ static inline unsigned int av1_diamond_mvsad_cost(
   return (unsigned int)(l1_lambda * (abs(diff_row) + abs(diff_col)));
 }
 
+// Returns a lower bound of the MV_COST_ENTROPY mvsad cost of any full-pel MV:
+// the rounded minimum joint cost times sad_per_bit. The component costs are
+// nonnegative, so no candidate MV costs less than this.
+static inline unsigned int av1_min_global_mvsad_cost(
+    const MV_COST_PARAMS *mv_cost_params) {
+  if (mv_cost_params->mv_cost_type != MV_COST_ENTROPY ||
+      mv_cost_params->mvjcost == NULL || mv_cost_params->sad_per_bit <= 0) {
+    return 0;
+  }
+  const int *const j = mv_cost_params->mvjcost;
+  const int mn = AOMMIN(AOMMIN(j[0], j[1]), AOMMIN(j[2], j[3]));
+  if (mn <= 0) return 0;
+  return ROUND_POWER_OF_TWO(
+      (unsigned int)mn * (unsigned int)mv_cost_params->sad_per_bit,
+      AV1_PROB_COST_SHIFT);
+}
+
 static inline int av1_compute_mv_margin(const FULLPEL_MV *mv,
                                         const FullMvLimits *mv_limits) {
   const int row_margin =

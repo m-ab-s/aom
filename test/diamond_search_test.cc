@@ -13,14 +13,17 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "config/aom_config.h"
+#include "config/aom_dsp_rtcd.h"
 #include "config/av1_rtcd.h"
 
+#include "aom_ports/aom_timer.h"
 #include "aom_ports/mem.h"
 #include "av1/encoder/encoder.h"
 #include "av1/encoder/mcomp.h"
@@ -112,7 +115,7 @@ void OracleSdsx4df(const uint8_t *src, int src_stride,
   }
 }
 
-#if HAVE_AVX2
+#if HAVE_AVX2 || HAVE_NEON
 unsigned int CustomSdf(const uint8_t *src, int src_stride, const uint8_t *ref,
                        int ref_stride) {
   ++g_oracle_cfg.custom_calls;
@@ -126,7 +129,7 @@ void CustomSdx4df(const uint8_t *src, int src_stride,
   OracleSdx4df(src, src_stride, ref, ref_stride, res);
   for (int k = 0; k < 4; ++k) res[k] += 7U;
 }
-#endif  // HAVE_AVX2
+#endif  // HAVE_AVX2 || HAVE_NEON
 
 // Fully independent spec-level diamond search oracle (shares no helpers with
 // mcomp.h or mcomp_avx2.c).
@@ -753,6 +756,537 @@ TEST(AVX2_DiamondSearchTest, HighBdExtremeContrast12Bit) {
 #endif  // CONFIG_AV1_HIGHBITDEPTH
 
 #endif  // HAVE_AVX2
+
+#if HAVE_NEON
+
+TEST(NEON_DiamondSearchTest, AllLowBdBlockSizesAndSkipModes) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const MV_COST_TYPE cost_types[] = {
+    MV_COST_ENTROPY,  MV_COST_L1_LOWRES, MV_COST_L1_MIDRES,
+    MV_COST_L1_HDRES, MV_COST_NONE,
+  };
+  for (int b = 0; b < BLOCK_SIZES_ALL; ++b) {
+    const BLOCK_SIZE bsize = static_cast<BLOCK_SIZE>(b);
+    for (int is_skip = 0; is_skip <= 1; ++is_skip) {
+      if (is_skip && block_size_high[bsize] < 16) continue;
+      for (int c = 0; c < 5; ++c) {
+        RunCase(av1_diamond_search_sad_neon, bsize, /*is_hbd=*/0, /*bd=*/8,
+                is_skip, cost_types[c],
+                /*pattern_kind=*/(b + c) % kNumPatterns,
+                /*tight_bounds=*/false, /*null_second_best=*/(c == 1),
+                /*tie_test=*/false, /*misalign=*/(b * 3 + c) & 7,
+                /*tot_steps_override=*/-1, /*start_sad_override=*/0U, &rnd);
+      }
+      // Exercise boundary clamping (r > mv_margin) on every block size.
+      RunCase(av1_diamond_search_sad_neon, bsize, /*is_hbd=*/0, /*bd=*/8,
+              is_skip, MV_COST_ENTROPY, /*pattern_kind=*/0,
+              /*tight_bounds=*/true, /*null_second_best=*/false,
+              /*tie_test=*/false, /*misalign=*/(b + 5) & 7,
+              /*tot_steps_override=*/-1, /*start_sad_override=*/0U, &rnd);
+    }
+  }
+}
+
+TEST(NEON_DiamondSearchTest, TieBreakingAndEdgeCases) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  constexpr int kEdgePattern = kNumPatterns - 1;
+  const BLOCK_SIZE sizes[] = {
+    BLOCK_4X4,   BLOCK_8X8,   BLOCK_16X8,  BLOCK_16X16,
+    BLOCK_16X32, BLOCK_32X32, BLOCK_64X64, BLOCK_128X128,
+  };
+  for (BLOCK_SIZE bsize : sizes) {
+    const int max_skip = block_size_high[bsize] >= 16 ? 1 : 0;
+    for (int is_skip = 0; is_skip <= max_skip; ++is_skip) {
+      // Exact tie-breaking across all 4 lanes (lowest lane index wins).
+      RunCase(av1_diamond_search_sad_neon, bsize, /*is_hbd=*/0, /*bd=*/8,
+              is_skip, MV_COST_NONE, /*pattern_kind=*/0,
+              /*tight_bounds=*/false, /*null_second_best=*/false,
+              /*tie_test=*/true, /*misalign=*/3, /*tot_steps_override=*/-1,
+              /*start_sad_override=*/0U, &rnd);
+      // UINT_MAX and INT_MAX initial SADs + tot_steps == 0.
+      RunCase(av1_diamond_search_sad_neon, bsize, /*is_hbd=*/0, /*bd=*/8,
+              is_skip, MV_COST_ENTROPY, /*pattern_kind=*/kEdgePattern,
+              /*tight_bounds=*/false, /*null_second_best=*/true,
+              /*tie_test=*/false, /*misalign=*/5, /*tot_steps_override=*/-1,
+              UINT_MAX, &rnd);
+      RunCase(av1_diamond_search_sad_neon, bsize, /*is_hbd=*/0, /*bd=*/8,
+              is_skip, MV_COST_ENTROPY, /*pattern_kind=*/0,
+              /*tight_bounds=*/false, /*null_second_best=*/false,
+              /*tie_test=*/false, /*misalign=*/1, /*tot_steps_override=*/0,
+              static_cast<unsigned int>(INT_MAX), &rnd);
+    }
+  }
+}
+
+TEST(NEON_DiamondSearchTest, CustomSdx4dfFallsBackToC) {
+  const int stride = 64;
+  std::vector<uint8_t> src(stride * 32, 40);
+  std::vector<uint8_t> ref(stride * 80, 90);
+  struct buf_2d src_buf = {};
+  src_buf.buf = src.data();
+  src_buf.stride = stride;
+  struct buf_2d ref_buf = {};
+  ref_buf.buf = ref.data() + 24 * stride + 24;
+  ref_buf.stride = stride;
+  search_site_config cfg = {};
+  av1_init_motion_compensation[DIAMOND](&cfg, stride, 0);
+  g_oracle_cfg = { 16, 16, 0, 8, 0 };
+  aom_variance_fn_ptr_t vfp = {};
+  vfp.sdf = OracleSdf;
+  vfp.sdx4df = OracleSdx4df;
+  vfp.sdsf = OracleSdsf;
+  vfp.sdsx4df = OracleSdsx4df;
+
+  FULLPEL_MOTION_SEARCH_PARAMS ms = {};
+  ms.bsize = BLOCK_16X16;
+  ms.is_hbd = 0;
+  ms.bit_depth = 8;
+  ms.vfp = &vfp;
+  ms.ms_buffers.src = &src_buf;
+  ms.ms_buffers.ref = &ref_buf;
+  ms.search_sites = &cfg;
+  ms.sdf = CustomSdf;
+  ms.sdx4df = CustomSdx4df;
+  ms.mv_limits = { -16, 16, -16, 16 };
+  ms.mv_cost_params.mv_cost_type = MV_COST_NONE;
+
+  FULLPEL_MV best_c = { 0, 0 }, best_neon = { 0, 0 };
+  int num00_c = 0, num00_neon = 0;
+  const int sad_c = av1_diamond_search_sad_c({ 0, 0 }, 999999U, &ms, 3,
+                                             &num00_c, &best_c, nullptr);
+  g_oracle_cfg.custom_calls = 0;
+  int sad_neon = 0;
+  API_REGISTER_STATE_CHECK(
+      sad_neon = av1_diamond_search_sad_neon({ 0, 0 }, 999999U, &ms, 3,
+                                             &num00_neon, &best_neon, nullptr));
+  EXPECT_GT(g_oracle_cfg.custom_calls, 0);
+  EXPECT_EQ(sad_neon, sad_c);
+  EXPECT_EQ(best_neon.row, best_c.row);
+  EXPECT_EQ(best_neon.col, best_c.col);
+  EXPECT_EQ(num00_neon, num00_c);
+}
+
+TEST(NEON_DiamondSearchTest, LowBdExtremeContrast) {
+  // Verify 0 vs 255 pixel differences do not overflow 16-bit lane sums in
+  // 16xN/32xN/64xN/128xN strips, including r == 1 diagonal skip-overlap.
+  struct Case {
+    BLOCK_SIZE bsize;
+    int is_skip;
+  };
+  const Case kCases[] = {
+    { BLOCK_16X16, 1 },   { BLOCK_16X32, 1 },  { BLOCK_16X64, 0 },
+    { BLOCK_16X64, 1 },   { BLOCK_32X64, 0 },  { BLOCK_32X64, 1 },
+    { BLOCK_64X128, 0 },  { BLOCK_64X128, 1 }, { BLOCK_128X128, 0 },
+    { BLOCK_128X128, 1 },
+  };
+  const int margin = 32;
+  const int stride = 128 + 2 * margin;
+  std::vector<uint8_t> src(stride * 128, 0);
+  std::vector<uint8_t> ref(stride * (128 + 2 * margin), 255);
+  struct buf_2d src_buf = {};
+  src_buf.buf = src.data();
+  src_buf.stride = stride;
+  struct buf_2d ref_buf = {};
+  ref_buf.buf = ref.data() + margin * stride + margin;
+  ref_buf.stride = stride;
+
+  search_site_config cfg = {};
+  av1_init_motion_compensation[DIAMOND](&cfg, stride, 0);
+  aom_variance_fn_ptr_t vfp = {};
+  vfp.sdf = OracleSdf;
+  vfp.sdx4df = OracleSdx4df;
+  vfp.sdsf = OracleSdsf;
+  vfp.sdsx4df = OracleSdsx4df;
+
+  for (const Case &tc : kCases) {
+    const int w = block_size_wide[tc.bsize];
+    const int h = block_size_high[tc.bsize];
+    g_oracle_cfg = { w, h, 0, 8, 0 };
+
+    FULLPEL_MOTION_SEARCH_PARAMS ms = {};
+    ms.bsize = tc.bsize;
+    ms.is_hbd = 0;
+    ms.bit_depth = 8;
+    ms.vfp = &vfp;
+    ms.ms_buffers.src = &src_buf;
+    ms.ms_buffers.ref = &ref_buf;
+    ms.search_sites = &cfg;
+    ms.sdf = tc.is_skip ? vfp.sdsf : vfp.sdf;
+    ms.sdx4df = tc.is_skip ? vfp.sdsx4df : vfp.sdx4df;
+    ms.mv_limits = { -(margin - 2), margin - 2, -(margin - 2), margin - 2 };
+    ms.mv_cost_params.mv_cost_type = MV_COST_NONE;
+
+    for (int plant_match = 0; plant_match <= 1; ++plant_match) {
+      if (plant_match) {
+        for (int r = 0; r < h; ++r) {
+          std::fill_n(&ref[(margin - 1 + r) * stride + margin], w,
+                      static_cast<uint8_t>(0));
+        }
+      }
+      const unsigned int start_sad =
+          plant_match ? OracleSad1d(src_buf.buf, src_buf.stride, ref_buf.buf,
+                                    ref_buf.stride, tc.is_skip) +
+                            1U
+                      : UINT_MAX;
+      FULLPEL_MV best_c = { 0, 0 }, best_neon = { 0, 0 };
+      int num00_c = 0, num00_neon = 0;
+      const int sad_c = av1_diamond_search_sad_c({ 0, 0 }, start_sad, &ms, 4,
+                                                 &num00_c, &best_c, nullptr);
+      int sad_neon = 0;
+      API_REGISTER_STATE_CHECK(
+          sad_neon = av1_diamond_search_sad_neon(
+              { 0, 0 }, start_sad, &ms, 4, &num00_neon, &best_neon, nullptr));
+      if (!plant_match) {
+        EXPECT_EQ(sad_c, w * h * 255);
+      } else {
+        EXPECT_EQ(sad_c, 0);
+        EXPECT_EQ(best_c.row, -1);
+        EXPECT_EQ(best_c.col, 0);
+      }
+      EXPECT_EQ(sad_neon, sad_c)
+          << "bsize=" << tc.bsize << " skip=" << tc.is_skip
+          << " plant=" << plant_match;
+      EXPECT_EQ(best_neon.row, best_c.row);
+      EXPECT_EQ(best_neon.col, best_c.col);
+      EXPECT_EQ(num00_neon, num00_c);
+      if (plant_match) {
+        for (int r = 0; r < h; ++r) {
+          std::fill_n(&ref[(margin - 1 + r) * stride + margin], w,
+                      static_cast<uint8_t>(255));
+        }
+      }
+    }
+
+    // Directly exercise r == 1 diagonal skip-overlap (o3 - o0 == rs &&
+    // o1 - o2 == rs) on 16x16, 16x32, 16x64, 32x64, and 64x128 skip searches
+    // (128x128 takes the general strip path), testing both lane 1 and lane 3
+    // lagged-row winners.
+    if (tc.is_skip == 1) {
+      search_site_config diag_cfg = {};
+      const FULLPEL_MV diag_mvs[4] = {
+        { -1, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 }
+      };
+      for (int i = 0; i < 4; ++i) {
+        diag_cfg.site[0][i + 1] = { diag_mvs[i], diag_mvs[i].row * stride +
+                                                     diag_mvs[i].col };
+      }
+      diag_cfg.searches_per_step[0] = 4;
+      diag_cfg.radius[0] = 1;
+      diag_cfg.num_search_steps = 1;
+      diag_cfg.stride = stride;
+      FULLPEL_MOTION_SEARCH_PARAMS diag_ms = ms;
+      diag_ms.search_sites = &diag_cfg;
+
+      // mode 0: tie (lane 0 wins); mode 1: drop lane 1; mode 2: drop lane 3.
+      const int lane1_idx = (margin + h - 1) * stride + (margin + w);
+      const int lane3_idx = (margin + h - 1) * stride + (margin - 1);
+      for (int mode = 0; mode <= 2; ++mode) {
+        ref[lane1_idx] = static_cast<uint8_t>(mode == 1 ? 254 : 255);
+        ref[lane3_idx] = static_cast<uint8_t>(mode == 2 ? 254 : 255);
+        FULLPEL_MV best_c = { 0, 0 }, best_neon = { 0, 0 };
+        int num00_c = 0, num00_neon = 0;
+        const int sad_c = av1_diamond_search_sad_c(
+            { 0, 0 }, UINT_MAX, &diag_ms, 1, &num00_c, &best_c, nullptr);
+        int sad_neon = 0;
+        API_REGISTER_STATE_CHECK(sad_neon = av1_diamond_search_sad_neon(
+                                     { 0, 0 }, UINT_MAX, &diag_ms, 1,
+                                     &num00_neon, &best_neon, nullptr));
+        const int expected_sad = (w * h * 255) - (mode != 0 ? 2 : 0);
+        const int exp_row = mode == 0 ? -1 : 1;
+        const int exp_col = mode == 1 ? 1 : -1;
+        EXPECT_EQ(sad_c, expected_sad);
+        EXPECT_EQ(sad_neon, sad_c) << "bsize=" << tc.bsize << " mode=" << mode;
+        EXPECT_EQ(best_neon.row, exp_row);
+        EXPECT_EQ(best_neon.col, exp_col);
+        EXPECT_EQ(best_neon.row, best_c.row);
+        EXPECT_EQ(best_neon.col, best_c.col);
+        EXPECT_EQ(num00_neon, num00_c);
+      }
+      ref[lane1_idx] = 255;
+      ref[lane3_idx] = 255;
+    }
+  }
+}
+
+#if CONFIG_AV1_HIGHBITDEPTH
+TEST(NEON_DiamondSearchTest, AllHighBdBlockSizesAndBitDepths) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int bds[] = { 8, 10, 12 };
+  const MV_COST_TYPE cost_types[] = {
+    MV_COST_ENTROPY,
+    MV_COST_L1_LOWRES,
+    MV_COST_L1_HDRES,
+    MV_COST_NONE,
+  };
+  for (int bd : bds) {
+    for (int b = 0; b < BLOCK_SIZES_ALL; ++b) {
+      const BLOCK_SIZE bsize = static_cast<BLOCK_SIZE>(b);
+      for (int is_skip = 0; is_skip <= 1; ++is_skip) {
+        if (is_skip && block_size_high[bsize] < 16) continue;
+        for (int c = 0; c < 4; ++c) {
+          RunCase(av1_diamond_search_sad_neon, bsize, /*is_hbd=*/1, bd, is_skip,
+                  cost_types[c], /*pattern_kind=*/(b + bd + c) % kNumPatterns,
+                  /*tight_bounds=*/(c == 3), /*null_second_best=*/(c == 2),
+                  /*tie_test=*/false, /*misalign=*/(b + bd) & 7,
+                  /*tot_steps_override=*/-1, /*start_sad_override=*/0U, &rnd);
+        }
+      }
+    }
+  }
+}
+
+TEST(NEON_DiamondSearchTest, HighBdExtremeContrast12Bit) {
+  // Verify 0 vs 4095 pixel differences do not overflow 16-bit/32-bit HBD lanes,
+  // including 4x4/8x8/16x8 and 16xN/32xN/64xN/128xN overflow strips.
+  struct Case {
+    BLOCK_SIZE bsize;
+    int is_skip;
+  };
+  const Case kCases[] = {
+    { BLOCK_4X4, 0 },   { BLOCK_8X8, 0 },    { BLOCK_16X8, 0 },
+    { BLOCK_16X16, 0 }, { BLOCK_16X16, 1 },  { BLOCK_16X32, 1 },
+    { BLOCK_16X64, 0 }, { BLOCK_16X64, 1 },  { BLOCK_32X32, 0 },
+    { BLOCK_64X64, 0 }, { BLOCK_64X128, 0 }, { BLOCK_128X128, 0 },
+  };
+  const int margin = 32;
+  const int stride = 128 + 2 * margin;
+  std::vector<uint16_t> src(stride * 128, 0);
+  std::vector<uint16_t> ref(stride * (128 + 2 * margin), 4095);
+  struct buf_2d src_buf = {};
+  src_buf.buf = CONVERT_TO_BYTEPTR(src.data());
+  src_buf.stride = stride;
+  struct buf_2d ref_buf = {};
+  ref_buf.buf = CONVERT_TO_BYTEPTR(ref.data() + margin * stride + margin);
+  ref_buf.stride = stride;
+
+  search_site_config cfg = {};
+  av1_init_motion_compensation[DIAMOND](&cfg, stride, 0);
+  aom_variance_fn_ptr_t vfp = {};
+  vfp.sdf = OracleSdf;
+  vfp.sdx4df = OracleSdx4df;
+  vfp.sdsf = OracleSdsf;
+  vfp.sdsx4df = OracleSdsx4df;
+
+  for (const Case &tc : kCases) {
+    const int w = block_size_wide[tc.bsize];
+    const int h = block_size_high[tc.bsize];
+    g_oracle_cfg = { w, h, 1, 12, 0 };
+
+    FULLPEL_MOTION_SEARCH_PARAMS ms = {};
+    ms.bsize = tc.bsize;
+    ms.is_hbd = 1;
+    ms.bit_depth = 12;
+    ms.vfp = &vfp;
+    ms.ms_buffers.src = &src_buf;
+    ms.ms_buffers.ref = &ref_buf;
+    ms.search_sites = &cfg;
+    ms.sdf = tc.is_skip ? vfp.sdsf : vfp.sdf;
+    ms.sdx4df = tc.is_skip ? vfp.sdsx4df : vfp.sdx4df;
+    ms.mv_limits = { -(margin - 2), margin - 2, -(margin - 2), margin - 2 };
+    ms.mv_cost_params.mv_cost_type = MV_COST_NONE;
+
+    for (int plant_match = 0; plant_match <= 1; ++plant_match) {
+      if (plant_match) {
+        for (int r = 0; r < h; ++r) {
+          std::fill_n(&ref[(margin - 1 + r) * stride + margin], w,
+                      static_cast<uint16_t>(0));
+        }
+      }
+      const unsigned int start_sad =
+          plant_match ? OracleSad1d(src_buf.buf, src_buf.stride, ref_buf.buf,
+                                    ref_buf.stride, tc.is_skip) +
+                            1U
+                      : UINT_MAX;
+      FULLPEL_MV best_c = { 0, 0 }, best_neon = { 0, 0 };
+      int num00_c = 0, num00_neon = 0;
+      const int sad_c = av1_diamond_search_sad_c({ 0, 0 }, start_sad, &ms, 4,
+                                                 &num00_c, &best_c, nullptr);
+      int sad_neon = 0;
+      API_REGISTER_STATE_CHECK(
+          sad_neon = av1_diamond_search_sad_neon(
+              { 0, 0 }, start_sad, &ms, 4, &num00_neon, &best_neon, nullptr));
+      if (!plant_match) {
+        EXPECT_EQ(sad_c, (w * h * 4095) >> 4);
+      } else {
+        EXPECT_EQ(sad_c, 0);
+        EXPECT_EQ(best_c.row, -1);
+        EXPECT_EQ(best_c.col, 0);
+      }
+      EXPECT_EQ(sad_neon, sad_c)
+          << "bsize=" << tc.bsize << " skip=" << tc.is_skip
+          << " plant=" << plant_match;
+      EXPECT_EQ(best_neon.row, best_c.row);
+      EXPECT_EQ(best_neon.col, best_c.col);
+      EXPECT_EQ(num00_neon, num00_c);
+      if (plant_match) {
+        for (int r = 0; r < h; ++r) {
+          std::fill_n(&ref[(margin - 1 + r) * stride + margin], w,
+                      static_cast<uint16_t>(4095));
+        }
+      }
+    }
+
+    // Directly exercise r == 1 diagonal skip-overlap (o3 - o0 == rs &&
+    // o1 - o2 == rs) on 16x16 (16x8), 16x32 (16x16), and 16x64 (16x32) skip.
+    if (w == 16 && tc.is_skip == 1) {
+      search_site_config diag_cfg = {};
+      const FULLPEL_MV diag_mvs[4] = {
+        { -1, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 }
+      };
+      for (int i = 0; i < 4; ++i) {
+        diag_cfg.site[0][i + 1] = { diag_mvs[i], diag_mvs[i].row * stride +
+                                                     diag_mvs[i].col };
+      }
+      diag_cfg.searches_per_step[0] = 4;
+      diag_cfg.radius[0] = 1;
+      diag_cfg.num_search_steps = 1;
+      diag_cfg.stride = stride;
+      FULLPEL_MOTION_SEARCH_PARAMS diag_ms = ms;
+      diag_ms.search_sites = &diag_cfg;
+
+      // mode 0: tie (lane 0 wins); mode 1: drop lane 1; mode 2: drop lane 3.
+      const int lane1_idx = (margin + h - 1) * stride + (margin + w);
+      const int lane3_idx = (margin + h - 1) * stride + (margin - 1);
+      for (int mode = 0; mode <= 2; ++mode) {
+        ref[lane1_idx] = static_cast<uint16_t>(mode == 1 ? 4087 : 4095);
+        ref[lane3_idx] = static_cast<uint16_t>(mode == 2 ? 4087 : 4095);
+        FULLPEL_MV best_c = { 0, 0 }, best_neon = { 0, 0 };
+        int num00_c = 0, num00_neon = 0;
+        const int sad_c = av1_diamond_search_sad_c(
+            { 0, 0 }, UINT_MAX, &diag_ms, 1, &num00_c, &best_c, nullptr);
+        int sad_neon = 0;
+        API_REGISTER_STATE_CHECK(sad_neon = av1_diamond_search_sad_neon(
+                                     { 0, 0 }, UINT_MAX, &diag_ms, 1,
+                                     &num00_neon, &best_neon, nullptr));
+        const int expected_sad = ((w * h * 4095) >> 4) - (mode != 0 ? 1 : 0);
+        const int exp_row = mode == 0 ? -1 : 1;
+        const int exp_col = mode == 1 ? 1 : -1;
+        EXPECT_EQ(sad_c, expected_sad);
+        EXPECT_EQ(sad_neon, sad_c) << "bsize=" << tc.bsize << " mode=" << mode;
+        EXPECT_EQ(best_neon.row, exp_row);
+        EXPECT_EQ(best_neon.col, exp_col);
+        EXPECT_EQ(best_neon.row, best_c.row);
+        EXPECT_EQ(best_neon.col, best_c.col);
+        EXPECT_EQ(num00_neon, num00_c);
+      }
+      ref[lane1_idx] = 4095;
+      ref[lane3_idx] = 4095;
+    }
+  }
+}
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+
+TEST(NEON_DiamondSearchTest, DISABLED_Speed) {
+  // Benchmark NEON vs C (using real RTCD vfp->sdx4df / sdsx4df pointers) across
+  // representative block sizes and skip modes.
+  struct SpeedCase {
+    BLOCK_SIZE bsize;
+    int is_skip;
+    const char *label;
+    aom_sad_fn_t sdf;
+    aom_sad_multi_d_fn_t sdx4df;
+    aom_sad_fn_t sdsf;
+    aom_sad_multi_d_fn_t sdsx4df;
+  };
+  const SpeedCase kCases[] = {
+    { BLOCK_4X4, 0, "4x4", aom_sad4x4, aom_sad4x4x4d, nullptr, nullptr },
+    { BLOCK_8X8, 0, "8x8", aom_sad8x8, aom_sad8x8x4d, nullptr, nullptr },
+    { BLOCK_16X8, 0, "16x8", aom_sad16x8, aom_sad16x8x4d, nullptr, nullptr },
+    { BLOCK_16X16, 0, "16x16", aom_sad16x16, aom_sad16x16x4d,
+      aom_sad_skip_16x16, aom_sad_skip_16x16x4d },
+    { BLOCK_16X16, 1, "16x16_skip", aom_sad16x16, aom_sad16x16x4d,
+      aom_sad_skip_16x16, aom_sad_skip_16x16x4d },
+    { BLOCK_32X32, 0, "32x32", aom_sad32x32, aom_sad32x32x4d,
+      aom_sad_skip_32x32, aom_sad_skip_32x32x4d },
+    { BLOCK_32X32, 1, "32x32_skip", aom_sad32x32, aom_sad32x32x4d,
+      aom_sad_skip_32x32, aom_sad_skip_32x32x4d },
+    { BLOCK_64X64, 0, "64x64", aom_sad64x64, aom_sad64x64x4d,
+      aom_sad_skip_64x64, aom_sad_skip_64x64x4d },
+    { BLOCK_64X64, 1, "64x64_skip", aom_sad64x64, aom_sad64x64x4d,
+      aom_sad_skip_64x64, aom_sad_skip_64x64x4d },
+    { BLOCK_128X128, 0, "128x128", aom_sad128x128, aom_sad128x128x4d,
+      aom_sad_skip_128x128, aom_sad_skip_128x128x4d },
+    { BLOCK_128X128, 1, "128x128_skip", aom_sad128x128, aom_sad128x128x4d,
+      aom_sad_skip_128x128, aom_sad_skip_128x128x4d },
+  };
+  const int margin = 64;
+  const int stride = 128 + 2 * margin;
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  std::vector<uint8_t> src(stride * 128);
+  std::vector<uint8_t> ref(stride * (128 + 2 * margin));
+  for (uint8_t &v : src) v = rnd.Rand8();
+  for (uint8_t &v : ref) v = rnd.Rand8();
+  struct buf_2d src_buf = {};
+  src_buf.buf = src.data();
+  src_buf.stride = stride;
+  struct buf_2d ref_buf = {};
+  ref_buf.buf = ref.data() + margin * stride + margin;
+  ref_buf.stride = stride;
+  search_site_config cfg = {};
+  av1_init_motion_compensation[DIAMOND](&cfg, stride, 0);
+
+  int mvjcost[MV_JOINTS] = { 100, 200, 200, 300 };
+  std::vector<int> mvcost_storage(2 * MV_VALS, 0);
+  int *mvcost[2] = { &mvcost_storage[MV_MAX],
+                     &mvcost_storage[MV_VALS + MV_MAX] };
+  for (int i = -MV_MAX; i <= MV_MAX; ++i) {
+    mvcost[0][i] = std::abs(i) * 4;
+    mvcost[1][i] = std::abs(i) * 4;
+  }
+
+  for (const SpeedCase &tc : kCases) {
+    aom_variance_fn_ptr_t vfp = {};
+    vfp.sdf = tc.sdf;
+    vfp.sdx4df = tc.sdx4df;
+    vfp.sdsf = tc.sdsf;
+    vfp.sdsx4df = tc.sdsx4df;
+    FULLPEL_MOTION_SEARCH_PARAMS ms = {};
+    ms.bsize = tc.bsize;
+    ms.is_hbd = 0;
+    ms.bit_depth = 8;
+    ms.vfp = &vfp;
+    ms.ms_buffers.src = &src_buf;
+    ms.ms_buffers.ref = &ref_buf;
+    ms.search_sites = &cfg;
+    ms.sdf = tc.is_skip ? vfp.sdsf : vfp.sdf;
+    ms.sdx4df = tc.is_skip ? vfp.sdsx4df : vfp.sdx4df;
+    ms.mv_limits = { -(margin - 4), margin - 4, -(margin - 4), margin - 4 };
+    ms.mv_cost_params.mv_cost_type = MV_COST_ENTROPY;
+    ms.mv_cost_params.mvjcost = mvjcost;
+    ms.mv_cost_params.mvcost[0] = mvcost[0];
+    ms.mv_cost_params.mvcost[1] = mvcost[1];
+    ms.mv_cost_params.sad_per_bit = 16;
+
+    const int kIters = 4096;
+    const unsigned int start_sad =
+        ms.sdf(src_buf.buf, src_buf.stride, ref_buf.buf, ref_buf.stride);
+    FULLPEL_MV best_mv = { 0, 0 };
+    int num00 = 0;
+    aom_usec_timer timer_c;
+    aom_usec_timer_start(&timer_c);
+    for (int i = 0; i < kIters; ++i) {
+      av1_diamond_search_sad_c({ 0, 0 }, start_sad, &ms, 6, &num00, &best_mv,
+                               nullptr);
+    }
+    aom_usec_timer_mark(&timer_c);
+    const int64_t time_c = aom_usec_timer_elapsed(&timer_c);
+
+    aom_usec_timer timer_neon;
+    aom_usec_timer_start(&timer_neon);
+    for (int i = 0; i < kIters; ++i) {
+      av1_diamond_search_sad_neon({ 0, 0 }, start_sad, &ms, 6, &num00, &best_mv,
+                                  nullptr);
+    }
+    aom_usec_timer_mark(&timer_neon);
+    const int64_t time_neon = aom_usec_timer_elapsed(&timer_neon);
+    printf("[NEON_DiamondSearch %12s] C=%lld us, NEON=%lld us (%.2fx)\n",
+           tc.label, static_cast<long long>(time_c),
+           static_cast<long long>(time_neon),
+           time_neon > 0 ? static_cast<double>(time_c) / time_neon : 0.0);
+  }
+}
+
+#endif  // HAVE_NEON
 
 }  // namespace
 

@@ -484,7 +484,7 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   # Single-prediction full-pixel diamond search
   # (ms_params->ms_buffers.second_pred == NULL).
   add_proto qw/int av1_diamond_search_sad/, "FULLPEL_MV start_mv, unsigned int start_mv_sad, const struct FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00, FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv";
-  specialize qw/av1_diamond_search_sad avx2/;
+  specialize qw/av1_diamond_search_sad avx2 neon/;
 
   # Full-pixel diamond motion search with restarts and final MV variance stats.
   add_proto qw/int av1_full_pixel_diamond/, "FULLPEL_MV start_mv, const struct FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int step_param, FULLPEL_MV *best_mv, struct FULLPEL_MV_STATS *best_mv_stats, FULLPEL_MV *second_best_mv";

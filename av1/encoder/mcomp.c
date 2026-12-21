@@ -379,23 +379,6 @@ static inline int mvsad_err_cost(const FULLPEL_MV *mv, const FULLPEL_MV *ref_mv,
   }
 }
 
-// Returns a lower bound of the MV_COST_ENTROPY mvsad cost of any full-pel MV:
-// the rounded minimum joint cost times sad_per_bit. The component costs are
-// nonnegative, so no candidate MV costs less than this.
-static inline unsigned int min_global_mvsad_cost(
-    const MV_COST_PARAMS *mv_cost_params) {
-  if (mv_cost_params->mv_cost_type != MV_COST_ENTROPY ||
-      mv_cost_params->mvjcost == NULL || mv_cost_params->sad_per_bit <= 0) {
-    return 0;
-  }
-  const int *const j = mv_cost_params->mvjcost;
-  const int mn = AOMMIN(AOMMIN(j[0], j[1]), AOMMIN(j[2], j[3]));
-  if (mn <= 0) return 0;
-  return ROUND_POWER_OF_TWO(
-      (unsigned int)mn * (unsigned int)mv_cost_params->sad_per_bit,
-      AV1_PROB_COST_SHIFT);
-}
-
 static inline int mvsad_err_cost_(const FULLPEL_MV *mv,
                                   const MV_COST_PARAMS *mv_cost_params) {
   return mvsad_err_cost(mv, &mv_cost_params->full_ref_mv,
@@ -1446,7 +1429,7 @@ static int diamond_search_sad_compound(
 
   // Every candidate costs at least min_mvcost, so a candidate can only beat
   // bestsad if its SAD is below bestsad - min_mvcost.
-  const unsigned int min_mvcost = min_global_mvsad_cost(mv_cost_params);
+  const unsigned int min_mvcost = av1_min_global_mvsad_cost(mv_cost_params);
 
   int is_off_center = 0;
   int num_center_steps = 0;
@@ -1562,7 +1545,7 @@ static AOM_FORCE_INLINE int diamond_search_sad_core(
   const aom_sad_multi_d_fn_t sdx4df = ms_params->sdx4df;
   // Every candidate costs at least min_mvcost, so a candidate can only beat
   // bestsad if its SAD is below bestsad - min_mvcost.
-  const unsigned int min_mvcost = min_global_mvsad_cost(mv_cost_params);
+  const unsigned int min_mvcost = av1_min_global_mvsad_cost(mv_cost_params);
 
   const int bw = block_size_wide[ms_params->bsize];
   const int bh = block_size_high[ms_params->bsize];
