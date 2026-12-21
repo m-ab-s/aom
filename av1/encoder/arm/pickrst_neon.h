@@ -13,6 +13,7 @@
 #define AOM_AV1_ENCODER_ARM_PICKRST_NEON_H_
 
 #include <arm_neon.h>
+#include <assert.h>
 
 #include "av1/common/restoration.h"
 
@@ -431,8 +432,9 @@ static inline void compute_delta_step3_win5(int32x4_t *sum, const int16x8_t src,
 static inline void step3_win5_neon(const int16_t *d, const int32_t d_stride,
                                    const int32_t width, const int32_t height,
                                    int16x8_t *ds, int32x4_t *deltas) {
+  assert(width > 0 && height > 0);
   int32_t y = height;
-  do {
+  while (y > 1) {
     ds[4] = load_unaligned_s16_4x2(d + 0 * d_stride, width);
     ds[5] = load_unaligned_s16_4x2(d + 1 * d_stride, width);
 
@@ -454,9 +456,9 @@ static inline void step3_win5_neon(const int16_t *d, const int32_t d_stride,
 
     d += 2 * d_stride;
     y -= 2;
-  } while (y > 1);
+  }
 
-  if (y) {
+  if (y > 0) {
     ds[4] = load_unaligned_s16_4x2(d + 0 * d_stride, width);
 
     compute_delta_step3_win5(&deltas[0], ds[0], ds[0]);

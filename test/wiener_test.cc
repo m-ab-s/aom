@@ -713,6 +713,8 @@ class WienerTestHighbd : public ::testing::TestWithParam<WienerTestParam> {
 
   void RunWienerTest_Overflow32bTest(const int32_t wiener_win,
                                      aom_bit_depth_t bit_depth);
+  void RunWienerTest_BoundaryValues(const int32_t wiener_win,
+                                    aom_bit_depth_t bit_depth);
 
  private:
   compute_stats_Func target_func_;
@@ -926,6 +928,71 @@ void WienerTestHighbd::RunWienerTest_Overflow32bTest(
   }
 }
 
+void WienerTestHighbd::RunWienerTest_BoundaryValues(const int32_t wiener_win,
+                                                    aom_bit_depth_t bit_depth) {
+  static constexpr int kCases[][2] = {
+    { 1, 1 },    { 1, 3 },     { 15, 2 },    { 16, 4 },
+    { 17, 1 },   { 17, 5 },    { 121, 33 },  { 122, 17 },
+    { 128, 16 }, { 255, 257 }, { 256, 256 }, { 257, 260 },
+  };
+  const int32_t wiener_halfwin = wiener_win >> 1;
+  const int32_t wiener_win2 = wiener_win * wiener_win;
+  DECLARE_ALIGNED(32, int64_t, M_ref[WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, H_ref[WIENER_WIN2 * WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, M_test[WIENER_WIN2]);
+  DECLARE_ALIGNED(32, int64_t, H_test[WIENER_WIN2 * WIENER_WIN2]);
+  int64_t kCanary;
+  memset(&kCanary, 0x5A, sizeof(kCanary));
+  for (int i = 0; i < MAX_DATA_BLOCK * MAX_DATA_BLOCK; ++i) {
+    dgd_buf[i] = rng_.Rand16() % (1 << bit_depth);
+    src_buf[i] = rng_.Rand16() % (1 << bit_depth);
+  }
+  const uint8_t *dgd8 = CONVERT_TO_BYTEPTR(
+      dgd_buf + wiener_halfwin * MAX_DATA_BLOCK + wiener_halfwin);
+  const uint8_t *src8 = CONVERT_TO_BYTEPTR(src_buf);
+  const int dgd_stride = MAX_DATA_BLOCK;
+  const int src_stride = MAX_DATA_BLOCK;
+  const int h_start = 16;
+  const int v_start = 16;
+  int16_t *dgd_avg = buf;
+  int16_t *src_avg =
+      buf + (3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX);
+
+  for (const auto &dims : kCases) {
+    const int h_end = h_start + dims[0];
+    const int v_end = v_start + dims[1];
+    memset(M_test, 0x5A, sizeof(M_test));
+    memset(H_test, 0x5A, sizeof(H_test));
+    av1_compute_stats_highbd_c(wiener_win, dgd8, src8, dgd_avg, src_avg,
+                               h_start, h_end, v_start, v_end, dgd_stride,
+                               src_stride, M_ref, H_ref, bit_depth);
+    target_func_(wiener_win, dgd8, src8, dgd_avg, src_avg, h_start, h_end,
+                 v_start, v_end, dgd_stride, src_stride, M_test, H_test,
+                 bit_depth);
+    for (int i = 0; i < wiener_win2; ++i) {
+      ASSERT_EQ(M_ref[i], M_test[i])
+          << "win=" << wiener_win << " bd=" << bit_depth << " w=" << dims[0]
+          << " h=" << dims[1] << " M[" << i << "]";
+    }
+    for (int i = wiener_win2; i < WIENER_WIN2; ++i) {
+      ASSERT_EQ(M_test[i], kCanary)
+          << "win=" << wiener_win << " bd=" << bit_depth << " M overrun[" << i
+          << "]";
+    }
+    for (int i = 0; i < wiener_win2 * wiener_win2; ++i) {
+      ASSERT_EQ(H_ref[i], H_test[i])
+          << "win=" << wiener_win << " bd=" << bit_depth << " w=" << dims[0]
+          << " h=" << dims[1] << " H[" << i << "]";
+    }
+    for (int i = wiener_win2 * wiener_win2; i < WIENER_WIN2 * WIENER_WIN2;
+         ++i) {
+      ASSERT_EQ(H_test[i], kCanary)
+          << "win=" << wiener_win << " bd=" << bit_depth << " H overrun[" << i
+          << "]";
+    }
+  }
+}
+
 TEST_P(WienerTestHighbd, RandomValues) {
   RunWienerTest(WIENER_WIN, 1, AOM_BITS_8);
   RunWienerTest(WIENER_WIN_CHROMA, 1, AOM_BITS_8);
@@ -952,6 +1019,16 @@ TEST_P(WienerTestHighbd, Overflow32bTest) {
   RunWienerTest_Overflow32bTest(WIENER_WIN, AOM_BITS_12);
   RunWienerTest_Overflow32bTest(WIENER_WIN_CHROMA, AOM_BITS_12);
 }
+
+TEST_P(WienerTestHighbd, BoundaryValues) {
+  RunWienerTest_BoundaryValues(WIENER_WIN, AOM_BITS_8);
+  RunWienerTest_BoundaryValues(WIENER_WIN_CHROMA, AOM_BITS_8);
+  RunWienerTest_BoundaryValues(WIENER_WIN, AOM_BITS_10);
+  RunWienerTest_BoundaryValues(WIENER_WIN_CHROMA, AOM_BITS_10);
+  RunWienerTest_BoundaryValues(WIENER_WIN, AOM_BITS_12);
+  RunWienerTest_BoundaryValues(WIENER_WIN_CHROMA, AOM_BITS_12);
+}
+
 TEST_P(WienerTestHighbd, DISABLED_Speed) {
   RunWienerTest(WIENER_WIN, 200, AOM_BITS_8);
   RunWienerTest(WIENER_WIN_CHROMA, 200, AOM_BITS_8);
