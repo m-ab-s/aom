@@ -10,7 +10,10 @@
  */
 
 #include <algorithm>
+#include <climits>
+#include <cstring>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -368,8 +371,16 @@ TEST_P(FullPrecisionQuantizeTest, DISABLED_Speed) {
   // Testing uses luminance quantization table
   const int q = 22;
   const int16_t *zbin = qtab_->quant.y_zbin[q];
-  const int16_t *round_fp = qtab_->quant.y_round_fp[q];
-  const int16_t *quant_fp = qtab_->quant.y_quant_fp[q];
+  const int16_t *round = nullptr;
+  const int16_t *quant = nullptr;
+  if (type_ == TYPE_B) {
+    round = qtab_->quant.y_round[q];
+    quant = qtab_->quant.y_quant[q];
+  } else {
+    ASSERT_EQ(type_, TYPE_FP);
+    round = qtab_->quant.y_round_fp[q];
+    quant = qtab_->quant.y_quant_fp[q];
+  }
   const int16_t *quant_shift = qtab_->quant.y_quant_shift[q];
   const int16_t *dequant = qtab_->dequant.y_dequant_QTX[q];
   const int kNumTests = 5000000;
@@ -383,14 +394,14 @@ TEST_P(FullPrecisionQuantizeTest, DISABLED_Speed) {
 
     aom_usec_timer_start(&timer);
     for (int n = 0; n < kNumTests; ++n) {
-      quant_ref_(coeff_ptr, n_coeffs, zbin, round_fp, quant_fp, quant_shift,
-                 qcoeff, dqcoeff, dequant, eob, sc->scan, sc->iscan);
+      quant_ref_(coeff_ptr, n_coeffs, zbin, round, quant, quant_shift, qcoeff,
+                 dqcoeff, dequant, eob, sc->scan, sc->iscan);
     }
     aom_usec_timer_mark(&timer);
 
     aom_usec_timer_start(&simd_timer);
     for (int n = 0; n < kNumTests; ++n) {
-      quant_(coeff_ptr, n_coeffs, zbin, round_fp, quant_fp, quant_shift, qcoeff,
+      quant_(coeff_ptr, n_coeffs, zbin, round, quant, quant_shift, qcoeff,
              dqcoeff, dequant, eob, sc->scan, sc->iscan);
     }
     aom_usec_timer_mark(&simd_timer);
@@ -659,13 +670,27 @@ const QuantizeParam<QuantizeFunc> kQParamArrayAvx2[] = {
              static_cast<TX_SIZE>(TX_64X64), TYPE_FP, AOM_BITS_12),
 #endif  // CONFIG_QUANT_MATRIX || CONFIG_AV1_DECODER
   make_tuple(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
+             static_cast<TX_SIZE>(TX_4X4), TYPE_B, AOM_BITS_8),
+  make_tuple(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
+             static_cast<TX_SIZE>(TX_4X4), TYPE_B, AOM_BITS_10),
+  make_tuple(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
+             static_cast<TX_SIZE>(TX_4X4), TYPE_B, AOM_BITS_12),
+  make_tuple(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
              static_cast<TX_SIZE>(TX_16X16), TYPE_B, AOM_BITS_8),
   make_tuple(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
              static_cast<TX_SIZE>(TX_16X16), TYPE_B, AOM_BITS_10),
   make_tuple(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
              static_cast<TX_SIZE>(TX_16X16), TYPE_B, AOM_BITS_12),
   make_tuple(&aom_highbd_quantize_b_32x32_c, &aom_highbd_quantize_b_32x32_avx2,
+             static_cast<TX_SIZE>(TX_32X32), TYPE_B, AOM_BITS_8),
+  make_tuple(&aom_highbd_quantize_b_32x32_c, &aom_highbd_quantize_b_32x32_avx2,
+             static_cast<TX_SIZE>(TX_32X32), TYPE_B, AOM_BITS_10),
+  make_tuple(&aom_highbd_quantize_b_32x32_c, &aom_highbd_quantize_b_32x32_avx2,
              static_cast<TX_SIZE>(TX_32X32), TYPE_B, AOM_BITS_12),
+  make_tuple(&aom_highbd_quantize_b_64x64_c, &aom_highbd_quantize_b_64x64_avx2,
+             static_cast<TX_SIZE>(TX_64X64), TYPE_B, AOM_BITS_8),
+  make_tuple(&aom_highbd_quantize_b_64x64_c, &aom_highbd_quantize_b_64x64_avx2,
+             static_cast<TX_SIZE>(TX_64X64), TYPE_B, AOM_BITS_10),
   make_tuple(&aom_highbd_quantize_b_64x64_c, &aom_highbd_quantize_b_64x64_avx2,
              static_cast<TX_SIZE>(TX_64X64), TYPE_B, AOM_BITS_12),
 #if CONFIG_QUANT_MATRIX || CONFIG_AV1_DECODER
@@ -1234,5 +1259,160 @@ INSTANTIATE_TEST_SUITE_P(
                    static_cast<TX_SIZE>(TX_32X32), TYPE_B, AOM_BITS_8)));
 
 #endif  // HAVE_AVX
+
+#if HAVE_AVX2 && CONFIG_AV1_HIGHBITDEPTH
+TEST(AVX2_HighbdQuantizeBTest, FastPathAndFallbackBoundaries) {
+  auto check_equal = [](QuantizeFunc ref_fn, QuantizeFunc simd_fn,
+                        TX_SIZE tx_size, const std::vector<tran_low_t> &coeff,
+                        const int16_t *zbin, const int16_t *round,
+                        const int16_t *quant, const int16_t *quant_shift,
+                        const int16_t *dequant) {
+    const intptr_t n_coeffs = static_cast<intptr_t>(coeff.size());
+    const SCAN_ORDER *const sc = get_default_scan(tx_size, DCT_DCT);
+    std::vector<tran_low_t> q_ref(n_coeffs, 0), dq_ref(n_coeffs, 0);
+    std::vector<tran_low_t> q_simd(n_coeffs), dq_simd(n_coeffs);
+    memset(q_simd.data(), 0x5a, n_coeffs * sizeof(*q_simd.data()));
+    memset(dq_simd.data(), 0x5a, n_coeffs * sizeof(*dq_simd.data()));
+    constexpr uint16_t kEobCanary = 0x5a5a;
+    uint16_t eob_ref = static_cast<uint16_t>(~kEobCanary);
+    uint16_t eob_simd[8];
+    for (int k = 0; k < 8; ++k) eob_simd[k] = kEobCanary;
+
+    ref_fn(coeff.data(), n_coeffs, zbin, round, quant, quant_shift,
+           q_ref.data(), dq_ref.data(), dequant, &eob_ref, sc->scan, sc->iscan);
+    API_REGISTER_STATE_CHECK(simd_fn(
+        coeff.data(), n_coeffs, zbin, round, quant, quant_shift, q_simd.data(),
+        dq_simd.data(), dequant, &eob_simd[0], sc->scan, sc->iscan));
+
+    for (intptr_t j = 0; j < n_coeffs; ++j) {
+      ASSERT_EQ(q_ref[j], q_simd[j]) << "qcoeff mismatch at " << j;
+      ASSERT_EQ(dq_ref[j], dq_simd[j]) << "dqcoeff mismatch at " << j;
+    }
+    ASSERT_EQ(eob_ref, eob_simd[0]);
+    for (int k = 1; k < 8; ++k) {
+      ASSERT_EQ(eob_simd[k], kEobCanary) << "eob_ptr overflow at +" << k;
+    }
+  };
+
+  QuanTable *qtab =
+      reinterpret_cast<QuanTable *>(aom_memalign(32, sizeof(*qtab)));
+  ASSERT_NE(qtab, nullptr);
+  const aom_bit_depth_t kBitDepths[] = { AOM_BITS_8, AOM_BITS_10, AOM_BITS_12 };
+  const int kQIndices[] = { 0, 128, 255 };
+
+  for (aom_bit_depth_t bd : kBitDepths) {
+    av1_build_quantizer(bd, 0, 0, 0, 0, 0, &qtab->quant, &qtab->dequant, 0);
+    for (int q : kQIndices) {
+      const int16_t *zbin = qtab->quant.y_zbin[q];
+      const int16_t *round = qtab->quant.y_round[q];
+      const int16_t *quant = qtab->quant.y_quant[q];
+      const int16_t *quant_shift = qtab->quant.y_quant_shift[q];
+      const int16_t *dequant = qtab->dequant.y_dequant_QTX[q];
+      const int lim0 = INT16_MAX - AOMMAX(round[0], round[1]);
+      const int lim_ac = INT16_MAX - round[1];
+      const int small_nz =
+          AOMMAX(static_cast<int>(zbin[0]), static_cast<int>(zbin[1])) + 5;
+
+      // TX_4X4: all-zero, exact 16-bit limit, chunk-0 fallback, INT16_MIN/MAX.
+      std::vector<tran_low_t> c16(16, 0);
+      check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2, TX_4X4,
+                  c16, zbin, round, quant, quant_shift, dequant);
+      const tran_low_t kEdgeVals[] = { lim0,        -lim0,     lim0 + 1,
+                                       -(lim0 + 1), INT16_MIN, INT16_MAX };
+      for (tran_low_t val : kEdgeVals) {
+        std::fill(c16.begin(), c16.end(), 0);
+        c16[0] = val;
+        c16[7] = -small_nz;
+        c16[15] = small_nz;
+        check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
+                    TX_4X4, c16, zbin, round, quant, quant_shift, dequant);
+      }
+
+      // TX_4X8 (n_coeffs == 32): exact AC 16-bit limit and mid-block fallback.
+      const tran_low_t kAcVals[] = { lim_ac,        -lim_ac,   lim_ac + 1,
+                                     -(lim_ac + 1), INT16_MIN, INT16_MAX };
+      for (tran_low_t val : kAcVals) {
+        std::vector<tran_low_t> c32(32, 0);
+        c32[0] = -small_nz;
+        c32[15] = small_nz;
+        c32[16] = val;
+        c32[31] = -small_nz;
+        check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
+                    TX_4X8, c32, zbin, round, quant, quant_shift, dequant);
+      }
+
+      // TX_16X16: mid-block fallback preserving incoming EOB (iscan[idx0] >
+      // iscan[idx1]) and extending incoming EOB.
+      const SCAN_ORDER *const sc16 = get_default_scan(TX_16X16, DCT_DCT);
+      int idx0 = 0;
+      for (int i = 1; i < 16; ++i) {
+        if (sc16->iscan[i] > sc16->iscan[idx0]) idx0 = i;
+      }
+      int idx1 = 16;
+      for (int i = 16; i < 32; ++i) {
+        if (sc16->iscan[i] < sc16->iscan[idx0]) {
+          idx1 = i;
+          break;
+        }
+      }
+      ASSERT_GT(sc16->iscan[idx0], sc16->iscan[idx1]);
+      for (tran_low_t val : { static_cast<tran_low_t>(lim_ac + 1),
+                              static_cast<tran_low_t>(-(lim_ac + 1)),
+                              static_cast<tran_low_t>(INT16_MIN) }) {
+        std::vector<tran_low_t> c256(256, 0);
+        c256[idx0] = -small_nz;
+        c256[idx1] = val;
+        check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
+                    TX_16X16, c256, zbin, round, quant, quant_shift, dequant);
+
+        std::fill(c256.begin(), c256.end(), 0);
+        c256[0] = small_nz;
+        c256[16] = val;
+        c256[48] = -val;
+        check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2,
+                    TX_16X16, c256, zbin, round, quant, quant_shift, dequant);
+      }
+
+      // Signed mixed inputs for 32x32 and 64x64 (log_scale 1 and 2).
+      const int max_mag = (1 << (7 + bd)) - 1;
+      std::vector<tran_low_t> c1024(1024, 0);
+      c1024[0] = -max_mag;
+      c1024[1] = small_nz;
+      c1024[15] = -small_nz;
+      c1024[32] = INT16_MIN;
+      c1024[255] = max_mag;
+      c1024[1023] = -small_nz;
+      check_equal(&aom_highbd_quantize_b_32x32_c,
+                  &aom_highbd_quantize_b_32x32_avx2, TX_32X32, c1024, zbin,
+                  round, quant, quant_shift, dequant);
+      check_equal(&aom_highbd_quantize_b_64x64_c,
+                  &aom_highbd_quantize_b_64x64_avx2, TX_64X64, c1024, zbin,
+                  round, quant, quant_shift, dequant);
+    }
+  }
+
+  // Synthetic can_use_16 == false fallback cases.
+  const int16_t kZbinPos[2] = { 4, 4 };
+  const int16_t kZbinZero[2] = { 0, 0 };
+  const int16_t kRoundPos[2] = { 2, 2 };
+  const int16_t kQuantGt1[2] = { 2, 2 };
+  const int16_t kQuantZero[2] = { 0, 0 };
+  const int16_t kShiftMid[2] = { 16384, 16384 };
+  const int16_t kDequantSmall[2] = { 8, 8 };
+  const int16_t kDequantBig[2] = { 1000, 1000 };
+  std::vector<tran_low_t> c_syn(16, 10);
+  c_syn[0] = -25;
+  c_syn[15] = 40;
+  check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2, TX_4X4,
+              c_syn, kZbinPos, kRoundPos, kQuantGt1, kShiftMid, kDequantSmall);
+  check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2, TX_4X4,
+              c_syn, kZbinZero, kRoundPos, kQuantZero, kShiftMid,
+              kDequantSmall);
+  check_equal(&aom_highbd_quantize_b_c, &aom_highbd_quantize_b_avx2, TX_4X4,
+              c_syn, kZbinPos, kRoundPos, kQuantZero, kShiftMid, kDequantBig);
+
+  aom_free(qtab);
+}
+#endif  // HAVE_AVX2 && CONFIG_AV1_HIGHBITDEPTH
 
 }  // namespace
