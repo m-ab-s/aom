@@ -9,7 +9,9 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <immintrin.h>
+#include <stdint.h>
 #include "config/av1_rtcd.h"
 #include "av1/common/warped_motion.h"
 #include "aom_dsp/x86/synonyms.h"
@@ -431,18 +433,25 @@ static inline void warp_horizontal_filter_alpha0_beta0_avx2(
 }
 
 static inline void unpack_weights_and_set_round_const_avx2(
-    ConvolveParams *conv_params, const int round_bits, const int offset_bits,
-    __m256i *res_sub_const, __m256i *round_bits_const, __m256i *wt) {
-  *res_sub_const =
-      _mm256_set1_epi16(-(1 << (offset_bits - conv_params->round_1)) -
-                        (1 << (offset_bits - conv_params->round_1 - 1)));
-  *round_bits_const = _mm256_set1_epi16(((1 << round_bits) >> 1));
+    const ConvolveParams *conv_params, const int round_bits,
+    const int offset_bits, __m256i *res_sub_round_const, __m256i *wt) {
+  const int res_sub_val = -(1 << (offset_bits - conv_params->round_1)) -
+                          (1 << (offset_bits - conv_params->round_1 - 1));
+  const int round_bits_val = (1 << round_bits) >> 1;
+  assert(res_sub_val + round_bits_val >= INT16_MIN &&
+         res_sub_val + round_bits_val <= INT16_MAX);
+  *res_sub_round_const =
+      _mm256_set1_epi16((int16_t)(res_sub_val + round_bits_val));
 
-  const int w0 = conv_params->fwd_offset;
-  const int w1 = conv_params->bck_offset;
-  const __m256i wt0 = _mm256_set1_epi16((short)w0);
-  const __m256i wt1 = _mm256_set1_epi16((short)w1);
-  *wt = _mm256_unpacklo_epi16(wt0, wt1);
+  if (conv_params->use_dist_wtd_comp_avg) {
+    const int w0 = conv_params->fwd_offset;
+    const int w1 = conv_params->bck_offset;
+    const __m256i wt0 = _mm256_set1_epi16((short)w0);
+    const __m256i wt1 = _mm256_set1_epi16((short)w1);
+    *wt = _mm256_unpacklo_epi16(wt0, wt1);
+  } else {
+    *wt = _mm256_setzero_si256();
+  }
 }
 
 static inline void prepare_vertical_filter_coeffs_avx2(int gamma, int delta,
@@ -659,12 +668,14 @@ static inline void filter_src_pixels_vertical_avx2(__m256i *horz_out,
 
 static inline void store_vertical_filter_output_avx2(
     const __m256i *res_lo, const __m256i *res_hi, const __m256i *res_add_const,
-    const __m256i *wt, const __m256i *res_sub_const,
-    const __m256i *round_bits_const, uint8_t *pred, ConvolveParams *conv_params,
-    int i, int j, int k, const int reduce_bits_vert, int p_stride, int p_width,
+    const __m256i *wt, const __m256i *res_sub_round_const, uint8_t *pred,
+    ConvolveParams *conv_params, int i, int j, int k,
+    const int reduce_bits_vert, int p_stride, int p_width,
     const int round_bits) {
-  __m256i res_lo_1 = *res_lo;
-  __m256i res_hi_1 = *res_hi;
+  const __m256i res_lo_round = _mm256_srai_epi32(
+      _mm256_add_epi32(*res_lo, *res_add_const), reduce_bits_vert);
+  const __m256i res_hi_round = _mm256_srai_epi32(
+      _mm256_add_epi32(*res_hi, *res_add_const), reduce_bits_vert);
 
   if (conv_params->is_compound) {
     __m128i *const p_0 =
@@ -672,93 +683,56 @@ static inline void store_vertical_filter_output_avx2(
     __m128i *const p_1 =
         (__m128i *)&conv_params
             ->dst[(i + (k + 1) + 4) * conv_params->dst_stride + j];
+    // temp_16: lane 0 = row k px 0-7, lane 1 = row k+1 px 0-7.
+    const __m256i temp_16 = _mm256_packus_epi32(res_lo_round, res_hi_round);
 
-    res_lo_1 = _mm256_srai_epi32(_mm256_add_epi32(res_lo_1, *res_add_const),
-                                 reduce_bits_vert);
-
-    const __m256i temp_lo_16 = _mm256_packus_epi32(res_lo_1, res_lo_1);
-    __m256i res_lo_16;
     if (conv_params->do_average) {
-      __m128i *const dst8_0 = (__m128i *)&pred[(i + k + 4) * p_stride + j];
-      __m128i *const dst8_1 =
-          (__m128i *)&pred[(i + (k + 1) + 4) * p_stride + j];
-      const __m128i p_16_0 = _mm_loadl_epi64(p_0);
-      const __m128i p_16_1 = _mm_loadl_epi64(p_1);
+      uint8_t *const dst8_0 = &pred[(i + k + 4) * p_stride + j];
+      uint8_t *const dst8_1 = &pred[(i + (k + 1) + 4) * p_stride + j];
+      const __m128i p_16_0 =
+          (p_width > 4) ? _mm_loadu_si128(p_0) : _mm_loadl_epi64(p_0);
+      const __m128i p_16_1 =
+          (p_width > 4) ? _mm_loadu_si128(p_1) : _mm_loadl_epi64(p_1);
       const __m256i p_16 =
           _mm256_inserti128_si256(_mm256_castsi128_si256(p_16_0), p_16_1, 1);
+      __m256i res_16;
       if (conv_params->use_dist_wtd_comp_avg) {
-        const __m256i p_16_lo = _mm256_unpacklo_epi16(p_16, temp_lo_16);
+        const __m256i p_16_lo = _mm256_unpacklo_epi16(p_16, temp_16);
+        const __m256i p_16_hi = _mm256_unpackhi_epi16(p_16, temp_16);
         const __m256i wt_res_lo = _mm256_madd_epi16(p_16_lo, *wt);
-        const __m256i shifted_32 =
+        const __m256i wt_res_hi = _mm256_madd_epi16(p_16_hi, *wt);
+        const __m256i shifted_lo_32 =
             _mm256_srai_epi32(wt_res_lo, DIST_PRECISION_BITS);
-        res_lo_16 = _mm256_packus_epi32(shifted_32, shifted_32);
+        const __m256i shifted_hi_32 =
+            _mm256_srai_epi32(wt_res_hi, DIST_PRECISION_BITS);
+        res_16 = _mm256_packus_epi32(shifted_lo_32, shifted_hi_32);
       } else {
-        res_lo_16 = _mm256_srai_epi16(_mm256_add_epi16(p_16, temp_lo_16), 1);
+        res_16 = _mm256_srai_epi16(_mm256_add_epi16(p_16, temp_16), 1);
       }
-      res_lo_16 = _mm256_add_epi16(res_lo_16, *res_sub_const);
-      res_lo_16 = _mm256_srai_epi16(
-          _mm256_add_epi16(res_lo_16, *round_bits_const), round_bits);
-      const __m256i res_8_lo = _mm256_packus_epi16(res_lo_16, res_lo_16);
-      const __m128i res_8_lo_0 = _mm256_castsi256_si128(res_8_lo);
-      const __m128i res_8_lo_1 = _mm256_extracti128_si256(res_8_lo, 1);
-      *(int *)dst8_0 = _mm_cvtsi128_si32(res_8_lo_0);
-      *(int *)dst8_1 = _mm_cvtsi128_si32(res_8_lo_1);
-    } else {
-      const __m128i temp_lo_16_0 = _mm256_castsi256_si128(temp_lo_16);
-      const __m128i temp_lo_16_1 = _mm256_extracti128_si256(temp_lo_16, 1);
-      _mm_storel_epi64(p_0, temp_lo_16_0);
-      _mm_storel_epi64(p_1, temp_lo_16_1);
-    }
-    if (p_width > 4) {
-      __m128i *const p4_0 =
-          (__m128i *)&conv_params
-              ->dst[(i + k + 4) * conv_params->dst_stride + j + 4];
-      __m128i *const p4_1 =
-          (__m128i *)&conv_params
-              ->dst[(i + (k + 1) + 4) * conv_params->dst_stride + j + 4];
-      res_hi_1 = _mm256_srai_epi32(_mm256_add_epi32(res_hi_1, *res_add_const),
-                                   reduce_bits_vert);
-      const __m256i temp_hi_16 = _mm256_packus_epi32(res_hi_1, res_hi_1);
-      __m256i res_hi_16;
-      if (conv_params->do_average) {
-        __m128i *const dst8_4_0 =
-            (__m128i *)&pred[(i + k + 4) * p_stride + j + 4];
-        __m128i *const dst8_4_1 =
-            (__m128i *)&pred[(i + (k + 1) + 4) * p_stride + j + 4];
-        const __m128i p4_16_0 = _mm_loadl_epi64(p4_0);
-        const __m128i p4_16_1 = _mm_loadl_epi64(p4_1);
-        const __m256i p4_16 = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(p4_16_0), p4_16_1, 1);
-        if (conv_params->use_dist_wtd_comp_avg) {
-          const __m256i p_16_hi = _mm256_unpacklo_epi16(p4_16, temp_hi_16);
-          const __m256i wt_res_hi = _mm256_madd_epi16(p_16_hi, *wt);
-          const __m256i shifted_32 =
-              _mm256_srai_epi32(wt_res_hi, DIST_PRECISION_BITS);
-          res_hi_16 = _mm256_packus_epi32(shifted_32, shifted_32);
-        } else {
-          res_hi_16 = _mm256_srai_epi16(_mm256_add_epi16(p4_16, temp_hi_16), 1);
-        }
-        res_hi_16 = _mm256_add_epi16(res_hi_16, *res_sub_const);
-        res_hi_16 = _mm256_srai_epi16(
-            _mm256_add_epi16(res_hi_16, *round_bits_const), round_bits);
-        __m256i res_8_hi = _mm256_packus_epi16(res_hi_16, res_hi_16);
-        const __m128i res_8_hi_0 = _mm256_castsi256_si128(res_8_hi);
-        const __m128i res_8_hi_1 = _mm256_extracti128_si256(res_8_hi, 1);
-        *(int *)dst8_4_0 = _mm_cvtsi128_si32(res_8_hi_0);
-        *(int *)dst8_4_1 = _mm_cvtsi128_si32(res_8_hi_1);
+      res_16 = _mm256_srai_epi16(_mm256_add_epi16(res_16, *res_sub_round_const),
+                                 round_bits);
+      const __m256i res_8 = _mm256_packus_epi16(res_16, res_16);
+      const __m128i res_8_0 = _mm256_castsi256_si128(res_8);
+      const __m128i res_8_1 = _mm256_extracti128_si256(res_8, 1);
+      if (p_width > 4) {
+        xx_storel_64(dst8_0, res_8_0);
+        xx_storel_64(dst8_1, res_8_1);
       } else {
-        const __m128i temp_hi_16_0 = _mm256_castsi256_si128(temp_hi_16);
-        const __m128i temp_hi_16_1 = _mm256_extracti128_si256(temp_hi_16, 1);
-        _mm_storel_epi64(p4_0, temp_hi_16_0);
-        _mm_storel_epi64(p4_1, temp_hi_16_1);
+        xx_storel_32(dst8_0, res_8_0);
+        xx_storel_32(dst8_1, res_8_1);
+      }
+    } else {
+      const __m128i temp_16_0 = _mm256_castsi256_si128(temp_16);
+      const __m128i temp_16_1 = _mm256_extracti128_si256(temp_16, 1);
+      if (p_width > 4) {
+        _mm_storeu_si128(p_0, temp_16_0);
+        _mm_storeu_si128(p_1, temp_16_1);
+      } else {
+        _mm_storel_epi64(p_0, temp_16_0);
+        _mm_storel_epi64(p_1, temp_16_1);
       }
     }
   } else {
-    const __m256i res_lo_round = _mm256_srai_epi32(
-        _mm256_add_epi32(res_lo_1, *res_add_const), reduce_bits_vert);
-    const __m256i res_hi_round = _mm256_srai_epi32(
-        _mm256_add_epi32(res_hi_1, *res_add_const), reduce_bits_vert);
-
     const __m256i res_16bit = _mm256_packs_epi32(res_lo_round, res_hi_round);
     const __m256i res_8bit = _mm256_packus_epi16(res_16bit, res_16bit);
     const __m128i res_8bit0 = _mm256_castsi256_si128(res_8bit);
@@ -783,8 +757,7 @@ static inline void warp_vertical_filter_avx2(
     int16_t gamma, int16_t delta, int p_height, int p_stride, int p_width,
     int i, int j, int sy4, const int reduce_bits_vert,
     const __m256i *res_add_const, const int round_bits,
-    const __m256i *res_sub_const, const __m256i *round_bits_const,
-    const __m256i *wt) {
+    const __m256i *res_sub_round_const, const __m256i *wt) {
   int k, row = 0;
   __m256i src[8];
   const __m256i src_0 = horz_out[0];
@@ -812,10 +785,9 @@ static inline void warp_vertical_filter_avx2(
     __m256i res_lo, res_hi;
     filter_src_pixels_vertical_avx2(horz_out, src, coeffs, &res_lo, &res_hi,
                                     row);
-    store_vertical_filter_output_avx2(&res_lo, &res_hi, res_add_const, wt,
-                                      res_sub_const, round_bits_const, pred,
-                                      conv_params, i, j, k, reduce_bits_vert,
-                                      p_stride, p_width, round_bits);
+    store_vertical_filter_output_avx2(
+        &res_lo, &res_hi, res_add_const, wt, res_sub_round_const, pred,
+        conv_params, i, j, k, reduce_bits_vert, p_stride, p_width, round_bits);
     src[0] = src[2];
     src[2] = src[4];
     src[4] = src[6];
@@ -832,8 +804,7 @@ static inline void warp_vertical_filter_gamma0_avx2(
     int16_t gamma, int16_t delta, int p_height, int p_stride, int p_width,
     int i, int j, int sy4, const int reduce_bits_vert,
     const __m256i *res_add_const, const int round_bits,
-    const __m256i *res_sub_const, const __m256i *round_bits_const,
-    const __m256i *wt) {
+    const __m256i *res_sub_round_const, const __m256i *wt) {
   (void)gamma;
   int k, row = 0;
   __m256i src[8];
@@ -862,10 +833,9 @@ static inline void warp_vertical_filter_gamma0_avx2(
     __m256i res_lo, res_hi;
     filter_src_pixels_vertical_avx2(horz_out, src, coeffs, &res_lo, &res_hi,
                                     row);
-    store_vertical_filter_output_avx2(&res_lo, &res_hi, res_add_const, wt,
-                                      res_sub_const, round_bits_const, pred,
-                                      conv_params, i, j, k, reduce_bits_vert,
-                                      p_stride, p_width, round_bits);
+    store_vertical_filter_output_avx2(
+        &res_lo, &res_hi, res_add_const, wt, res_sub_round_const, pred,
+        conv_params, i, j, k, reduce_bits_vert, p_stride, p_width, round_bits);
     src[0] = src[2];
     src[2] = src[4];
     src[4] = src[6];
@@ -881,8 +851,7 @@ static inline void warp_vertical_filter_delta0_avx2(
     int16_t gamma, int16_t delta, int p_height, int p_stride, int p_width,
     int i, int j, int sy4, const int reduce_bits_vert,
     const __m256i *res_add_const, const int round_bits,
-    const __m256i *res_sub_const, const __m256i *round_bits_const,
-    const __m256i *wt) {
+    const __m256i *res_sub_round_const, const __m256i *wt) {
   (void)delta;
   int k, row = 0;
   __m256i src[8], coeffs[8];
@@ -910,10 +879,9 @@ static inline void warp_vertical_filter_delta0_avx2(
     __m256i res_lo, res_hi;
     filter_src_pixels_vertical_avx2(horz_out, src, coeffs, &res_lo, &res_hi,
                                     row);
-    store_vertical_filter_output_avx2(&res_lo, &res_hi, res_add_const, wt,
-                                      res_sub_const, round_bits_const, pred,
-                                      conv_params, i, j, k, reduce_bits_vert,
-                                      p_stride, p_width, round_bits);
+    store_vertical_filter_output_avx2(
+        &res_lo, &res_hi, res_add_const, wt, res_sub_round_const, pred,
+        conv_params, i, j, k, reduce_bits_vert, p_stride, p_width, round_bits);
     src[0] = src[2];
     src[2] = src[4];
     src[4] = src[6];
@@ -929,8 +897,7 @@ static inline void warp_vertical_filter_gamma0_delta0_avx2(
     int16_t gamma, int16_t delta, int p_height, int p_stride, int p_width,
     int i, int j, int sy4, const int reduce_bits_vert,
     const __m256i *res_add_const, const int round_bits,
-    const __m256i *res_sub_const, const __m256i *round_bits_const,
-    const __m256i *wt) {
+    const __m256i *res_sub_round_const, const __m256i *wt) {
   (void)gamma;
   int k, row = 0;
   __m256i src[8], coeffs[8];
@@ -958,10 +925,9 @@ static inline void warp_vertical_filter_gamma0_delta0_avx2(
     __m256i res_lo, res_hi;
     filter_src_pixels_vertical_avx2(horz_out, src, coeffs, &res_lo, &res_hi,
                                     row);
-    store_vertical_filter_output_avx2(&res_lo, &res_hi, res_add_const, wt,
-                                      res_sub_const, round_bits_const, pred,
-                                      conv_params, i, j, k, reduce_bits_vert,
-                                      p_stride, p_width, round_bits);
+    store_vertical_filter_output_avx2(
+        &res_lo, &res_hi, res_add_const, wt, res_sub_round_const, pred,
+        conv_params, i, j, k, reduce_bits_vert, p_stride, p_width, round_bits);
     src[0] = src[2];
     src[2] = src[4];
     src[4] = src[6];
@@ -977,28 +943,27 @@ static inline void prepare_warp_vertical_filter_avx2(
     int16_t gamma, int16_t delta, int p_height, int p_stride, int p_width,
     int i, int j, int sy4, const int reduce_bits_vert,
     const __m256i *res_add_const, const int round_bits,
-    const __m256i *res_sub_const, const __m256i *round_bits_const,
-    const __m256i *wt) {
+    const __m256i *res_sub_round_const, const __m256i *wt) {
   if (gamma == 0 && delta == 0)
     warp_vertical_filter_gamma0_delta0_avx2(
         pred, horz_out, conv_params, gamma, delta, p_height, p_stride, p_width,
-        i, j, sy4, reduce_bits_vert, res_add_const, round_bits, res_sub_const,
-        round_bits_const, wt);
+        i, j, sy4, reduce_bits_vert, res_add_const, round_bits,
+        res_sub_round_const, wt);
   else if (gamma == 0 && delta != 0)
-    warp_vertical_filter_gamma0_avx2(
-        pred, horz_out, conv_params, gamma, delta, p_height, p_stride, p_width,
-        i, j, sy4, reduce_bits_vert, res_add_const, round_bits, res_sub_const,
-        round_bits_const, wt);
+    warp_vertical_filter_gamma0_avx2(pred, horz_out, conv_params, gamma, delta,
+                                     p_height, p_stride, p_width, i, j, sy4,
+                                     reduce_bits_vert, res_add_const,
+                                     round_bits, res_sub_round_const, wt);
   else if (gamma != 0 && delta == 0)
-    warp_vertical_filter_delta0_avx2(
-        pred, horz_out, conv_params, gamma, delta, p_height, p_stride, p_width,
-        i, j, sy4, reduce_bits_vert, res_add_const, round_bits, res_sub_const,
-        round_bits_const, wt);
+    warp_vertical_filter_delta0_avx2(pred, horz_out, conv_params, gamma, delta,
+                                     p_height, p_stride, p_width, i, j, sy4,
+                                     reduce_bits_vert, res_add_const,
+                                     round_bits, res_sub_round_const, wt);
   else
     warp_vertical_filter_avx2(pred, horz_out, conv_params, gamma, delta,
                               p_height, p_stride, p_width, i, j, sy4,
                               reduce_bits_vert, res_add_const, round_bits,
-                              res_sub_const, round_bits_const, wt);
+                              res_sub_round_const, wt);
 }
 
 static inline void prepare_warp_horizontal_filter_avx2(
@@ -1038,6 +1003,8 @@ void av1_warp_affine_avx2(const int32_t *mat, const uint8_t *ref, int width,
                                    ? conv_params->round_1
                                    : 2 * FILTER_BITS - reduce_bits_horiz;
   const int offset_bits_horiz = bd + FILTER_BITS - 1;
+  assert(width > 0 && height > 0);
+  assert(IMPLIES(conv_params->is_compound, p_width == 4 || p_width >= 8));
   assert(IMPLIES(conv_params->is_compound, conv_params->dst != NULL));
 
   const int offset_bits_vert = bd + 2 * FILTER_BITS - reduce_bits_horiz;
@@ -1053,13 +1020,14 @@ void av1_warp_affine_avx2(const int32_t *mat, const uint8_t *ref, int width,
       (1 << offset_bits_horiz) + ((1 << reduce_bits_horiz) >> 1));
   const __m128i shift = _mm_cvtsi32_si128(reduce_bits_horiz);
 
-  __m256i res_sub_const, round_bits_const, wt;
-  unpack_weights_and_set_round_const_avx2(conv_params, round_bits, offset_bits,
-                                          &res_sub_const, &round_bits_const,
-                                          &wt);
-
+  __m256i res_sub_round_const = _mm256_setzero_si256();
+  __m256i wt = _mm256_setzero_si256();
   __m256i res_add_const_1;
-  if (conv_params->is_compound == 1) {
+  if (conv_params->is_compound) {
+    if (conv_params->do_average) {
+      unpack_weights_and_set_round_const_avx2(
+          conv_params, round_bits, offset_bits, &res_sub_round_const, &wt);
+    }
     res_add_const_1 = _mm256_add_epi32(reduce_bits_vert_const, res_add_const);
   } else {
     res_add_const_1 = _mm256_set1_epi32(-(1 << (bd + reduce_bits_vert - 1)) +
@@ -1109,41 +1077,25 @@ void av1_warp_affine_avx2(const int32_t *mat, const uint8_t *ref, int width,
       // would be taken from the leftmost/rightmost column, then we can
       // skip the expensive horizontal filter.
 
-      if (ix4 <= -7) {
+      if (ix4 <= -7 || ix4 >= width + 6) {
+        const uint8_t *const ref_edge = ref + ((ix4 <= -7) ? 0 : (width - 1));
         int iy, row = 0;
         for (k = -7; k <= (AOMMIN(8, p_height - i) - 2); k += 2) {
           iy = iy4 + k;
           iy = clamp(iy, 0, height - 1);
           const __m256i temp_0 =
-              _mm256_set1_epi16(const4 + ref[iy * stride] * const5);
+              _mm256_set1_epi16(const4 + ref_edge[iy * stride] * const5);
           iy = iy4 + k + 1;
           iy = clamp(iy, 0, height - 1);
           const __m256i temp_1 =
-              _mm256_set1_epi16(const4 + ref[iy * stride] * const5);
-          horz_out[row] = _mm256_blend_epi32(temp_0, temp_1, 0xf0);
-          row += 1;
-        }
-        iy = iy4 + k;
-        iy = clamp(iy, 0, height - 1);
-        horz_out[row] = _mm256_set1_epi16(const4 + ref[iy * stride] * const5);
-      } else if (ix4 >= width + 6) {
-        int iy, row = 0;
-        for (k = -7; k <= (AOMMIN(8, p_height - i) - 2); k += 2) {
-          iy = iy4 + k;
-          iy = clamp(iy, 0, height - 1);
-          const __m256i temp_0 = _mm256_set1_epi16(
-              const4 + ref[iy * stride + (width - 1)] * const5);
-          iy = iy4 + k + 1;
-          iy = clamp(iy, 0, height - 1);
-          const __m256i temp_1 = _mm256_set1_epi16(
-              const4 + ref[iy * stride + (width - 1)] * const5);
+              _mm256_set1_epi16(const4 + ref_edge[iy * stride] * const5);
           horz_out[row] = _mm256_blend_epi32(temp_0, temp_1, 0xf0);
           row += 1;
         }
         iy = iy4 + k;
         iy = clamp(iy, 0, height - 1);
         horz_out[row] =
-            _mm256_set1_epi16(const4 + ref[iy * stride + (width - 1)] * const5);
+            _mm256_set1_epi16(const4 + ref_edge[iy * stride] * const5);
       } else if (((ix4 - 7) < 0) || ((ix4 + 9) > width)) {
         const int out_of_boundary_left = -(ix4 - 6);
         const int out_of_boundary_right = (ix4 + 8) - width;
@@ -1206,7 +1158,7 @@ void av1_warp_affine_avx2(const int32_t *mat, const uint8_t *ref, int width,
       prepare_warp_vertical_filter_avx2(
           pred, horz_out, conv_params, gamma, delta, p_height, p_stride,
           p_width, i, j, sy4, reduce_bits_vert, &res_add_const_1, round_bits,
-          &res_sub_const, &round_bits_const, &wt);
+          &res_sub_round_const, &wt);
     }
   }
 }
