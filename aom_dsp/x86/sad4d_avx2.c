@@ -8,6 +8,7 @@
  * Media Patent License 1.0 was not distributed with this source code in the
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
+#include <assert.h>
 #include <immintrin.h>  // AVX2
 #include <limits.h>
 #include <string.h>
@@ -985,3 +986,132 @@ int aom_masked_sad_x4d_thresh_avx2(const uint8_t *src, int src_stride,
   }
   return sad4d_finish_128(q0, q1, q2, q3, vthresh, res);
 }
+
+static AOM_FORCE_INLINE __m256i sad8x1x4d_row(const uint8_t *src,
+                                              const uint8_t *r0,
+                                              const uint8_t *r1,
+                                              const uint8_t *r2,
+                                              const uint8_t *r3) {
+  // ymm = {ref0 row | ref1 row || ref2 row | ref3 row} vs. src row broadcast
+  // to all 4 qwords; each _mm256_sad_epu8 qword accumulates one ref's SAD.
+  const __m128i r01 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)r0),
+                                         _mm_loadl_epi64((const __m128i *)r1));
+  const __m128i r23 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)r2),
+                                         _mm_loadl_epi64((const __m128i *)r3));
+  const __m256i ref_reg =
+      _mm256_inserti128_si256(_mm256_castsi128_si256(r01), r23, 1);
+  const __m256i src_reg =
+      _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)src));
+  return _mm256_sad_epu8(ref_reg, src_reg);
+}
+
+static AOM_FORCE_INLINE void aom_sad8xNx4d_avx2(
+    int N, const uint8_t *src, int src_stride, const uint8_t *r0,
+    const uint8_t *r1, const uint8_t *r2, const uint8_t *r3, int ref_stride,
+    uint32_t res[4]) {
+  assert(N == 8 || N == 16 || N == 32);
+
+  __m256i sum = sad8x1x4d_row(src, r0, r1, r2, r3);
+
+  for (int i = 1; i < N; ++i) {
+    src += src_stride;
+    r0 += ref_stride;
+    r1 += ref_stride;
+    r2 += ref_stride;
+    r3 += ref_stride;
+    sum = _mm256_add_epi32(sum, sad8x1x4d_row(src, r0, r1, r2, r3));
+  }
+  // Each 64-bit lane holds one ref's 32-bit SAD in its low dword; pack dwords
+  // [0, 2 | 4, 6] into the low 128 bits as [res[0], res[1], res[2], res[3]].
+  const __m256i packed = _mm256_permute4x64_epi64(
+      _mm256_shuffle_epi32(sum, _MM_SHUFFLE(0, 0, 2, 0)),
+      _MM_SHUFFLE(0, 0, 2, 0));
+  _mm_storeu_si128((__m128i *)res, _mm256_castsi256_si128(packed));
+}
+
+#define SAD8XNX4_AVX2(n)                                                   \
+  void aom_sad8x##n##x4d_avx2(const uint8_t *src, int src_stride,          \
+                              const uint8_t *const ref[4], int ref_stride, \
+                              uint32_t res[4]) {                           \
+    aom_sad8xNx4d_avx2(n, src, src_stride, ref[0], ref[1], ref[2], ref[3], \
+                       ref_stride, res);                                   \
+  }
+
+// No 8x4 AVX2 version: aom_sad8x4x4d_sse2 is faster on 4 rows.
+SAD8XNX4_AVX2(8)
+SAD8XNX4_AVX2(16)
+#if !CONFIG_REALTIME_ONLY
+SAD8XNX4_AVX2(32)
+#endif  // !CONFIG_REALTIME_ONLY
+
+static AOM_FORCE_INLINE void sad4x4_accum_step(
+    const uint8_t *src, int src_stride, const uint8_t *r0, const uint8_t *r1,
+    const uint8_t *r2, const uint8_t *r3, int ref_stride, __m128i *q0,
+    __m128i *q1, __m128i *q2, __m128i *q3) {
+  const __m128i sv = load_4x4_sad(src, src_stride);
+  *q0 = _mm_add_epi32(*q0, _mm_sad_epu8(load_4x4_sad(r0, ref_stride), sv));
+  *q1 = _mm_add_epi32(*q1, _mm_sad_epu8(load_4x4_sad(r1, ref_stride), sv));
+  *q2 = _mm_add_epi32(*q2, _mm_sad_epu8(load_4x4_sad(r2, ref_stride), sv));
+  *q3 = _mm_add_epi32(*q3, _mm_sad_epu8(load_4x4_sad(r3, ref_stride), sv));
+}
+
+static AOM_FORCE_INLINE void aom_sad4xNx4d_avx2(
+    int N, const uint8_t *src, int src_stride, const uint8_t *r0,
+    const uint8_t *r1, const uint8_t *r2, const uint8_t *r3, int ref_stride,
+    uint32_t res[4]) {
+  assert(N == 4 || N == 8 || N == 16);
+
+  // Pure 128-bit VEX steps avoid cross-lane shuffles and vzeroupper: each xmm
+  // holds 4 rows x 4 px, yielding two 64-bit partial SADs per ref. Explicitly
+  // unroll 4-row chunks so GCC does not emit a dead stride == 1 loop clone.
+  const __m128i sv0 = load_4x4_sad(src, src_stride);
+  __m128i q0 = _mm_sad_epu8(load_4x4_sad(r0, ref_stride), sv0);
+  __m128i q1 = _mm_sad_epu8(load_4x4_sad(r1, ref_stride), sv0);
+  __m128i q2 = _mm_sad_epu8(load_4x4_sad(r2, ref_stride), sv0);
+  __m128i q3 = _mm_sad_epu8(load_4x4_sad(r3, ref_stride), sv0);
+
+  if (N >= 8) {
+    src += 4 * src_stride;
+    r0 += 4 * ref_stride;
+    r1 += 4 * ref_stride;
+    r2 += 4 * ref_stride;
+    r3 += 4 * ref_stride;
+    sad4x4_accum_step(src, src_stride, r0, r1, r2, r3, ref_stride, &q0, &q1,
+                      &q2, &q3);
+  }
+  if (N == 16) {
+    src += 4 * src_stride;
+    r0 += 4 * ref_stride;
+    r1 += 4 * ref_stride;
+    r2 += 4 * ref_stride;
+    r3 += 4 * ref_stride;
+    sad4x4_accum_step(src, src_stride, r0, r1, r2, r3, ref_stride, &q0, &q1,
+                      &q2, &q3);
+    src += 4 * src_stride;
+    r0 += 4 * ref_stride;
+    r1 += 4 * ref_stride;
+    r2 += 4 * ref_stride;
+    r3 += 4 * ref_stride;
+    sad4x4_accum_step(src, src_stride, r0, r1, r2, r3, ref_stride, &q0, &q1,
+                      &q2, &q3);
+  }
+  const __m128i q01 = _mm_or_si128(q0, _mm_slli_epi64(q1, 32));
+  const __m128i q23 = _mm_or_si128(q2, _mm_slli_epi64(q3, 32));
+  const __m128i lo = _mm_unpacklo_epi64(q01, q23);
+  const __m128i hi = _mm_unpackhi_epi64(q01, q23);
+  _mm_storeu_si128((__m128i *)res, _mm_add_epi32(lo, hi));
+}
+
+#define SAD4XNX4_AVX2(n)                                                   \
+  void aom_sad4x##n##x4d_avx2(const uint8_t *src, int src_stride,          \
+                              const uint8_t *const ref[4], int ref_stride, \
+                              uint32_t res[4]) {                           \
+    aom_sad4xNx4d_avx2(n, src, src_stride, ref[0], ref[1], ref[2], ref[3], \
+                       ref_stride, res);                                   \
+  }
+
+SAD4XNX4_AVX2(4)
+SAD4XNX4_AVX2(8)
+#if !CONFIG_REALTIME_ONLY
+SAD4XNX4_AVX2(16)
+#endif  // !CONFIG_REALTIME_ONLY
