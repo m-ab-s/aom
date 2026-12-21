@@ -292,7 +292,9 @@ static AOM_NOINLINE int predict_skip_txfm(const AV1_COMP *cpi, MACROBLOCK *x,
 
   *dist = av1_pixel_diff_dist(x, 0, 0, 0, bsize, bsize, NULL);
 
-  const int64_t mse = *dist / bw / bh;
+  assert(*dist >= 0);
+  const int64_t mse =
+      (int64_t)((uint64_t)(*dist) >> num_pels_log2_lookup[bsize]);
   // Normalized quantizer takes the transform upscaling factor (8 for tx size
   // smaller than 32) into account.
   const int16_t normalized_dc_q = dc_q >> 3;
@@ -324,18 +326,24 @@ static AOM_NOINLINE int predict_skip_txfm(const AV1_COMP *cpi, MACROBLOCK *x,
   const uint32_t max_qcoef_thresh = skip_pred_threshold[bd_idx][bsize];
   const int16_t *src_diff = x->plane[0].src_diff;
   const int n_coeff = tx_w * tx_h;
+  assert(n_coeff % 16 == 0);
   const int16_t ac_q = av1_ac_quant_QTX(x->qindex, 0, xd->bd);
   const uint32_t dc_thresh = max_qcoef_thresh * dc_q;
   const uint32_t ac_thresh = max_qcoef_thresh * ac_q;
+  assert(ac_thresh >= dc_thresh);
+  const int32_t ac_coef_thresh = (int32_t)((ac_thresh + 127) >> 7);
   for (int row = 0; row < bh; row += tx_h) {
     for (int col = 0; col < bw; col += tx_w) {
       av1_fwd_txfm(src_diff + col, coefs, bw, &param);
       // Operating on TX domain, not pixels; we want the QTX quantizers
       const uint32_t dc_coef = (((uint32_t)abs(coefs[0])) << 7);
       if (dc_coef >= dc_thresh) return 0;
-      for (int i = 1; i < n_coeff; ++i) {
-        const uint32_t ac_coef = (((uint32_t)abs(coefs[i])) << 7);
-        if (ac_coef >= ac_thresh) return 0;
+      for (int i = 0; i < n_coeff; i += 16) {
+        int32_t any_ge = 0;
+        for (int k = 0; k < 16; ++k) {
+          any_ge |= abs(coefs[i + k]) >= ac_coef_thresh;
+        }
+        if (any_ge) return 0;
       }
     }
     src_diff += tx_h * bw;
@@ -4626,6 +4634,12 @@ int64_t av1_estimate_txfm_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
   av1_zero(t_above);
   av1_zero(t_left);
   av1_get_entropy_contexts(bs, &xd->plane[0], t_above, t_left);
+  TxfmParam txfm_param;
+  QUANT_PARAM quant_param;
+  av1_setup_xform(&cpi->common, x, tx_size, DCT_DCT, &txfm_param);
+  av1_setup_quant(tx_size, 0, AV1_XFORM_QUANT_B, 0, &quant_param);
+  const SCAN_ORDER *const scan_order =
+      get_scan(txfm_param.tx_size, txfm_param.tx_type);
   int i = 0;
   for (int blk_row = 0; blk_row < max_blocks_high && !incomplete_exit;
        blk_row += txh_unit) {
@@ -4643,10 +4657,6 @@ int64_t av1_estimate_txfm_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
       TXB_CTX txb_ctx;
       get_txb_ctx_fast(bs, tx_size, 0, a, l, &txb_ctx);
 
-      TxfmParam txfm_param;
-      QUANT_PARAM quant_param;
-      av1_setup_xform(&cpi->common, x, tx_size, DCT_DCT, &txfm_param);
-      av1_setup_quant(tx_size, 0, AV1_XFORM_QUANT_B, 0, &quant_param);
       av1_subtract_txb(x, PLANE_TYPE_Y, bs, blk_col, blk_row, tx_size, DCT_DCT,
                        cpi->do_border_pad);
 
@@ -4656,8 +4666,6 @@ int64_t av1_estimate_txfm_yrd(const AV1_COMP *const cpi, MACROBLOCK *x,
       this_rd_stats.rate =
           cost_coeffs(x, 0, i, tx_size, txfm_param.tx_type, &txb_ctx, 0);
 
-      const SCAN_ORDER *const scan_order =
-          get_scan(txfm_param.tx_size, txfm_param.tx_type);
       dist_block_tx_domain(x, 0, i, tx_size, quant_param.qmatrix,
                            scan_order->scan, &this_rd_stats.dist,
                            &this_rd_stats.sse);
