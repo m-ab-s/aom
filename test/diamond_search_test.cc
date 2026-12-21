@@ -511,7 +511,8 @@ TEST(AVX2_DiamondSearchTest, TieBreakingAndEdgeCases) {
   ACMRandom rnd(ACMRandom::DeterministicSeed());
   constexpr int kEdgePattern = kNumPatterns - 1;
   const BLOCK_SIZE sizes[] = {
-    BLOCK_4X4,   BLOCK_8X8,   BLOCK_16X8,  BLOCK_16X16,
+    BLOCK_4X4,   BLOCK_4X8,   BLOCK_4X16,  BLOCK_8X4,
+    BLOCK_8X8,   BLOCK_8X32,  BLOCK_16X8,  BLOCK_16X16,
     BLOCK_16X32, BLOCK_32X32, BLOCK_64X64, BLOCK_128X128,
   };
   for (BLOCK_SIZE bsize : sizes) {
@@ -523,12 +524,18 @@ TEST(AVX2_DiamondSearchTest, TieBreakingAndEdgeCases) {
               /*tight_bounds=*/false, /*null_second_best=*/false,
               /*tie_test=*/true, /*misalign=*/3, /*tot_steps_override=*/-1,
               /*start_sad_override=*/0U, &rnd);
-      // UINT_MAX and INT_MAX initial SADs + tot_steps == 0.
+      // UINT_MAX, saturating-zero sad_th (start_sad < min_mvcost), and
+      // INT_MAX initial SADs + tot_steps == 0.
       RunCase(av1_diamond_search_sad_avx2, bsize, /*is_hbd=*/0, /*bd=*/8,
               is_skip, MV_COST_ENTROPY, /*pattern_kind=*/kEdgePattern,
               /*tight_bounds=*/false, /*null_second_best=*/true,
               /*tie_test=*/false, /*misalign=*/5, /*tot_steps_override=*/-1,
               UINT_MAX, &rnd);
+      RunCase(av1_diamond_search_sad_avx2, bsize, /*is_hbd=*/0, /*bd=*/8,
+              is_skip, MV_COST_ENTROPY, /*pattern_kind=*/0,
+              /*tight_bounds=*/false, /*null_second_best=*/false,
+              /*tie_test=*/false, /*misalign=*/2, /*tot_steps_override=*/-1,
+              /*start_sad_override=*/1U, &rnd);
       RunCase(av1_diamond_search_sad_avx2, bsize, /*is_hbd=*/0, /*bd=*/8,
               is_skip, MV_COST_ENTROPY, /*pattern_kind=*/0,
               /*tight_bounds=*/false, /*null_second_best=*/false,
@@ -615,16 +622,19 @@ TEST(AVX2_DiamondSearchTest, AllHighBdBlockSizesAndBitDepths) {
 
 TEST(AVX2_DiamondSearchTest, HighBdExtremeContrast12Bit) {
   // Verify 0 vs 4095 pixel differences do not overflow 16-bit/32-bit HBD lanes,
-  // including 4x4/8x8 16-bit pair-folding (8 * 4095 = 32760 <= INT16_MAX),
-  // fold_hbd_4d_pairs_avx2 (16x16 normal + skip, 32x32, 64x64), and 128x128.
+  // including 4xN/8xN 16-bit accumulation (8 * 4095 = 32760 <= INT16_MAX,
+  // normal + skip), fold_hbd_4d_pairs_avx2 (16x16 normal + skip, 32x32,
+  // 64x64), and 128x128.
   struct Case {
     BLOCK_SIZE bsize;
     int is_skip;
   };
   const Case kCases[] = {
-    { BLOCK_4X4, 0 },     { BLOCK_8X8, 0 },   { BLOCK_16X16, 0 },
-    { BLOCK_16X16, 1 },   { BLOCK_32X32, 0 }, { BLOCK_64X64, 0 },
-    { BLOCK_128X128, 0 },
+    { BLOCK_4X4, 0 },   { BLOCK_4X8, 0 },     { BLOCK_4X16, 0 },
+    { BLOCK_4X16, 1 },  { BLOCK_8X4, 0 },     { BLOCK_8X8, 0 },
+    { BLOCK_8X16, 0 },  { BLOCK_8X32, 0 },    { BLOCK_8X32, 1 },
+    { BLOCK_16X16, 0 }, { BLOCK_16X16, 1 },   { BLOCK_32X32, 0 },
+    { BLOCK_64X64, 0 }, { BLOCK_128X128, 0 },
   };
   const int margin = 32;
   const int stride = 128 + 2 * margin;

@@ -171,6 +171,48 @@ static AOM_FORCE_INLINE int all_lanes_ge_epu32(__m128i v, __m128i v_thresh) {
     }                                                                          \
   } while (0)
 
+// Evaluates MV cost for one candidate only when its SAD is strictly below
+// sad_th, updating bestsad and sad_th on improvement.
+#define CHECK_LANE_SAD_TH(s_val, site_ptr)                                 \
+  do {                                                                     \
+    if ((s_val) < sad_th) {                                                \
+      const int cand_diff_row_ = diff_row + (site_ptr)->mv.row;            \
+      const int cand_diff_col_ = diff_col + (site_ptr)->mv.col;            \
+      const unsigned int thissad_ =                                        \
+          (s_val) + av1_diamond_mvsad_cost(cand_diff_row_, cand_diff_col_, \
+                                           mv_cost_params, is_entropy,     \
+                                           l1_lambda);                     \
+      if (thissad_ < bestsad) {                                            \
+        bestsad = thissad_;                                                \
+        sad_th = (bestsad > min_mvcost) ? (bestsad - min_mvcost) : 0U;     \
+        best_site = (site_ptr);                                            \
+      }                                                                    \
+    }                                                                      \
+  } while (0)
+
+// Sparse threshold-pruned 4-way update for narrow LBD blocks: prunes all 4
+// lanes against v_sad_th in XMM, reads the four SADs directly from the XMM
+// register instead of through memory, and evaluates scalar MV cost only for
+// lanes strictly below sad_th.
+#define UPDATE_BEST_4D_SPARSE_REG_AVX2(v_sads_expr, s_ptr)       \
+  do {                                                           \
+    const __m128i v_s_ = (v_sads_expr);                          \
+    if (!all_lanes_ge_epu32(v_s_, v_sad_th)) {                   \
+      const unsigned int prev_sad_th_ = sad_th;                  \
+      const uint32_t s0_ = (uint32_t)_mm_cvtsi128_si32(v_s_);    \
+      const uint32_t s1_ = (uint32_t)_mm_extract_epi32(v_s_, 1); \
+      const uint32_t s2_ = (uint32_t)_mm_extract_epi32(v_s_, 2); \
+      const uint32_t s3_ = (uint32_t)_mm_extract_epi32(v_s_, 3); \
+      CHECK_LANE_SAD_TH(s0_, &(s_ptr)[0]);                       \
+      CHECK_LANE_SAD_TH(s1_, &(s_ptr)[1]);                       \
+      CHECK_LANE_SAD_TH(s2_, &(s_ptr)[2]);                       \
+      CHECK_LANE_SAD_TH(s3_, &(s_ptr)[3]);                       \
+      if (sad_th != prev_sad_th_) {                              \
+        v_sad_th = _mm_set1_epi32((int)sad_th);                  \
+      }                                                          \
+    }                                                            \
+  } while (0)
+
 // Specialized kernels below are marked AOM_NOINLINE so each keeps dedicated
 // YMM register allocation, enables tail-call dispatch from
 // av1_diamond_search_sad_avx2(), and bounds -O0 stack usage.
@@ -715,6 +757,206 @@ static AOM_FORCE_INLINE __m128i sad_lbd_128xN_4d_avx2(const uint8_t *sp,
   }
   const __m256i sums[4] = { sum0, sum1, sum2, sum3 };
   return reduce_4d_lbd_raw_avx2(sums);
+}
+
+static AOM_FORCE_INLINE __m128i sad_lbd_8xN_4d_avx2(const uint8_t *sp,
+                                                    ptrdiff_t ss,
+                                                    const uint8_t *best_addr,
+                                                    const search_site *s,
+                                                    ptrdiff_t rs, int eff_h) {
+  assert(eff_h >= 4 && (eff_h & 1) == 0);
+  const uint8_t *r0 = best_addr + s[0].offset;
+  const uint8_t *r1 = best_addr + s[1].offset;
+  const uint8_t *r2 = best_addr + s[2].offset;
+  const uint8_t *r3 = best_addr + s[3].offset;
+  __m128i sv = loadu_2x64_128(sp, sp + ss);
+  __m128i sum0 = _mm_sad_epu8(loadu_2x64_128(r0, r0 + rs), sv);
+  __m128i sum1 = _mm_sad_epu8(loadu_2x64_128(r1, r1 + rs), sv);
+  __m128i sum2 = _mm_sad_epu8(loadu_2x64_128(r2, r2 + rs), sv);
+  __m128i sum3 = _mm_sad_epu8(loadu_2x64_128(r3, r3 + rs), sv);
+  int row = 2;
+  do {
+    sp += 2 * ss;
+    r0 += 2 * rs;
+    r1 += 2 * rs;
+    r2 += 2 * rs;
+    r3 += 2 * rs;
+    sv = loadu_2x64_128(sp, sp + ss);
+    SAD_LBD_8X2_STEP_4D(sv, r0, r1, r2, r3, rs, sum0, sum1, sum2, sum3);
+    row += 2;
+  } while (row != eff_h);
+  const __m128i sums[4] = { sum0, sum1, sum2, sum3 };
+  return reduce_4d_lbd_128_raw_avx2(sums);
+}
+
+static AOM_FORCE_INLINE void sad_lbd_4x4_step_4d_avx2(
+    const uint8_t *sp, ptrdiff_t ss, const uint8_t *r0, const uint8_t *r1,
+    const uint8_t *r2, const uint8_t *r3, ptrdiff_t rs, __m128i sums[4]) {
+  const __m128i sv = loadu_4x32_128(sp, ss);
+  sums[0] = _mm_add_epi32(sums[0], _mm_sad_epu8(loadu_4x32_128(r0, rs), sv));
+  sums[1] = _mm_add_epi32(sums[1], _mm_sad_epu8(loadu_4x32_128(r1, rs), sv));
+  sums[2] = _mm_add_epi32(sums[2], _mm_sad_epu8(loadu_4x32_128(r2, rs), sv));
+  sums[3] = _mm_add_epi32(sums[3], _mm_sad_epu8(loadu_4x32_128(r3, rs), sv));
+}
+
+static AOM_FORCE_INLINE __m128i sad_lbd_4xN_4d_avx2(const uint8_t *sp,
+                                                    ptrdiff_t ss,
+                                                    const uint8_t *best_addr,
+                                                    const search_site *s,
+                                                    ptrdiff_t rs, int eff_h) {
+  assert(eff_h == 8 || eff_h == 16);
+  const uint8_t *r0 = best_addr + s[0].offset;
+  const uint8_t *r1 = best_addr + s[1].offset;
+  const uint8_t *r2 = best_addr + s[2].offset;
+  const uint8_t *r3 = best_addr + s[3].offset;
+  const __m128i sv0 = loadu_4x32_128(sp, ss);
+  __m128i sums[4] = {
+    _mm_sad_epu8(loadu_4x32_128(r0, rs), sv0),
+    _mm_sad_epu8(loadu_4x32_128(r1, rs), sv0),
+    _mm_sad_epu8(loadu_4x32_128(r2, rs), sv0),
+    _mm_sad_epu8(loadu_4x32_128(r3, rs), sv0),
+  };
+  // BLOCK_4X16 is the tallest 4-wide AV1 block, so eff_h is 8 or 16 here;
+  // unrolled so the five row pointers stay in registers instead of being
+  // reloaded from the stack each iteration.
+  sp += 4 * ss;
+  r0 += 4 * rs;
+  r1 += 4 * rs;
+  r2 += 4 * rs;
+  r3 += 4 * rs;
+  sad_lbd_4x4_step_4d_avx2(sp, ss, r0, r1, r2, r3, rs, sums);
+  if (eff_h == 16) {
+    sp += 4 * ss;
+    r0 += 4 * rs;
+    r1 += 4 * rs;
+    r2 += 4 * rs;
+    r3 += 4 * rs;
+    sad_lbd_4x4_step_4d_avx2(sp, ss, r0, r1, r2, r3, rs, sums);
+    sp += 4 * ss;
+    r0 += 4 * rs;
+    r1 += 4 * rs;
+    r2 += 4 * rs;
+    r3 += 4 * rs;
+    sad_lbd_4x4_step_4d_avx2(sp, ss, r0, r1, r2, r3, rs, sums);
+  }
+  return reduce_4d_lbd_128_raw_avx2(sums);
+}
+
+// Dedicated 128-bit narrow AVX2 kernel for 4xN and 8xN (eff_h != w) blocks.
+// Marked AOM_NOINLINE so 128-bit register allocation stays separate from the
+// 256-bit wide AVX2 loops, avoiding extra spills.
+static AOM_NOINLINE int diamond_search_lbd_narrow_avx2(
+    FULLPEL_MV start_mv, unsigned int start_mv_sad,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
+    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+  const BLOCK_SIZE bsize = ms_params->bsize;
+  const bool is_skip = (ms_params->sdx4df != ms_params->vfp->sdx4df);
+  const int w = block_size_wide[bsize];
+  const int eff_h =
+      is_skip ? (block_size_high[bsize] >> 1) : block_size_high[bsize];
+  assert(w == 4 || w == 8);
+  assert(eff_h != w);
+  assert(eff_h >= 4 && (eff_h & 3) == 0);
+  assert(w != 4 || eff_h <= 16);
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const uint8_t *const src_buf = src->buf;
+  const ptrdiff_t ss =
+      is_skip ? (ptrdiff_t)src->stride * 2 : (ptrdiff_t)src->stride;
+  const ptrdiff_t rs =
+      is_skip ? (ptrdiff_t)ref->stride * 2 : (ptrdiff_t)ref->stride;
+  const MV_COST_PARAMS *const mv_cost_params = &ms_params->mv_cost_params;
+  const MV_COST_TYPE cost_type = mv_cost_params->mv_cost_type;
+  const bool is_entropy = (cost_type == MV_COST_ENTROPY);
+  const int l1_lambda = is_entropy ? 0 : av1_diamond_l1_lambda(cost_type);
+  const unsigned int min_mvcost = av1_min_global_mvsad_cost(mv_cost_params);
+  const search_site_config *const cfg = ms_params->search_sites;
+  const FullMvLimits *const mv_limits = &ms_params->mv_limits;
+
+  bool is_off_center = false;
+  int num_center_steps = 0;
+  FULLPEL_MV cur_best_mv = start_mv;
+  FULLPEL_MV tmp_second_best_mv =
+      second_best_mv ? *second_best_mv : cur_best_mv;
+  const uint8_t *best_addr = get_buf_from_fullmv(ref, &start_mv);
+  unsigned int bestsad = start_mv_sad;
+  unsigned int sad_th = (bestsad > min_mvcost) ? (bestsad - min_mvcost) : 0U;
+
+  int diff_row = cur_best_mv.row - mv_cost_params->full_ref_mv.row;
+  int diff_col = cur_best_mv.col - mv_cost_params->full_ref_mv.col;
+  int mv_margin = av1_compute_mv_margin(&cur_best_mv, mv_limits);
+
+  for (int step = tot_steps - 1; step >= 0; --step) {
+    const search_site *const site = cfg->site[step];
+    const search_site *s = site + 1;
+    const int num_searches = cfg->searches_per_step[step];
+    const search_site *const s_end = s + num_searches;
+    const search_site *best_site = NULL;
+
+    const int r = cfg->radius[step];
+    if (r <= mv_margin) {
+      assert((num_searches & 3) == 0);
+      __m128i v_sad_th = _mm_set1_epi32((int)sad_th);
+      if (w == 4) {
+        for (; s < s_end; s += 4) {
+          const __m128i v_raw_sads =
+              sad_lbd_4xN_4d_avx2(src_buf, ss, best_addr, s, rs, eff_h);
+          const __m128i v_sads =
+              is_skip ? _mm_add_epi32(v_raw_sads, v_raw_sads) : v_raw_sads;
+          UPDATE_BEST_4D_SPARSE_REG_AVX2(v_sads, s);
+        }
+      } else {
+        assert(w == 8);
+        for (; s < s_end; s += 4) {
+          const __m128i v_raw_sads =
+              sad_lbd_8xN_4d_avx2(src_buf, ss, best_addr, s, rs, eff_h);
+          const __m128i v_sads =
+              is_skip ? _mm_add_epi32(v_raw_sads, v_raw_sads) : v_raw_sads;
+          UPDATE_BEST_4D_SPARSE_REG_AVX2(v_sads, s);
+        }
+      }
+    } else {
+      for (; s < s_end; ++s) {
+        const FULLPEL_MV this_mv = { cur_best_mv.row + s->mv.row,
+                                     cur_best_mv.col + s->mv.col };
+        if (av1_is_fullmv_in_range(mv_limits, this_mv)) {
+          const uint8_t *const check_here = best_addr + s->offset;
+          const unsigned int thissad =
+              ms_params->sdf(src_buf, src->stride, check_here, ref->stride);
+          CHECK_LANE_SAD_TH(thissad, s);
+        }
+      }
+    }
+
+    if (best_site != NULL) {
+      tmp_second_best_mv = cur_best_mv;
+      cur_best_mv.row += best_site->mv.row;
+      cur_best_mv.col += best_site->mv.col;
+      diff_row += best_site->mv.row;
+      diff_col += best_site->mv.col;
+      best_addr += best_site->offset;
+      mv_margin = av1_compute_mv_margin(&cur_best_mv, mv_limits);
+      is_off_center = true;
+    }
+
+    if (!is_off_center) num_center_steps++;
+
+    if (best_site == NULL && step > 2) {
+      int next_step_size = cfg->radius[step - 1];
+      while (next_step_size == cfg->radius[step] && step > 2) {
+        num_center_steps++;
+        --step;
+        next_step_size = cfg->radius[step - 1];
+      }
+    }
+  }
+
+  *best_mv = cur_best_mv;
+  *num00 = num_center_steps;
+  if (second_best_mv) {
+    *second_best_mv = tmp_second_best_mv;
+  }
+  return (int)bestsad;
 }
 
 static AOM_NOINLINE int diamond_search_lbd_wide_avx2(
@@ -1385,6 +1627,284 @@ static AOM_FORCE_INLINE __m128i sad_hbd_128xN_4d_avx2(
   return reduce_4d_hbd_epi32_avx2(sum);
 }
 
+// HighBD 8xN: 2 rows per step = 1 term/lane -> 8 steps (16 rows) = 8 terms
+// <= 32760 <= INT16_MAX before widening with vpmaddwd.
+static AOM_FORCE_INLINE __m128i sad_hbd_8xN_4d_avx2(
+    const uint16_t *sp, ptrdiff_t ss, const uint16_t *best_addr,
+    const search_site *s, ptrdiff_t rs, int eff_h, const __m256i *ones) {
+  assert(eff_h >= 4 && (eff_h & 1) == 0);
+  const uint16_t *r0 = best_addr + s[0].offset;
+  const uint16_t *r1 = best_addr + s[1].offset;
+  const uint16_t *r2 = best_addr + s[2].offset;
+  const uint16_t *r3 = best_addr + s[3].offset;
+  const int first_chunk_end = AOMMIN(16, eff_h);
+  __m256i sv = yy_loadu2_128(sp + ss, sp);
+  __m256i a0 =
+      _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r0 + rs, r0)));
+  __m256i a1 =
+      _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r1 + rs, r1)));
+  __m256i a2 =
+      _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r2 + rs, r2)));
+  __m256i a3 =
+      _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r3 + rs, r3)));
+  int row = 2;
+  for (; row < first_chunk_end; row += 2) {
+    sp += 2 * ss;
+    r0 += 2 * rs;
+    r1 += 2 * rs;
+    r2 += 2 * rs;
+    r3 += 2 * rs;
+    sv = yy_loadu2_128(sp + ss, sp);
+    SAD_HBD_8X2_STEP_4D(sv, r0, r1, r2, r3, rs, a0, a1, a2, a3);
+  }
+  __m256i sum[4] = {
+    _mm256_madd_epi16(a0, *ones),
+    _mm256_madd_epi16(a1, *ones),
+    _mm256_madd_epi16(a2, *ones),
+    _mm256_madd_epi16(a3, *ones),
+  };
+  while (row < eff_h) {
+    const int chunk_end = AOMMIN(row + 16, eff_h);
+    sp += 2 * ss;
+    r0 += 2 * rs;
+    r1 += 2 * rs;
+    r2 += 2 * rs;
+    r3 += 2 * rs;
+    sv = yy_loadu2_128(sp + ss, sp);
+    a0 = _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r0 + rs, r0)));
+    a1 = _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r1 + rs, r1)));
+    a2 = _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r2 + rs, r2)));
+    a3 = _mm256_abs_epi16(_mm256_sub_epi16(sv, yy_loadu2_128(r3 + rs, r3)));
+    for (row += 2; row < chunk_end; row += 2) {
+      sp += 2 * ss;
+      r0 += 2 * rs;
+      r1 += 2 * rs;
+      r2 += 2 * rs;
+      r3 += 2 * rs;
+      sv = yy_loadu2_128(sp + ss, sp);
+      SAD_HBD_8X2_STEP_4D(sv, r0, r1, r2, r3, rs, a0, a1, a2, a3);
+    }
+    sum[0] = _mm256_add_epi32(sum[0], _mm256_madd_epi16(a0, *ones));
+    sum[1] = _mm256_add_epi32(sum[1], _mm256_madd_epi16(a1, *ones));
+    sum[2] = _mm256_add_epi32(sum[2], _mm256_madd_epi16(a2, *ones));
+    sum[3] = _mm256_add_epi32(sum[3], _mm256_madd_epi16(a3, *ones));
+  }
+  return reduce_4d_hbd_epi32_avx2(sum);
+}
+
+static AOM_FORCE_INLINE __m128i sad_hbd_4x4_1d_128_avx2(__m128i s01,
+                                                        __m128i s23,
+                                                        const uint16_t *rp,
+                                                        ptrdiff_t rs) {
+  const __m128i d01 =
+      _mm_abs_epi16(_mm_sub_epi16(s01, loadu_2x64_128(rp, rp + rs)));
+  const uint16_t *rp2 = rp + 2 * rs;
+  const __m128i d23 =
+      _mm_abs_epi16(_mm_sub_epi16(s23, loadu_2x64_128(rp2, rp2 + rs)));
+  return _mm_add_epi16(d01, d23);
+}
+
+static AOM_FORCE_INLINE void sad_hbd_4x4_step_4d_avx2(
+    const uint16_t *sp, ptrdiff_t ss, const uint16_t *r0, const uint16_t *r1,
+    const uint16_t *r2, const uint16_t *r3, ptrdiff_t rs, __m128i sums[4]) {
+  const __m128i s01 = loadu_2x64_128(sp, sp + ss);
+  const __m128i s23 = loadu_2x64_128(sp + 2 * ss, sp + 3 * ss);
+  sums[0] = _mm_add_epi16(sums[0], sad_hbd_4x4_1d_128_avx2(s01, s23, r0, rs));
+  sums[1] = _mm_add_epi16(sums[1], sad_hbd_4x4_1d_128_avx2(s01, s23, r1, rs));
+  sums[2] = _mm_add_epi16(sums[2], sad_hbd_4x4_1d_128_avx2(s01, s23, r2, rs));
+  sums[3] = _mm_add_epi16(sums[3], sad_hbd_4x4_1d_128_avx2(s01, s23, r3, rs));
+}
+
+// HighBD 4xN (eff_h in {8, 16}): 4 rows per step = 2 terms/lane -> up to
+// 4 steps (16 rows) = 8 terms <= 32760 <= INT16_MAX before widening once with
+// vpmaddwd. Unrolled so the five row pointers stay in registers instead of
+// being reloaded from the stack each iteration.
+static AOM_FORCE_INLINE __m128i sad_hbd_4xN_4d_avx2(const uint16_t *sp,
+                                                    ptrdiff_t ss,
+                                                    const uint16_t *best_addr,
+                                                    const search_site *s,
+                                                    ptrdiff_t rs, int eff_h) {
+  assert(eff_h == 8 || eff_h == 16);
+  const __m128i ones128 = _mm_set1_epi16(1);
+  const uint16_t *r0 = best_addr + s[0].offset;
+  const uint16_t *r1 = best_addr + s[1].offset;
+  const uint16_t *r2 = best_addr + s[2].offset;
+  const uint16_t *r3 = best_addr + s[3].offset;
+
+  const __m128i s01 = loadu_2x64_128(sp, sp + ss);
+  const __m128i s23 = loadu_2x64_128(sp + 2 * ss, sp + 3 * ss);
+  __m128i sums[4] = {
+    sad_hbd_4x4_1d_128_avx2(s01, s23, r0, rs),
+    sad_hbd_4x4_1d_128_avx2(s01, s23, r1, rs),
+    sad_hbd_4x4_1d_128_avx2(s01, s23, r2, rs),
+    sad_hbd_4x4_1d_128_avx2(s01, s23, r3, rs),
+  };
+
+  sp += 4 * ss;
+  r0 += 4 * rs;
+  r1 += 4 * rs;
+  r2 += 4 * rs;
+  r3 += 4 * rs;
+  sad_hbd_4x4_step_4d_avx2(sp, ss, r0, r1, r2, r3, rs, sums);
+  if (eff_h == 16) {
+    sp += 4 * ss;
+    r0 += 4 * rs;
+    r1 += 4 * rs;
+    r2 += 4 * rs;
+    r3 += 4 * rs;
+    sad_hbd_4x4_step_4d_avx2(sp, ss, r0, r1, r2, r3, rs, sums);
+    sp += 4 * ss;
+    r0 += 4 * rs;
+    r1 += 4 * rs;
+    r2 += 4 * rs;
+    r3 += 4 * rs;
+    sad_hbd_4x4_step_4d_avx2(sp, ss, r0, r1, r2, r3, rs, sums);
+  }
+
+  const __m128i final_sum0 = _mm_madd_epi16(sums[0], ones128);
+  const __m128i final_sum1 = _mm_madd_epi16(sums[1], ones128);
+  const __m128i final_sum2 = _mm_madd_epi16(sums[2], ones128);
+  const __m128i final_sum3 = _mm_madd_epi16(sums[3], ones128);
+
+  const __m128i s01_out =
+      _mm_add_epi32(_mm_unpacklo_epi32(final_sum0, final_sum1),
+                    _mm_unpackhi_epi32(final_sum0, final_sum1));
+  const __m128i s23_out =
+      _mm_add_epi32(_mm_unpacklo_epi32(final_sum2, final_sum3),
+                    _mm_unpackhi_epi32(final_sum2, final_sum3));
+  return _mm_add_epi32(_mm_unpacklo_epi64(s01_out, s23_out),
+                       _mm_unpackhi_epi64(s01_out, s23_out));
+}
+
+// Dedicated HighBD kernel for non-square 4xN and 8xN (eff_h != w) blocks.
+// Marked AOM_NOINLINE and separated from diamond_search_hbd_wide_avx2() so the
+// wide kernel keeps its YMM `ones` constant pinned in a register and 128-bit
+// 4xN loops are not mixed with 256-bit wide loops.
+static AOM_NOINLINE int diamond_search_hbd_narrow_avx2(
+    FULLPEL_MV start_mv, unsigned int start_mv_sad,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, int tot_steps, int *num00,
+    FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+  const BLOCK_SIZE bsize = ms_params->bsize;
+  const bool is_skip = (ms_params->sdx4df != ms_params->vfp->sdx4df);
+  const int hbd_rshift = ((int)ms_params->bit_depth - 8) - (is_skip ? 1 : 0);
+  const int w = block_size_wide[bsize];
+  const int eff_h =
+      is_skip ? (block_size_high[bsize] >> 1) : block_size_high[bsize];
+  assert(w == 4 || w == 8);
+  assert(eff_h != w);
+  assert(eff_h >= 4 && (eff_h & 3) == 0);
+  assert(w != 4 || eff_h <= 16);
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const uint16_t *const src_buf = CONVERT_TO_SHORTPTR(src->buf);
+  const ptrdiff_t ss =
+      is_skip ? (ptrdiff_t)src->stride * 2 : (ptrdiff_t)src->stride;
+  const ptrdiff_t rs =
+      is_skip ? (ptrdiff_t)ref->stride * 2 : (ptrdiff_t)ref->stride;
+  const MV_COST_PARAMS *const mv_cost_params = &ms_params->mv_cost_params;
+  const MV_COST_TYPE cost_type = mv_cost_params->mv_cost_type;
+  const bool is_entropy = (cost_type == MV_COST_ENTROPY);
+  const int l1_lambda = is_entropy ? 0 : av1_diamond_l1_lambda(cost_type);
+  const search_site_config *const cfg = ms_params->search_sites;
+  const FullMvLimits *const mv_limits = &ms_params->mv_limits;
+
+  bool is_off_center = false;
+  int num_center_steps = 0;
+  FULLPEL_MV cur_best_mv = start_mv;
+  FULLPEL_MV tmp_second_best_mv =
+      second_best_mv ? *second_best_mv : cur_best_mv;
+  const uint8_t *best_addr_u8 = get_buf_from_fullmv(ref, &start_mv);
+  const uint16_t *best_addr = CONVERT_TO_SHORTPTR(best_addr_u8);
+  unsigned int bestsad = start_mv_sad;
+
+  int diff_row = cur_best_mv.row - mv_cost_params->full_ref_mv.row;
+  int diff_col = cur_best_mv.col - mv_cost_params->full_ref_mv.col;
+  int mv_margin = av1_compute_mv_margin(&cur_best_mv, mv_limits);
+
+  for (int step = tot_steps - 1; step >= 0; --step) {
+    const search_site *const site = cfg->site[step];
+    const search_site *s = site + 1;
+    const int num_searches = cfg->searches_per_step[step];
+    const search_site *const s_end = s + num_searches;
+    const search_site *best_site = NULL;
+
+    const int r = cfg->radius[step];
+    if (r <= mv_margin) {
+      assert((num_searches & 3) == 0);
+      __m128i v_bestsad = _mm_set1_epi32((int)bestsad);
+      if (w == 4) {
+        for (; s < s_end; s += 4) {
+          const __m128i v_raw_sads =
+              sad_hbd_4xN_4d_avx2(src_buf, ss, best_addr, s, rs, eff_h);
+          const __m128i v_sads = apply_hbd_shift_4d(v_raw_sads, hbd_rshift);
+          UPDATE_BEST_4D_FAST_AVX2(v_sads, s);
+        }
+      } else {
+        assert(w == 8);
+        const __m256i ones = _mm256_set1_epi16(1);
+        for (; s < s_end; s += 4) {
+          const __m128i v_raw_sads =
+              sad_hbd_8xN_4d_avx2(src_buf, ss, best_addr, s, rs, eff_h, &ones);
+          const __m128i v_sads = apply_hbd_shift_4d(v_raw_sads, hbd_rshift);
+          UPDATE_BEST_4D_FAST_AVX2(v_sads, s);
+        }
+      }
+      bestsad = (unsigned int)_mm_cvtsi128_si32(v_bestsad);
+    } else {
+      for (; s < s_end; ++s) {
+        const FULLPEL_MV this_mv = { cur_best_mv.row + s->mv.row,
+                                     cur_best_mv.col + s->mv.col };
+        if (av1_is_fullmv_in_range(mv_limits, this_mv)) {
+          const uint8_t *const check_here = best_addr_u8 + s->offset;
+          unsigned int thissad =
+              ms_params->sdf(src->buf, src->stride, check_here, ref->stride);
+          if (thissad < bestsad) {
+            const int cand_diff_row = diff_row + s->mv.row;
+            const int cand_diff_col = diff_col + s->mv.col;
+            thissad +=
+                av1_diamond_mvsad_cost(cand_diff_row, cand_diff_col,
+                                       mv_cost_params, is_entropy, l1_lambda);
+            if (thissad < bestsad) {
+              bestsad = thissad;
+              best_site = s;
+            }
+          }
+        }
+      }
+    }
+
+    if (best_site != NULL) {
+      tmp_second_best_mv = cur_best_mv;
+      cur_best_mv.row += best_site->mv.row;
+      cur_best_mv.col += best_site->mv.col;
+      diff_row += best_site->mv.row;
+      diff_col += best_site->mv.col;
+      best_addr_u8 += best_site->offset;
+      best_addr += best_site->offset;
+      mv_margin = av1_compute_mv_margin(&cur_best_mv, mv_limits);
+      is_off_center = true;
+    }
+
+    if (!is_off_center) num_center_steps++;
+
+    if (best_site == NULL && step > 2) {
+      int next_step_size = cfg->radius[step - 1];
+      while (next_step_size == cfg->radius[step] && step > 2) {
+        num_center_steps++;
+        --step;
+        next_step_size = cfg->radius[step - 1];
+      }
+    }
+  }
+
+  *best_mv = cur_best_mv;
+  *num00 = num_center_steps;
+  if (second_best_mv) {
+    *second_best_mv = tmp_second_best_mv;
+  }
+  return (int)bestsad;
+}
+
 // Unified streaming HighBD kernel for 32xN, 64xN, 128xN.
 static AOM_NOINLINE int diamond_search_hbd_wide_avx2(
     FULLPEL_MV start_mv, unsigned int start_mv_sad,
@@ -1534,6 +2054,8 @@ int av1_diamond_search_sad_avx2(FULLPEL_MV start_mv, unsigned int start_mv_sad,
     return (int)start_mv_sad;
   }
 
+  // Fall back to C for custom sdf/sdx4df callbacks, skip searches with
+  // h < 16, and unsupported bit depths (or when !CONFIG_AV1_HIGHBITDEPTH).
   diamond_search_kernel_fn fn = av1_diamond_search_sad_c;
   const BLOCK_SIZE bsize = ms_params->bsize;
   assert(bsize < BLOCK_SIZES_ALL);
@@ -1567,10 +2089,12 @@ int av1_diamond_search_sad_avx2(FULLPEL_MV start_mv, unsigned int start_mv_sad,
           case 64:
           case 128: fn = diamond_search_lbd_wide_avx2; break;
           case 8:
-            if (eff_h == 8) fn = diamond_search_lbd_8x8_avx2;
+            fn = (eff_h == 8) ? diamond_search_lbd_8x8_avx2
+                              : diamond_search_lbd_narrow_avx2;
             break;
           case 4:
-            if (eff_h == 4) fn = diamond_search_lbd_4x4_avx2;
+            fn = (eff_h == 4) ? diamond_search_lbd_4x4_avx2
+                              : diamond_search_lbd_narrow_avx2;
             break;
           default: assert(0 && "Unsupported block width"); break;
         }
@@ -1585,10 +2109,12 @@ int av1_diamond_search_sad_avx2(FULLPEL_MV start_mv, unsigned int start_mv_sad,
             case 64:
             case 128: fn = diamond_search_hbd_wide_avx2; break;
             case 8:
-              if (eff_h == 8) fn = diamond_search_hbd_8x8_avx2;
+              fn = (eff_h == 8) ? diamond_search_hbd_8x8_avx2
+                                : diamond_search_hbd_narrow_avx2;
               break;
             case 4:
-              if (eff_h == 4) fn = diamond_search_hbd_4x4_avx2;
+              fn = (eff_h == 4) ? diamond_search_hbd_4x4_avx2
+                                : diamond_search_hbd_narrow_avx2;
               break;
             default: assert(0 && "Unsupported block width"); break;
           }
