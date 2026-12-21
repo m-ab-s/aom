@@ -26,9 +26,6 @@
 extern "C" {
 #endif
 
-typedef void (*transform_neon)(int16x8_t *input, int16x8_t *output,
-                               int8_t cos_bit);
-
 DECLARE_ALIGNED(16, static const int16_t,
                 av1_eob_to_eobxy_16x16_default[16]) = {
   0x0707, 0x0707, 0x0f0f, 0x0f0f, 0x0f0f, 0x0f0f, 0x0f0f, 0x0f0f,
@@ -133,20 +130,23 @@ static inline void get_eobx_eoby_scan_default(int *eobx, int *eoby,
 
 static inline void get_eobx_eoby_scan_v_identity(int *eobx, int *eoby,
                                                  TX_SIZE tx_size, int eob) {
+  assert(eob >= 1);
   eob -= 1;
-  const int txfm_size_row = tx_size_high[tx_size];
-  const int eoby_max = AOMMIN(32, txfm_size_row) - 1;
-  *eobx = eob / (eoby_max + 1);
+  const int row_log2 = AOMMIN(5, tx_size_high_log2[tx_size]);
+  const int eoby_max = (1 << row_log2) - 1;
+  *eobx = eob >> row_log2;
+  assert(*eobx < 32);
   *eoby = (eob >= eoby_max) ? eoby_max : eob_fill[eob];
 }
 
 static inline void get_eobx_eoby_scan_h_identity(int *eobx, int *eoby,
                                                  TX_SIZE tx_size, int eob) {
+  assert(eob >= 1);
   eob -= 1;
-  const int txfm_size_col = tx_size_wide[tx_size];
-  const int eobx_max = AOMMIN(32, txfm_size_col) - 1;
+  const int col_log2 = AOMMIN(5, tx_size_wide_log2[tx_size]);
+  const int eobx_max = (1 << col_log2) - 1;
   *eobx = (eob >= eobx_max) ? eobx_max : eob_fill[eob];
-  const int temp_eoby = eob / (eobx_max + 1);
+  const int temp_eoby = eob >> col_log2;
   assert(temp_eoby < 32);
   *eoby = eob_fill[temp_eoby];
 }
