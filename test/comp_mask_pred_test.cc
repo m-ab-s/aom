@@ -9,9 +9,12 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <new>
 #include <tuple>
+#include <vector>
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
@@ -230,7 +233,8 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::ValuesIn(kCompMaskPredParams)));
 #endif
 
-#if HAVE_SSSE3 || HAVE_SSE2 || HAVE_AVX2 || HAVE_AVX512 || HAVE_NEON
+#if HAVE_AVX2 || (CONFIG_HIGHWAY && HAVE_AVX512) || HAVE_NEON || \
+    (CONFIG_AV1_HIGHBITDEPTH && HAVE_SSE2)
 const BLOCK_SIZE kValidBlockSize[] = {
   BLOCK_4X4,     BLOCK_8X8,   BLOCK_8X16,  BLOCK_8X32,   BLOCK_16X8,
   BLOCK_16X16,   BLOCK_16X32, BLOCK_32X8,  BLOCK_32X16,  BLOCK_32X32,
@@ -318,18 +322,54 @@ TEST_P(AV1UpsampledPredTest, DISABLED_Speed) {
   RunSpeedTest(GET_PARAM(0), GET_PARAM(1), 1);
 }
 
+#if HAVE_SSE2 || HAVE_NEON
+const BLOCK_SIZE kUpsampledPredBlockSize[] = {
+  BLOCK_4X4,    BLOCK_4X8,    BLOCK_4X16,  BLOCK_8X4,   BLOCK_8X8,
+  BLOCK_8X16,   BLOCK_8X32,   BLOCK_16X4,  BLOCK_16X8,  BLOCK_16X16,
+  BLOCK_16X32,  BLOCK_16X64,  BLOCK_32X8,  BLOCK_32X16, BLOCK_32X32,
+  BLOCK_32X64,  BLOCK_64X16,  BLOCK_64X32, BLOCK_64X64, BLOCK_64X128,
+  BLOCK_128X64, BLOCK_128X128
+};
+#endif
+
+TEST_P(AV1UpsampledPredTest, FullPelTightBuffer) {
+  const upsampled_pred_func test_impl = GET_PARAM(0);
+  const BLOCK_SIZE bsize = GET_PARAM(1);
+  const int w = block_size_wide[bsize];
+  const int h = block_size_high[bsize];
+  // Use exact w * h allocations with ref_stride == w so sanitizers catch any
+  // horizontal, row, or output overrun.
+  const int ref_stride = w;
+  std::vector<uint8_t> ref(static_cast<size_t>(h) * ref_stride);
+  for (uint8_t &v : ref) v = rnd_.Rand8();
+  std::vector<uint8_t> expected(static_cast<size_t>(w) * h);
+  std::vector<uint8_t> actual(static_cast<size_t>(w) * h);
+
+  for (int subpel_search = USE_2_TAPS; subpel_search <= USE_8_TAPS;
+       ++subpel_search) {
+    std::fill(expected.begin(), expected.end(), 0xA5);
+    std::fill(actual.begin(), actual.end(), 0x5A);
+    aom_upsampled_pred_c(nullptr, nullptr, 0, 0, nullptr, expected.data(), w, h,
+                         0, 0, ref.data(), ref_stride, subpel_search);
+    test_impl(nullptr, nullptr, 0, 0, nullptr, actual.data(), w, h, 0, 0,
+              ref.data(), ref_stride, subpel_search);
+    ASSERT_EQ(expected, actual)
+        << w << "x" << h << " subpel_search " << subpel_search;
+  }
+}
+
 #if HAVE_SSE2
 INSTANTIATE_TEST_SUITE_P(
     SSE2, AV1UpsampledPredTest,
     ::testing::Combine(::testing::Values(&aom_upsampled_pred_sse2),
-                       ::testing::ValuesIn(kValidBlockSize)));
+                       ::testing::ValuesIn(kUpsampledPredBlockSize)));
 #endif
 
 #if HAVE_NEON
 INSTANTIATE_TEST_SUITE_P(
     NEON, AV1UpsampledPredTest,
     ::testing::Combine(::testing::Values(&aom_upsampled_pred_neon),
-                       ::testing::ValuesIn(kValidBlockSize)));
+                       ::testing::ValuesIn(kUpsampledPredBlockSize)));
 #endif
 
 using CompAvgPredParam = std::tuple<comp_avg_pred_func, BLOCK_SIZE>;
