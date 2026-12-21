@@ -2898,8 +2898,13 @@ static AOM_NOINLINE void search_tx_type_slow(const AV1_COMP *cpi, MACROBLOCK *x,
   uint16_t best_eob = 0;
   TX_TYPE best_tx_type = DCT_DCT;
   uint8_t best_txb_ctx = 0;
-  int rate_cost = 0;
   const bool skip_trellis = args->skip_trellis;
+  const int rdmult = x->rdmult;
+  const int zero_blk_rate =
+      av1_cost_skip_txb(&x->coeff_costs, args->txb_ctx, plane, tx_size);
+  const int64_t zero_rd = RDCOST(rdmult, zero_blk_rate, args->block_sse);
+  const int adaptive_txb_search_level = cpi->sf.tx_sf.adaptive_txb_search_level;
+  const bool skip_tx_search = cpi->sf.tx_sf.tx_type_search.skip_tx_search != 0;
 
   assert(allowed_tx_mask != 0);
   int local_txk_map[TX_TYPES];
@@ -2957,9 +2962,6 @@ static AOM_NOINLINE void search_tx_type_slow(const AV1_COMP *cpi, MACROBLOCK *x,
         quant_param.iqmatrix = NULL;
       }
     }
-    RD_STATS this_rd_stats;
-    av1_init_rd_stats(&this_rd_stats);
-
     if (args->is_border_block)
       av1_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
                        tx_type, cpi->do_border_pad);
@@ -2990,95 +2992,139 @@ static AOM_NOINLINE void search_tx_type_slow(const AV1_COMP *cpi, MACROBLOCK *x,
                                    txfm_params->coeff_opt_thresholds[1],
                                    skip_trellis, dc_only_blk, &cur_satd);
 
-    const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type);
     tran_low_t *const dqcoeff_ptr = p->dqcoeff + block_offset;
     av1_quant_coeffs(x, plane, block, &txfm_param, &quant_param);
 
-    // Calculate rate cost of quantized coefficients.
-    if (quant_param.use_optimize_b) {
-      // Initialize to 0 so early returns in av1_optimize_b() leave 0.
-      p->txb_entropy_ctx[block] = 0;
-      // TODO(aomedia:3209): update Trellis quantization to take into account
-      // quantization matrices.
-      av1_optimize_b(cpi, x, plane, block, tx_size, tx_type, args->txb_ctx,
-                     &rate_cost);
-    } else {
-      rate_cost = cost_coeffs(x, plane, block, tx_size, tx_type, args->txb_ctx,
-                              reduced_tx_set_used);
+    // Calculate rate cost of non-zero blocks; all-zero blocks use
+    // zero_blk_rate.
+    int rate_cost = 0;
+    uint16_t this_eob = *eob_ptr;
+    if (this_eob != 0) {
+      if (quant_param.use_optimize_b) {
+        // Initialize to 0 so early returns in av1_optimize_b() leave 0.
+        p->txb_entropy_ctx[block] = 0;
+        // TODO: aomedia:3209 - update Trellis quantization to take into
+        // account quantization matrices.
+        this_eob = (uint16_t)av1_optimize_b(cpi, x, plane, block, tx_size,
+                                            tx_type, args->txb_ctx, &rate_cost);
+        assert(this_eob != 0 || rate_cost == zero_blk_rate);
+      } else {
+        rate_cost = av1_cost_coeffs_txb(x, plane, block, tx_size, tx_type,
+                                        args->txb_ctx, reduced_tx_set_used);
+      }
     }
 
-    // If rd cost based on coeff rate alone is already more than best_rd,
-    // terminate early.
-    if (RDCOST(x->rdmult, rate_cost, 0) > best_rd) continue;
-
-    // Calculate distortion.
-    const uint16_t this_eob = *eob_ptr;
+    int64_t cur_dist = 0;
+    int64_t cur_sse = args->block_sse;
     if (this_eob == 0) {
-      // When eob is 0, pixel domain distortion is more efficient and accurate.
-      this_rd_stats.dist = this_rd_stats.sse = args->block_sse;
-    } else if (dc_only_blk) {
-      this_rd_stats.sse = args->block_sse;
-      this_rd_stats.dist = calc_px_domain_dist_lbd_or_cold(
-          cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size, tx_type,
-          this_eob, dqcoeff_ptr, lbd_src, src_stride, lbd_dst, dst_stride,
-          is_inter, /*dc_only_blk=*/true, reduced_tx_set_used, can_fast_lbd_px);
-    } else if (args->use_transform_domain_distortion) {
-      dist_block_tx_domain_coeffs(x, coeff_ptr, dqcoeff_ptr, n_coeffs,
-                                  tx_domain_shift, is_hbd, quant_param.qmatrix,
-                                  scan_order->scan, &this_rd_stats.dist,
-                                  &this_rd_stats.sse);
-    } else {
-      int64_t sse_diff = INT64_MAX;
-      if (is_high_energy) {
-        // Because 3 out 4 quadrants of transform coefficients are forced to
-        // zero, the inverse transform has a tendency to overflow. sse_diff
-        // is effectively the energy of those 3 quadrants, here we use it
-        // to decide if we should do pixel domain distortion. If the energy
-        // is mostly in first quadrant, then it is unlikely that we have
-        // overflow issue in inverse transform.
-        dist_block_tx_domain_coeffs(x, coeff_ptr, dqcoeff_ptr, n_coeffs,
-                                    tx_domain_shift, is_hbd,
-                                    quant_param.qmatrix, scan_order->scan,
-                                    &this_rd_stats.dist, &this_rd_stats.sse);
-        sse_diff = args->block_sse - this_rd_stats.sse;
+#if CONFIG_COLLECT_RD_STATS != 1 && !COLLECT_TX_SIZE_DATA
+      // best_rd and best_eob are unchanged when zero_rd >= best_rd, so the
+      // early-exit checks below would still evaluate false.
+      if (zero_rd >= best_rd) continue;
+      // All-zero coefficients reconstruct identically to the predictor, so
+      // dist == sse == block_sse.
+      best_rd = zero_rd;
+      best_rd_stats->dist = args->block_sse;
+      best_rd_stats->sse = args->block_sse;
+      best_rd_stats->rate = zero_blk_rate;
+      best_tx_type = tx_type;
+      best_txb_ctx = 0;
+      best_eob = 0;
+      // Swap dqcoeff buffers
+      tran_low_t *const tmp_dqcoeff = best_dqcoeff;
+      best_dqcoeff = p->dqcoeff;
+      p->dqcoeff = tmp_dqcoeff;
+      // If the current best RD cost is much worse than the reference RD cost,
+      // terminate early.
+      if (adaptive_txb_search_level &&
+          (best_rd - (best_rd >> adaptive_txb_search_level)) >
+              args->ref_best_rd) {
+        break;
       }
-      if (tx_size != TX_64X64 || !is_high_energy ||
-          (sse_diff * 2) < this_rd_stats.sse) {
-        const int64_t tx_domain_dist = this_rd_stats.dist;
-        this_rd_stats.dist = calc_px_domain_dist_lbd_or_cold(
+      // Terminate transform type search if the block has been quantized to
+      // all zero.
+      if (skip_tx_search) break;
+      continue;
+#else   // CONFIG_COLLECT_RD_STATS == 1 || COLLECT_TX_SIZE_DATA
+      (void)zero_rd;
+      rate_cost = zero_blk_rate;
+      if (RDCOST(rdmult, rate_cost, 0) > best_rd) continue;
+      cur_dist = args->block_sse;
+#endif  // CONFIG_COLLECT_RD_STATS != 1 && !COLLECT_TX_SIZE_DATA
+    } else {
+      // If rd cost based on coeff rate alone is already more than best_rd,
+      // terminate early.
+      if (RDCOST(rdmult, rate_cost, 0) > best_rd) continue;
+
+      if (dc_only_blk) {
+        cur_dist = calc_px_domain_dist_lbd_or_cold(
             cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size,
             tx_type, this_eob, dqcoeff_ptr, lbd_src, src_stride, lbd_dst,
-            dst_stride, is_inter, /*dc_only_blk=*/false, reduced_tx_set_used,
+            dst_stride, is_inter, /*dc_only_blk=*/true, reduced_tx_set_used,
             can_fast_lbd_px);
-        // For high energy blocks, occasionally, the pixel domain distortion
-        // can be artificially low due to clamping at reconstruction stage
-        // even when inverse transform output is hugely different from the
-        // actual residue.
-        if (is_high_energy && this_rd_stats.dist < tx_domain_dist)
-          this_rd_stats.dist = tx_domain_dist;
+      } else if (args->use_transform_domain_distortion) {
+        dist_block_tx_domain_coeffs(
+            x, coeff_ptr, dqcoeff_ptr, n_coeffs, tx_domain_shift, is_hbd,
+            quant_param.qmatrix, get_scan(tx_size, tx_type)->scan, &cur_dist,
+            &cur_sse);
       } else {
-        assert(sse_diff < INT64_MAX);
-        this_rd_stats.dist += sse_diff;
+        int64_t tx_domain_dist = 0;
+        int64_t tx_domain_sse = 0;
+        int64_t sse_diff = INT64_MAX;
+        if (is_high_energy) {
+          // Because 3 out 4 quadrants of transform coefficients are forced to
+          // zero, the inverse transform has a tendency to overflow. sse_diff
+          // is effectively the energy of those 3 quadrants, here we use it
+          // to decide if we should do pixel domain distortion. If the energy
+          // is mostly in first quadrant, then it is unlikely that we have
+          // overflow issue in inverse transform.
+          dist_block_tx_domain_coeffs(
+              x, coeff_ptr, dqcoeff_ptr, n_coeffs, tx_domain_shift, is_hbd,
+              quant_param.qmatrix, get_scan(tx_size, tx_type)->scan, &cur_dist,
+              &tx_domain_sse);
+          tx_domain_dist = cur_dist;
+          sse_diff = args->block_sse - tx_domain_sse;
+        }
+        if (tx_size != TX_64X64 || !is_high_energy ||
+            (sse_diff * 2) < tx_domain_sse) {
+          cur_dist = calc_px_domain_dist_lbd_or_cold(
+              cpi, x, plane, plane_bsize, block, blk_row, blk_col, tx_size,
+              tx_type, this_eob, dqcoeff_ptr, lbd_src, src_stride, lbd_dst,
+              dst_stride, is_inter, /*dc_only_blk=*/false, reduced_tx_set_used,
+              can_fast_lbd_px);
+          // For high energy blocks, occasionally, the pixel domain distortion
+          // can be artificially low due to clamping at reconstruction stage
+          // even when inverse transform output is hugely different from the
+          // actual residue.
+          if (is_high_energy && cur_dist < tx_domain_dist)
+            cur_dist = tx_domain_dist;
+        } else {
+          assert(sse_diff < INT64_MAX);
+          cur_dist += sse_diff;
+        }
       }
-      this_rd_stats.sse = args->block_sse;
     }
 
-    this_rd_stats.rate = rate_cost;
-
-    const int64_t rd =
-        RDCOST(x->rdmult, this_rd_stats.rate, this_rd_stats.dist);
+    const int64_t rd = RDCOST(rdmult, rate_cost, cur_dist);
 
     if (rd < best_rd) {
       best_rd = rd;
-      *best_rd_stats = this_rd_stats;
+      best_rd_stats->dist = cur_dist;
+      best_rd_stats->sse = cur_sse;
+      best_rd_stats->rate = rate_cost;
       best_tx_type = tx_type;
       best_eob = this_eob;
       if (meta_need_txb_ctx(meta)) {
         // Compute lazily when rd < best_rd, as p->qcoeff is never swapped.
-        best_txb_ctx =
-            quant_param.use_optimize_b
-                ? p->txb_entropy_ctx[block]
-                : av1_get_txb_entropy_context(qcoeff_ptr, scan_order, best_eob);
+        if (this_eob == 0) {
+          best_txb_ctx = 0;
+        } else {
+          best_txb_ctx =
+              quant_param.use_optimize_b
+                  ? p->txb_entropy_ctx[block]
+                  : av1_get_txb_entropy_context(
+                        qcoeff_ptr, get_scan(tx_size, tx_type), best_eob);
+        }
       }
       // Swap dqcoeff buffers
       tran_low_t *const tmp_dqcoeff = best_dqcoeff;
@@ -3087,7 +3133,11 @@ static AOM_NOINLINE void search_tx_type_slow(const AV1_COMP *cpi, MACROBLOCK *x,
     }
 
 #if CONFIG_COLLECT_RD_STATS == 1
-    if (plane == 0) {
+    if (plane == AOM_PLANE_Y) {
+      RD_STATS this_rd_stats;
+      av1_init_rd_stats(&this_rd_stats);
+      this_rd_stats.rate = rate_cost;
+      this_rd_stats.dist = cur_dist;
       PrintTransformUnitStats(cpi, x, &this_rd_stats, blk_row, blk_col,
                               plane_bsize, tx_size, tx_type, rd);
     }
@@ -3127,21 +3177,32 @@ static AOM_NOINLINE void search_tx_type_slow(const AV1_COMP *cpi, MACROBLOCK *x,
 
     // If the current best RD cost is much worse than the reference RD cost,
     // terminate early.
-    if (cpi->sf.tx_sf.adaptive_txb_search_level) {
-      if ((best_rd - (best_rd >> cpi->sf.tx_sf.adaptive_txb_search_level)) >
+    if (adaptive_txb_search_level) {
+      if ((best_rd - (best_rd >> adaptive_txb_search_level)) >
           args->ref_best_rd) {
         break;
       }
     }
 
+#if CONFIG_COLLECT_RD_STATS == 1 || COLLECT_TX_SIZE_DATA
     // Terminate transform type search if the block has been quantized to
-    // all zero.
-    if (cpi->sf.tx_sf.tx_type_search.skip_tx_search && !best_eob) break;
+    // all zero. (Handled inside the this_eob == 0 fast path in default builds.)
+    if (skip_tx_search && !best_eob) break;
+#endif
   }
 
   assert(best_rd != INT64_MAX);
 
+  // Match av1_init_rd_stats() defaults; rate/dist/sse are written on every
+  // best_rd update (assert above guarantees >= 1 update).
+  best_rd_stats->rdcost = 0;
   best_rd_stats->skip_txfm = best_eob == 0;
+  best_rd_stats->zero_rate = 0;
+#if CONFIG_RD_DEBUG
+  for (int p_idx = 0; p_idx < MAX_MB_PLANE; ++p_idx) {
+    best_rd_stats->txb_coeff_cost[p_idx] = 0;
+  }
+#endif  // CONFIG_RD_DEBUG
   if (plane == 0) update_txk_array(xd, blk_row, blk_col, tx_size, best_tx_type);
   x->plane[plane].txb_entropy_ctx[block] = best_txb_ctx;
   x->plane[plane].eobs[block] = best_eob;
@@ -3602,7 +3663,6 @@ static void search_tx_type(const AV1_COMP *cpi, MACROBLOCK *x, int block,
 #endif
 
   if (!can_use_fast_path) {
-    av1_invalid_rd_stats(best_rd_stats);
     const SlowTxSearchArgs slow_args = {
       .txb_ctx = &txb_ctx,
       .txk_map = is_txk_map_populated ? txk_map : NULL,
