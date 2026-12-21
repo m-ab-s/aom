@@ -222,7 +222,7 @@ void av1_alloc_cdef_buffers(AV1_COMMON *const cm,
       // Calculate top and bottom line buffer size
       const int luma_stride =
           ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols << MI_SIZE_LOG2, 4);
-      new_linebuf_size[plane] = sizeof(*cdef_info->linebuf) * num_bufs *
+      new_linebuf_size[plane] = sizeof(*cdef_info->linebuf[plane]) * num_bufs *
                                 (CDEF_VBORDER << 1) * (luma_stride >> shift);
       // Calculate column buffer size
       const int block_height =
