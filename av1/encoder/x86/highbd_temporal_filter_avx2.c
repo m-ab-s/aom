@@ -11,265 +11,84 @@
 
 #include <assert.h>
 #include <immintrin.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "config/av1_rtcd.h"
 #include "aom_dsp/mathutils.h"
 #include "av1/encoder/encoder.h"
 #include "av1/encoder/temporal_filter.h"
 
-#define SSE_STRIDE (BW + 4)
-
-DECLARE_ALIGNED(32, static const uint32_t, sse_bytemask[4][8]) = {
-  { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0 },
-  { 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0 },
-  { 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0 },
-  { 0, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF }
-};
+#define SSE_STRIDE BW
 
 static AOM_FORCE_INLINE void get_squared_error_avx2(
     const uint16_t *frame1, const unsigned int stride, const uint16_t *frame2,
     const unsigned int stride2, const int block_width, const int block_height,
     uint32_t *frame_sse, const unsigned int sse_stride) {
+  assert((uintptr_t)frame_sse % 32 == 0);
+  assert(sse_stride % 8 == 0);
+  assert(block_width >= 16 && block_width % 16 == 0);
   const uint16_t *src1 = frame1;
   const uint16_t *src2 = frame2;
-  assert(block_width >= 32);
-  uint32_t *dst = frame_sse + 2;
   for (int i = 0; i < block_height; i++) {
-    for (int j = 0; j < block_width; j += 32) {
-      __m256i v_src1 = _mm256_loadu_si256((__m256i *)(src1 + j));
-      __m256i v_src2 = _mm256_loadu_si256((__m256i *)(src2 + j));
-      __m256i v_diff = _mm256_sub_epi16(v_src1, v_src2);
-      __m256i v_mullo = _mm256_mullo_epi16(v_diff, v_diff);
-      __m256i v_mulhi = _mm256_mulhi_epi16(v_diff, v_diff);
+    for (int j = 0; j < block_width; j += 16) {
+      const __m256i v_src1 = _mm256_loadu_si256((const __m256i *)(src1 + j));
+      const __m256i v_src2 = _mm256_loadu_si256((const __m256i *)(src2 + j));
+      const __m256i v_diff = _mm256_sub_epi16(v_src1, v_src2);
+      const __m256i v_mullo = _mm256_mullo_epi16(v_diff, v_diff);
+      const __m256i v_mulhi = _mm256_mulhi_epi16(v_diff, v_diff);
 
-      __m256i v_lo = _mm256_unpacklo_epi16(v_mullo, v_mulhi);
-      __m256i v_hi = _mm256_unpackhi_epi16(v_mullo, v_mulhi);
-      __m256i diff_lo =
+      const __m256i v_lo = _mm256_unpacklo_epi16(v_mullo, v_mulhi);
+      const __m256i v_hi = _mm256_unpackhi_epi16(v_mullo, v_mulhi);
+      const __m256i diff_lo =
           _mm256_inserti128_si256(v_lo, _mm256_extracti128_si256(v_hi, 0), 1);
-      __m256i diff_hi =
+      const __m256i diff_hi =
           _mm256_inserti128_si256(v_hi, _mm256_extracti128_si256(v_lo, 1), 0);
 
-      _mm256_storeu_si256((__m256i *)(dst + j), diff_lo);
-      _mm256_storeu_si256((__m256i *)(dst + j + 8), diff_hi);
-
-      v_src1 = _mm256_loadu_si256((__m256i *)(src1 + j + 16));
-      v_src2 = _mm256_loadu_si256((__m256i *)(src2 + j + 16));
-      v_diff = _mm256_sub_epi16(v_src1, v_src2);
-      v_mullo = _mm256_mullo_epi16(v_diff, v_diff);
-      v_mulhi = _mm256_mulhi_epi16(v_diff, v_diff);
-
-      v_lo = _mm256_unpacklo_epi16(v_mullo, v_mulhi);
-      v_hi = _mm256_unpackhi_epi16(v_mullo, v_mulhi);
-      diff_lo =
-          _mm256_inserti128_si256(v_lo, _mm256_extracti128_si256(v_hi, 0), 1);
-      diff_hi =
-          _mm256_inserti128_si256(v_hi, _mm256_extracti128_si256(v_lo, 1), 0);
-
-      _mm256_storeu_si256((__m256i *)(dst + j + 16), diff_lo);
-      _mm256_storeu_si256((__m256i *)(dst + j + 24), diff_hi);
+      _mm256_store_si256((__m256i *)(frame_sse + j), diff_lo);
+      _mm256_store_si256((__m256i *)(frame_sse + j + 8), diff_hi);
     }
     src1 += stride;
     src2 += stride2;
-    dst += sse_stride;
+    frame_sse += sse_stride;
   }
 }
 
-static AOM_FORCE_INLINE void xx_load_and_pad_left(uint32_t *src,
-                                                  __m256i *v256tmp) {
-  *v256tmp = _mm256_loadu_si256((__m256i *)src);
-  // For the first column, replicate the first element twice to the left
-  __m256i v256tmp1 = _mm256_shuffle_epi32(*v256tmp, 0xEA);
-  *v256tmp = _mm256_inserti128_si256(*v256tmp,
-                                     _mm256_extracti128_si256(v256tmp1, 0), 0);
-}
-
-static AOM_FORCE_INLINE void xx_load_and_pad_right(uint32_t *src,
-                                                   __m256i *v256tmp) {
-  *v256tmp = _mm256_loadu_si256((__m256i *)src);
-  // For the last column, replicate the last element twice to the right
-  __m256i v256tmp1 = _mm256_shuffle_epi32(*v256tmp, 0x54);
-  *v256tmp = _mm256_inserti128_si256(*v256tmp,
-                                     _mm256_extracti128_si256(v256tmp1, 1), 1);
-}
-
-static AOM_FORCE_INLINE int32_t xx_mask_and_hadd(__m256i vsum, int i) {
-  // Mask the required 5 values inside the vector
-  __m256i vtmp = _mm256_and_si256(vsum, *(__m256i *)sse_bytemask[i]);
-  __m128i v128a, v128b;
-  // Extract 256b as two 128b registers A and B
-  v128a = _mm256_castsi256_si128(vtmp);
-  v128b = _mm256_extracti128_si256(vtmp, 1);
-  // A = [A0+B0, A1+B1, A2+B2, A3+B3]
-  v128a = _mm_add_epi32(v128a, v128b);
-  // B = [A2+B2, A3+B3, 0, 0]
-  v128b = _mm_srli_si128(v128a, 8);
-  // A = [A0+B0+A2+B2, A1+B1+A3+B3, X, X]
-  v128a = _mm_add_epi32(v128a, v128b);
-  // B = [A1+B1+A3+B3, 0, 0, 0]
-  v128b = _mm_srli_si128(v128a, 4);
-  // A = [A0+B0+A2+B2+A1+B1+A3+B3, X, X, X]
-  v128a = _mm_add_epi32(v128a, v128b);
-  return _mm_extract_epi32(v128a, 0);
-}
-
-static void highbd_apply_temporal_filter(
+static AOM_FORCE_INLINE void highbd_apply_temporal_filter(
     const uint16_t *frame1, const unsigned int stride, const uint16_t *frame2,
     const unsigned int stride2, const int block_width, const int block_height,
     const int *subblock_mses, unsigned int *accumulator, uint16_t *count,
-    uint32_t *frame_sse, uint32_t *luma_sse_sum, int bd,
+    uint32_t *frame_sse, const uint32_t *luma_sse_sum, int bd,
     const double inv_num_ref_pixels, const double decay_factor,
-    const double inv_factor, const double weight_factor, double *d_factor,
+    const double inv_factor, const double weight_factor, const double *d_factor,
     int tf_wgt_calc_lvl) {
   assert(((block_width == 64) || (block_width == 32)) &&
          ((block_height == 64) || (block_height == 32)));
-
-  uint32_t acc_5x5_sse[BH][BW];
+  assert(block_width <= BW);
+  assert(luma_sse_sum == NULL || (uintptr_t)luma_sse_sum % 32 == 0);
 
   get_squared_error_avx2(frame1, stride, frame2, stride2, block_width,
                          block_height, frame_sse, SSE_STRIDE);
 
-  __m256i vsrc[5];
-
-  // Traverse 4 columns at a time
-  // First and last columns will require padding
-  int col;
-  uint32_t *src = frame_sse;
-  for (int i = 2; i < 5; i++) {
-    xx_load_and_pad_left(src, &vsrc[i]);
-    src += SSE_STRIDE;
+  // Single-row 5-tap vertical box sum with 2-pixel left/right border padding.
+  // vbase[-2..block_width+1] holds 5-row sums (max 5 * 4095^2 = 83,845,125)
+  // with 2-px edge replication; the +8 offset keeps vbase 32-byte aligned.
+  DECLARE_ALIGNED(32, uint32_t, vert5[BW + 16]);
+  uint32_t *const vbase = vert5 + 8;
+  const uint32_t *const row0 = frame_sse;
+  const uint32_t *const row1 = frame_sse + SSE_STRIDE;
+  const uint32_t *const row2 = frame_sse + 2 * SSE_STRIDE;
+  // Rows -2 and -1 replicate row 0, so row 0 starts at 3 * row0 + row1 + row2.
+  for (int j = 0; j < block_width; j += 8) {
+    const __m256i r0 = _mm256_load_si256((const __m256i *)(row0 + j));
+    const __m256i r1 = _mm256_load_si256((const __m256i *)(row1 + j));
+    const __m256i r2 = _mm256_load_si256((const __m256i *)(row2 + j));
+    const __m256i r0_x3 = _mm256_add_epi32(_mm256_slli_epi32(r0, 1), r0);
+    const __m256i sum = _mm256_add_epi32(_mm256_add_epi32(r0_x3, r1), r2);
+    _mm256_store_si256((__m256i *)(vbase + j), sum);
   }
-
-  // Copy first row to first 2 vectors
-  vsrc[0] = vsrc[2];
-  vsrc[1] = vsrc[2];
-
-  for (int row = 0; row < block_height - 3; row++) {
-    __m256i vsum1 = _mm256_add_epi32(vsrc[0], vsrc[1]);
-    __m256i vsum2 = _mm256_add_epi32(vsrc[2], vsrc[3]);
-    __m256i vsum3 = _mm256_add_epi32(vsum1, vsum2);
-    __m256i vsum = _mm256_add_epi32(vsum3, vsrc[4]);
-
-    for (int i = 0; i < 4; i++) {
-      vsrc[i] = vsrc[i + 1];
-    }
-
-    xx_load_and_pad_left(src, &vsrc[4]);
-    src += SSE_STRIDE;
-
-    acc_5x5_sse[row][0] = xx_mask_and_hadd(vsum, 0);
-    acc_5x5_sse[row][1] = xx_mask_and_hadd(vsum, 1);
-    acc_5x5_sse[row][2] = xx_mask_and_hadd(vsum, 2);
-    acc_5x5_sse[row][3] = xx_mask_and_hadd(vsum, 3);
-  }
-  for (int row = block_height - 3; row < block_height; row++) {
-    __m256i vsum1 = _mm256_add_epi32(vsrc[0], vsrc[1]);
-    __m256i vsum2 = _mm256_add_epi32(vsrc[2], vsrc[3]);
-    __m256i vsum3 = _mm256_add_epi32(vsum1, vsum2);
-    __m256i vsum = _mm256_add_epi32(vsum3, vsrc[4]);
-
-    for (int i = 0; i < 4; i++) {
-      vsrc[i] = vsrc[i + 1];
-    }
-
-    acc_5x5_sse[row][0] = xx_mask_and_hadd(vsum, 0);
-    acc_5x5_sse[row][1] = xx_mask_and_hadd(vsum, 1);
-    acc_5x5_sse[row][2] = xx_mask_and_hadd(vsum, 2);
-    acc_5x5_sse[row][3] = xx_mask_and_hadd(vsum, 3);
-  }
-  for (col = 4; col < block_width - 4; col += 4) {
-    src = frame_sse + col;
-
-    // Load and pad(for first and last col) 3 rows from the top
-    for (int i = 2; i < 5; i++) {
-      vsrc[i] = _mm256_loadu_si256((__m256i *)src);
-      src += SSE_STRIDE;
-    }
-
-    // Copy first row to first 2 vectors
-    vsrc[0] = vsrc[2];
-    vsrc[1] = vsrc[2];
-
-    for (int row = 0; row < block_height - 3; row++) {
-      __m256i vsum1 = _mm256_add_epi32(vsrc[0], vsrc[1]);
-      __m256i vsum2 = _mm256_add_epi32(vsrc[2], vsrc[3]);
-      __m256i vsum3 = _mm256_add_epi32(vsum1, vsum2);
-      __m256i vsum = _mm256_add_epi32(vsum3, vsrc[4]);
-
-      for (int i = 0; i < 4; i++) {
-        vsrc[i] = vsrc[i + 1];
-      }
-
-      vsrc[4] = _mm256_loadu_si256((__m256i *)src);
-
-      src += SSE_STRIDE;
-
-      acc_5x5_sse[row][col] = xx_mask_and_hadd(vsum, 0);
-      acc_5x5_sse[row][col + 1] = xx_mask_and_hadd(vsum, 1);
-      acc_5x5_sse[row][col + 2] = xx_mask_and_hadd(vsum, 2);
-      acc_5x5_sse[row][col + 3] = xx_mask_and_hadd(vsum, 3);
-    }
-    for (int row = block_height - 3; row < block_height; row++) {
-      __m256i vsum1 = _mm256_add_epi32(vsrc[0], vsrc[1]);
-      __m256i vsum2 = _mm256_add_epi32(vsrc[2], vsrc[3]);
-      __m256i vsum3 = _mm256_add_epi32(vsum1, vsum2);
-      __m256i vsum = _mm256_add_epi32(vsum3, vsrc[4]);
-
-      for (int i = 0; i < 4; i++) {
-        vsrc[i] = vsrc[i + 1];
-      }
-
-      acc_5x5_sse[row][col] = xx_mask_and_hadd(vsum, 0);
-      acc_5x5_sse[row][col + 1] = xx_mask_and_hadd(vsum, 1);
-      acc_5x5_sse[row][col + 2] = xx_mask_and_hadd(vsum, 2);
-      acc_5x5_sse[row][col + 3] = xx_mask_and_hadd(vsum, 3);
-    }
-  }
-
-  src = frame_sse + col;
-
-  // Load and pad(for first and last col) 3 rows from the top
-  for (int i = 2; i < 5; i++) {
-    xx_load_and_pad_right(src, &vsrc[i]);
-    src += SSE_STRIDE;
-  }
-
-  // Copy first row to first 2 vectors
-  vsrc[0] = vsrc[2];
-  vsrc[1] = vsrc[2];
-
-  for (int row = 0; row < block_height - 3; row++) {
-    __m256i vsum1 = _mm256_add_epi32(vsrc[0], vsrc[1]);
-    __m256i vsum2 = _mm256_add_epi32(vsrc[2], vsrc[3]);
-    __m256i vsum3 = _mm256_add_epi32(vsum1, vsum2);
-    __m256i vsum = _mm256_add_epi32(vsum3, vsrc[4]);
-
-    for (int i = 0; i < 4; i++) {
-      vsrc[i] = vsrc[i + 1];
-    }
-
-    xx_load_and_pad_right(src, &vsrc[4]);
-    src += SSE_STRIDE;
-
-    acc_5x5_sse[row][col] = xx_mask_and_hadd(vsum, 0);
-    acc_5x5_sse[row][col + 1] = xx_mask_and_hadd(vsum, 1);
-    acc_5x5_sse[row][col + 2] = xx_mask_and_hadd(vsum, 2);
-    acc_5x5_sse[row][col + 3] = xx_mask_and_hadd(vsum, 3);
-  }
-  for (int row = block_height - 3; row < block_height; row++) {
-    __m256i vsum1 = _mm256_add_epi32(vsrc[0], vsrc[1]);
-    __m256i vsum2 = _mm256_add_epi32(vsrc[2], vsrc[3]);
-    __m256i vsum3 = _mm256_add_epi32(vsum1, vsum2);
-    __m256i vsum = _mm256_add_epi32(vsum3, vsrc[4]);
-
-    for (int i = 0; i < 4; i++) {
-      vsrc[i] = vsrc[i + 1];
-    }
-
-    acc_5x5_sse[row][col] = xx_mask_and_hadd(vsum, 0);
-    acc_5x5_sse[row][col + 1] = xx_mask_and_hadd(vsum, 1);
-    acc_5x5_sse[row][col + 2] = xx_mask_and_hadd(vsum, 2);
-    acc_5x5_sse[row][col + 3] = xx_mask_and_hadd(vsum, 3);
-  }
+  vbase[-2] = vbase[-1] = vbase[0];
+  vbase[block_width] = vbase[block_width + 1] = vbase[block_width - 1];
 
   double subblock_mses_scaled[NUM_16X16];
   double d_factor_decayed[NUM_16X16];
@@ -277,70 +96,99 @@ static void highbd_apply_temporal_filter(
     subblock_mses_scaled[idx] = subblock_mses[idx] * inv_factor;
     d_factor_decayed[idx] = d_factor[idx] * decay_factor;
   }
-  if (tf_wgt_calc_lvl == 0) {
-    for (int i = 0, k = 0; i < block_height; i++) {
-      const int y32_blk_raster_offset = (i >= (block_height >> 1)) << 1;
-      const int y16_blk_raster_offset =
-          ((i % (block_height >> 1)) >= (block_height >> 2)) << 1;
-      for (int j = 0; j < block_width; j++, k++) {
-        const int pixel_value = frame2[i * stride2 + j];
-        uint32_t diff_sse = acc_5x5_sse[i][j] + luma_sse_sum[i * BW + j];
 
-        // Scale down the difference for high bit depth input.
-        diff_sse >>= ((bd - 8) * 2);
+  const int half_h = block_height >> 1;
+  const int quarter_h = block_height >> 2;
+  const int half_w = block_width >> 1;
+  const int quarter_w = block_width >> 2;
+  assert(bd >= 8 && bd <= 12);
+  const int shift = (bd - 8) * 2;
+  const __m128i v_shift = _mm_cvtsi32_si128(shift);
 
-        const double window_error = diff_sse * inv_num_ref_pixels;
-        const int x32_blk_raster_offset = (j >= (block_width >> 1));
-        const int x16_blk_raster_offset =
-            ((j % (block_width >> 1)) >= (block_width >> 2));
-        const int subblock_idx =
-            ((y32_blk_raster_offset + x32_blk_raster_offset) << 2) +
-            (y16_blk_raster_offset + x16_blk_raster_offset);
+  for (int i = 0; i < block_height; i++) {
+    // 16x16 subblock index uses Z-order: 32x32 quadrant * 4 + 16x16 subblock.
+    const int y_subblock =
+        ((i >= half_h) << 3) + (((i & (half_h - 1)) >= quarter_h) << 1);
+    const uint32_t *const luma_sse_sum_temp =
+        (luma_sse_sum != NULL) ? (luma_sse_sum + i * BW) : NULL;
+    for (int j = 0; j < block_width; j += 8) {
+      const __m256i v_m2 = _mm256_loadu_si256((const __m256i *)(vbase + j - 2));
+      const __m256i v_m1 = _mm256_loadu_si256((const __m256i *)(vbase + j - 1));
+      const __m256i v_0 = _mm256_load_si256((const __m256i *)(vbase + j));
+      const __m256i v_p1 = _mm256_loadu_si256((const __m256i *)(vbase + j + 1));
+      const __m256i v_p2 = _mm256_loadu_si256((const __m256i *)(vbase + j + 2));
+      const __m256i sum01 = _mm256_add_epi32(v_m2, v_m1);
+      const __m256i sum23 = _mm256_add_epi32(v_0, v_p1);
+      // 5-tap horizontal sum over vbase[j-2..j+2]; max 25 * 4095^2 =
+      // 419,225,625.
+      const __m256i acc_sse =
+          _mm256_add_epi32(_mm256_add_epi32(sum01, sum23), v_p2);
 
-        const double combined_error =
-            weight_factor * window_error + subblock_mses_scaled[subblock_idx];
+      // luma_sse_sum_temp is NULL on Y plane; chroma adds 1-4 luma samples
+      // (total diff_sse <= 29 * 4095^2 = 486,301,725 < INT32_MAX).
+      __m256i diff_sse_vec =
+          (luma_sse_sum_temp != NULL)
+              ? _mm256_add_epi32(
+                    acc_sse,
+                    _mm256_load_si256((const __m256i *)(luma_sse_sum_temp + j)))
+              : acc_sse;
 
-        double scaled_error = combined_error * d_factor_decayed[subblock_idx];
-        scaled_error = AOMMIN(scaled_error, 7);
-        const int weight = (int)(exp(-scaled_error) * TF_WEIGHT_SCALE);
+      // Scale down the difference for high bit depth input (shift == 0 is a
+      // branchless no-op for 8-bit internal).
+      diff_sse_vec = _mm256_srl_epi32(diff_sse_vec, v_shift);
+      DECLARE_ALIGNED(32, uint32_t, diff_sse_arr[8]);
+      _mm256_store_si256((__m256i *)diff_sse_arr, diff_sse_vec);
 
-        count[k] += weight;
-        accumulator[k] += weight * pixel_value;
+      const int x_subblock =
+          ((j >= half_w) << 2) + ((j & (half_w - 1)) >= quarter_w);
+      const int subblock_idx = y_subblock + x_subblock;
+      const double blk_error = subblock_mses_scaled[subblock_idx];
+      const double d_factor_val = d_factor_decayed[subblock_idx];
+      const int dst_offset = i * block_width + j;
+      const int src2_offset = i * stride2 + j;
+
+      if (tf_wgt_calc_lvl == 0) {
+        for (int k = 0; k < 8; k++) {
+          const double window_error = diff_sse_arr[k] * inv_num_ref_pixels;
+          const double combined_error =
+              weight_factor * window_error + blk_error;
+          double scaled_error = combined_error * d_factor_val;
+          scaled_error = AOMMIN(scaled_error, 7);
+          const int weight = (int)(exp(-scaled_error) * TF_WEIGHT_SCALE);
+          count[dst_offset + k] += weight;
+          accumulator[dst_offset + k] += weight * frame2[src2_offset + k];
+        }
+      } else {
+        for (int k = 0; k < 8; k++) {
+          const double window_error = diff_sse_arr[k] * inv_num_ref_pixels;
+          const double combined_error =
+              weight_factor * window_error + blk_error;
+          double scaled_error = combined_error * d_factor_val;
+          scaled_error = AOMMIN(scaled_error, 7);
+          const float fweight =
+              approx_exp((float)-scaled_error) * TF_WEIGHT_SCALE;
+          const int weight = iroundpf(fweight);
+          count[dst_offset + k] += weight;
+          accumulator[dst_offset + k] += weight * frame2[src2_offset + k];
+        }
       }
     }
-  } else {
-    for (int i = 0, k = 0; i < block_height; i++) {
-      const int y32_blk_raster_offset = (i >= (block_height >> 1)) << 1;
-      const int y16_blk_raster_offset =
-          ((i % (block_height >> 1)) >= (block_height >> 2)) << 1;
-      for (int j = 0; j < block_width; j++, k++) {
-        const int pixel_value = frame2[i * stride2 + j];
-        uint32_t diff_sse = acc_5x5_sse[i][j] + luma_sse_sum[i * BW + j];
-
-        // Scale down the difference for high bit depth input.
-        diff_sse >>= ((bd - 8) * 2);
-
-        const double window_error = diff_sse * inv_num_ref_pixels;
-        // const int subblock_idx = (y32 * 2 + x32) * 4 + (y16 * 2 + x16);
-        const int x32_blk_raster_offset = (j >= (block_width >> 1));
-        const int x16_blk_raster_offset =
-            ((j % (block_width >> 1)) >= (block_width >> 2));
-        const int subblock_idx =
-            ((y32_blk_raster_offset + x32_blk_raster_offset) << 2) +
-            (y16_blk_raster_offset + x16_blk_raster_offset);
-
-        const double combined_error =
-            weight_factor * window_error + subblock_mses_scaled[subblock_idx];
-
-        double scaled_error = combined_error * d_factor_decayed[subblock_idx];
-        scaled_error = AOMMIN(scaled_error, 7);
-        const float fweight =
-            approx_exp((float)-scaled_error) * TF_WEIGHT_SCALE;
-        const int weight = iroundpf(fweight);
-
-        count[k] += weight;
-        accumulator[k] += weight * pixel_value;
+    if (i + 1 < block_height) {
+      // Slide vert5 to row i+1 via cur - row(clip(i-2)) + row(clip(i+3)).
+      const int out_row = (i >= 2) ? (i - 2) : 0;
+      const int in_row = (i + 3 < block_height) ? (i + 3) : (block_height - 1);
+      const uint32_t *const out_ptr = frame_sse + out_row * SSE_STRIDE;
+      const uint32_t *const in_ptr = frame_sse + in_row * SSE_STRIDE;
+      for (int j = 0; j < block_width; j += 8) {
+        const __m256i cur = _mm256_load_si256((const __m256i *)(vbase + j));
+        const __m256i out_v = _mm256_load_si256((const __m256i *)(out_ptr + j));
+        const __m256i in_v = _mm256_load_si256((const __m256i *)(in_ptr + j));
+        _mm256_store_si256(
+            (__m256i *)(vbase + j),
+            _mm256_add_epi32(_mm256_sub_epi32(cur, out_v), in_v));
       }
+      vbase[-2] = vbase[-1] = vbase[0];
+      vbase[block_width] = vbase[block_width + 1] = vbase[block_width - 1];
     }
   }
 }
@@ -386,8 +234,6 @@ void av1_highbd_apply_temporal_filter_avx2(
       (uint32_t *)aom_memalign(32, sizeof(frame_sse[0]) * SSE_STRIDE * BH);
   uint32_t *luma_sse_sum =
       (uint32_t *)aom_memalign(32, sizeof(luma_sse_sum[0]) * BW * BH);
-  memset(frame_sse, 0, sizeof(frame_sse[0]) * SSE_STRIDE * BH);
-  memset(luma_sse_sum, 0, sizeof(luma_sse_sum[0]) * BW * BH);
   uint16_t *pred1 = CONVERT_TO_SHORTPTR(pred);
 
   double distance_threshold = min_frame_size * TF_SEARCH_DISTANCE_THRESHOLD;
@@ -428,46 +274,61 @@ void av1_highbd_apply_temporal_filter_avx2(
     // planes.
     if (plane == AOM_PLANE_U) {
       if (ss_x_shift == 1 && ss_y_shift == 1) {
+        assert(plane_w % 8 == 0);
         for (unsigned int i = 0; i < plane_h; i++) {
-          const uint32_t *src_0 = &frame_sse[2 * i * SSE_STRIDE + 2];
-          const uint32_t *src_1 = &frame_sse[(2 * i + 1) * SSE_STRIDE + 2];
+          const uint32_t *src_0 = &frame_sse[2 * i * SSE_STRIDE];
+          const uint32_t *src_1 = &frame_sse[(2 * i + 1) * SSE_STRIDE];
           for (unsigned int j = 0; j < plane_w; j += 8) {
             const __m256i reg0_lo =
-                _mm256_loadu_si256((__m256i *)(src_0 + 2 * j));
+                _mm256_load_si256((const __m256i *)(src_0 + 2 * j));
             const __m256i reg1_lo =
-                _mm256_loadu_si256((__m256i *)(src_1 + 2 * j));
+                _mm256_load_si256((const __m256i *)(src_1 + 2 * j));
             const __m256i reg0_hi =
-                _mm256_loadu_si256((__m256i *)(src_0 + 2 * j + 8));
+                _mm256_load_si256((const __m256i *)(src_0 + 2 * j + 8));
             const __m256i reg1_hi =
-                _mm256_loadu_si256((__m256i *)(src_1 + 2 * j + 8));
+                _mm256_load_si256((const __m256i *)(src_1 + 2 * j + 8));
 
             const __m256i reg_0 = _mm256_add_epi32(reg0_lo, reg1_lo);
             const __m256i reg_1 = _mm256_add_epi32(reg0_hi, reg1_hi);
             __m256i res = _mm256_hadd_epi32(reg_0, reg_1);
             res = _mm256_permute4x64_epi64(res, 0xD8);
-            _mm256_storeu_si256((__m256i *)&luma_sse_sum[i * BW + j], res);
+            _mm256_store_si256((__m256i *)&luma_sse_sum[i * BW + j], res);
           }
         }
       } else {
         for (unsigned int i = 0; i < plane_h; i++) {
           for (unsigned int j = 0; j < plane_w; j++) {
+            uint32_t sum = 0;
             for (int ii = 0; ii < (1 << ss_y_shift); ++ii) {
               for (int jj = 0; jj < (1 << ss_x_shift); ++jj) {
                 const int yy = (i << ss_y_shift) + ii;  // Y-coord on Y-plane.
                 const int xx = (j << ss_x_shift) + jj;  // X-coord on Y-plane.
-                luma_sse_sum[i * BW + j] += frame_sse[yy * SSE_STRIDE + xx + 2];
+                sum += frame_sse[yy * SSE_STRIDE + xx];
               }
             }
+            luma_sse_sum[i * BW + j] = sum;
           }
         }
       }
     }
 
-    highbd_apply_temporal_filter(
-        ref, frame_stride, pred1 + plane_offset, plane_w, plane_w, plane_h,
-        subblock_mses, accum + plane_offset, count + plane_offset, frame_sse,
-        luma_sse_sum, mbd->bd, inv_num_ref_pixels, decay_factor, inv_factor,
-        weight_factor, d_factor, tf_wgt_calc_lvl);
+    const uint32_t *const plane_luma_sse =
+        (plane == AOM_PLANE_Y) ? NULL : luma_sse_sum;
+    // Pass literal tf_wgt_calc_lvl so each force-inlined copy constant-folds
+    // the weight-calculation branch.
+    if (tf_wgt_calc_lvl == 0) {
+      highbd_apply_temporal_filter(
+          ref, frame_stride, pred1 + plane_offset, plane_w, plane_w, plane_h,
+          subblock_mses, accum + plane_offset, count + plane_offset, frame_sse,
+          plane_luma_sse, mbd->bd, inv_num_ref_pixels, decay_factor, inv_factor,
+          weight_factor, d_factor, 0);
+    } else {
+      highbd_apply_temporal_filter(
+          ref, frame_stride, pred1 + plane_offset, plane_w, plane_w, plane_h,
+          subblock_mses, accum + plane_offset, count + plane_offset, frame_sse,
+          plane_luma_sse, mbd->bd, inv_num_ref_pixels, decay_factor, inv_factor,
+          weight_factor, d_factor, 1);
+    }
     plane_offset += plane_h * plane_w;
   }
   aom_free(frame_sse);

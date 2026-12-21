@@ -802,17 +802,21 @@ void HBDTemporalFilterTest::RunTest(int isRandom, int run_times, int BD,
 }
 
 TEST_P(HBDTemporalFilterTest, OperationCheck) {
-  RunTest(1, 1, 10, I400);
-  RunTest(1, 1, 10, I420);
-  RunTest(1, 1, 10, I422);
-  RunTest(1, 1, 10, I444);
+  for (int bd : { 8, 10, 12 }) {
+    RunTest(1, 1, bd, I400);
+    RunTest(1, 1, bd, I420);
+    RunTest(1, 1, bd, I422);
+    RunTest(1, 1, bd, I444);
+  }
 }
 
 TEST_P(HBDTemporalFilterTest, ExtremeValues) {
-  RunTest(0, 1, 10, I400);
-  RunTest(0, 1, 10, I420);
-  RunTest(0, 1, 10, I422);
-  RunTest(0, 1, 10, I444);
+  for (int bd : { 8, 10, 12 }) {
+    RunTest(0, 1, bd, I400);
+    RunTest(0, 1, bd, I420);
+    RunTest(0, 1, bd, I422);
+    RunTest(0, 1, bd, I444);
+  }
 }
 
 TEST_P(HBDTemporalFilterTest, DISABLED_Speed) {
