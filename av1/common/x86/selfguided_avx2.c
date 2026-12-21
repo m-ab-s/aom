@@ -11,15 +11,19 @@
 
 #include <assert.h>
 #include <immintrin.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
 
 #include "av1/common/restoration.h"
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/x86/synonyms.h"
 #include "aom_dsp/x86/synonyms_avx2.h"
+#include "aom_ports/mem.h"
 
 // Load 8 bytes from the possibly-misaligned pointer p, extend each byte to
 // 32-bit precision and return them in an AVX2 register.
@@ -66,32 +70,14 @@ static __m256i scan_32(__m256i x) {
 //
 // A+1 and B+1 should be aligned to 32 bytes. buf_stride should be a multiple
 // of 8.
-
-static void *memset_zero_avx(int32_t *dest, const __m256i *zero, size_t count) {
-  unsigned int i = 0;
-  for (i = 0; i < (count & 0xffffffe0); i += 32) {
-    _mm256_storeu_si256((__m256i *)(dest + i), *zero);
-    _mm256_storeu_si256((__m256i *)(dest + i + 8), *zero);
-    _mm256_storeu_si256((__m256i *)(dest + i + 16), *zero);
-    _mm256_storeu_si256((__m256i *)(dest + i + 24), *zero);
-  }
-  for (; i < (count & 0xfffffff8); i += 8) {
-    _mm256_storeu_si256((__m256i *)(dest + i), *zero);
-  }
-  for (; i < count; i++) {
-    dest[i] = 0;
-  }
-  return dest;
-}
-
 static void integral_images(const uint8_t *src, int src_stride, int width,
                             int height, int32_t *A, int32_t *B,
                             int buf_stride) {
   const __m256i zero = _mm256_setzero_si256();
   const __m256i idx7 = _mm256_set1_epi32(7);
-  // Write out the zero top row
-  memset_zero_avx(A, &zero, (width + 8));
-  memset_zero_avx(B, &zero, (width + 8));
+  // Write out the zero top row.
+  memset(A, 0, (size_t)(width + 8) * sizeof(*A));
+  memset(B, 0, (size_t)(width + 8) * sizeof(*B));
   for (int i = 0; i < height; ++i) {
     // Zero the left column.
     A[(i + 1) * buf_stride] = B[(i + 1) * buf_stride] = 0;
@@ -135,9 +121,9 @@ static void integral_images_highbd(const uint16_t *src, int src_stride,
                                    int32_t *B, int buf_stride) {
   const __m256i zero = _mm256_setzero_si256();
   const __m256i idx7 = _mm256_set1_epi32(7);
-  // Write out the zero top row
-  memset_zero_avx(A, &zero, (width + 8));
-  memset_zero_avx(B, &zero, (width + 8));
+  // Write out the zero top row.
+  memset(A, 0, (size_t)(width + 8) * sizeof(*A));
+  memset(B, 0, (size_t)(width + 8) * sizeof(*B));
 
   for (int i = 0; i < height; ++i) {
     // Zero the left column.
@@ -212,72 +198,83 @@ static __m256i compute_p(__m256i sum1, __m256i sum2, int bit_depth, int n) {
   return _mm256_sub_epi32(an, bb);
 }
 
+// For rem in [1, 7], loading 8 lanes at mask_32bit + 7 - rem yields rem -1s
+// followed by (8 - rem) 0s; rem == 0 loads 8 zeros in-bounds (unused).
+DECLARE_ALIGNED(32, static const int32_t,
+                mask_32bit[16]) = { -1, -1, -1, -1, -1, -1, -1, 0,
+                                    0,  0,  0,  0,  0,  0,  0,  0 };
+
+static AOM_FORCE_INLINE void calc_ab_8px(int32_t *A, int32_t *B, __m256i sum1,
+                                         __m256i sum2, int bit_depth, int n,
+                                         const __m256i *consts) {
+  // consts[0] = s, consts[1] = one_over_n, consts[2] = rnd_z,
+  // consts[3] = rnd_res
+  const __m256i p = compute_p(sum1, sum2, bit_depth, n);
+
+  const __m256i z = _mm256_min_epi32(
+      _mm256_srli_epi32(
+          _mm256_add_epi32(_mm256_mullo_epi32(p, consts[0]), consts[2]),
+          SGRPROJ_MTABLE_BITS),
+      _mm256_set1_epi32(255));
+
+  const __m256i a_res = _mm256_i32gather_epi32(av1_x_by_xplus1, z, 4);
+
+  yy_storeu_256(A, a_res);
+
+  const __m256i a_complement =
+      _mm256_sub_epi32(_mm256_set1_epi32(SGRPROJ_SGR), a_res);
+
+  // sum1 might have lanes greater than 2^15, so we can't use madd to do
+  // multiplication involving sum1. However, a_complement (<= 255) and
+  // consts[1] (one_over_n <= 455) both fit in int16, so multiply them first.
+  const __m256i a_comp_over_n = _mm256_madd_epi16(a_complement, consts[1]);
+  const __m256i b_int = _mm256_mullo_epi32(a_comp_over_n, sum1);
+  const __m256i b_res =
+      _mm256_srli_epi32(_mm256_add_epi32(b_int, consts[3]), SGRPROJ_RECIP_BITS);
+
+  yy_storeu_256(B, b_res);
+}
+
 // Assumes that C, D are integral images for the original buffer which has been
 // extended to have a padding of SGRPROJ_BORDER_VERT/SGRPROJ_BORDER_HORZ pixels
 // on the sides. A, B, C, D point at logical position (0, 0).
-static void calc_ab(int32_t *A, int32_t *B, const int32_t *C, const int32_t *D,
-                    int width, int height, int buf_stride, int bit_depth,
-                    int sgr_params_idx, int radius_idx) {
+//
+// Marked AOM_NOINLINE to share one body across both radius call sites and
+// reduce code size.
+static AOM_NOINLINE void calc_ab(int32_t *A, int32_t *B, const int32_t *C,
+                                 const int32_t *D, int width, int height,
+                                 int buf_stride, int bit_depth,
+                                 int sgr_params_idx, int radius_idx, int step) {
   const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
   const int r = params->r[radius_idx];
   const int n = (2 * r + 1) * (2 * r + 1);
-  const __m256i s = _mm256_set1_epi32(params->s[radius_idx]);
-  // one_over_n[n-1] is 2^12/n, so easily fits in an int16
-  const __m256i one_over_n = _mm256_set1_epi32(av1_one_by_x[n - 1]);
+  const __m256i consts[4] = {
+    _mm256_set1_epi32(params->s[radius_idx]),
+    // av1_one_by_x[n - 1] is 2^12 / n (<= 455), so it fits in an int16.
+    _mm256_set1_epi32(av1_one_by_x[n - 1]),
+    round_for_shift(SGRPROJ_MTABLE_BITS),
+    round_for_shift(SGRPROJ_RECIP_BITS),
+  };
+  assert(width >= 1);
+  assert(step == 1 || step == 2);
 
-  const __m256i rnd_z = round_for_shift(SGRPROJ_MTABLE_BITS);
-  const __m256i rnd_res = round_for_shift(SGRPROJ_RECIP_BITS);
+  const int full_end = width - 6;
+  const int rem = (width + 2) & 7;
+  const __m256i tail_mask = yy_loadu_256(mask_32bit + 7 - rem);
 
-  // Set up masks
-  const __m128i ones32 = _mm_set_epi32(0, 0, ~0, ~0);
-  __m256i mask[8];
-  for (int idx = 0; idx < 8; idx++) {
-    const __m128i shift = _mm_cvtsi32_si128(8 * (8 - idx));
-    mask[idx] = _mm256_cvtepi8_epi32(_mm_srl_epi64(ones32, shift));
-  }
-
-  for (int i = -1; i < height + 1; ++i) {
+  for (int i = -1; i < height + 1; i += step) {
     for (int j = -1; j < width + 1; j += 8) {
-      const int32_t *Cij = C + i * buf_stride + j;
-      const int32_t *Dij = D + i * buf_stride + j;
-
-      __m256i sum1 = boxsum_from_ii(Dij, buf_stride, r);
-      __m256i sum2 = boxsum_from_ii(Cij, buf_stride, r);
-
+      const int off = i * buf_stride + j;
+      __m256i sum1 = boxsum_from_ii(D + off, buf_stride, r);
+      __m256i sum2 = boxsum_from_ii(C + off, buf_stride, r);
       // When width + 2 isn't a multiple of 8, sum1 and sum2 will contain
       // some uninitialised data in their upper words. We use a mask to
       // ensure that these bits are set to 0.
-      int idx = AOMMIN(8, width + 1 - j);
-      assert(idx >= 1);
-
-      if (idx < 8) {
-        sum1 = _mm256_and_si256(mask[idx], sum1);
-        sum2 = _mm256_and_si256(mask[idx], sum2);
+      if (j >= full_end) {
+        sum1 = _mm256_and_si256(tail_mask, sum1);
+        sum2 = _mm256_and_si256(tail_mask, sum2);
       }
-
-      const __m256i p = compute_p(sum1, sum2, bit_depth, n);
-
-      const __m256i z = _mm256_min_epi32(
-          _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(p, s), rnd_z),
-                            SGRPROJ_MTABLE_BITS),
-          _mm256_set1_epi32(255));
-
-      const __m256i a_res = _mm256_i32gather_epi32(av1_x_by_xplus1, z, 4);
-
-      yy_storeu_256(A + i * buf_stride + j, a_res);
-
-      const __m256i a_complement =
-          _mm256_sub_epi32(_mm256_set1_epi32(SGRPROJ_SGR), a_res);
-
-      // sum1 might have lanes greater than 2^15, so we can't use madd to do
-      // multiplication involving sum1. However, a_complement and one_over_n
-      // are both less than 256, so we can multiply them first.
-      const __m256i a_comp_over_n = _mm256_madd_epi16(a_complement, one_over_n);
-      const __m256i b_int = _mm256_mullo_epi32(a_comp_over_n, sum1);
-      const __m256i b_res = _mm256_srli_epi32(_mm256_add_epi32(b_int, rnd_res),
-                                              SGRPROJ_RECIP_BITS);
-
-      yy_storeu_256(B + i * buf_stride + j, b_res);
+      calc_ab_8px(A + off, B + off, sum1, sum2, bit_depth, n, consts);
     }
   }
 }
@@ -348,113 +345,6 @@ static void final_filter(int32_t *dst, int dst_stride, const int32_t *A,
   }
 }
 
-// Assumes that C, D are integral images for the original buffer which has been
-// extended to have a padding of SGRPROJ_BORDER_VERT/SGRPROJ_BORDER_HORZ pixels
-// on the sides. A, B, C, D point at logical position (0, 0).
-static void calc_ab_fast(int32_t *A, int32_t *B, const int32_t *C,
-                         const int32_t *D, int width, int height,
-                         int buf_stride, int bit_depth, int sgr_params_idx,
-                         int radius_idx) {
-  const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
-  const int r = params->r[radius_idx];
-  const int n = (2 * r + 1) * (2 * r + 1);
-  const __m256i s = _mm256_set1_epi32(params->s[radius_idx]);
-  // one_over_n[n-1] is 2^12/n, so easily fits in an int16
-  const __m256i one_over_n = _mm256_set1_epi32(av1_one_by_x[n - 1]);
-
-  const __m256i rnd_z = round_for_shift(SGRPROJ_MTABLE_BITS);
-  const __m256i rnd_res = round_for_shift(SGRPROJ_RECIP_BITS);
-
-  // Set up masks
-  const __m128i ones32 = _mm_set_epi32(0, 0, ~0, ~0);
-  __m256i mask[8];
-  for (int idx = 0; idx < 8; idx++) {
-    const __m128i shift = _mm_cvtsi32_si128(8 * (8 - idx));
-    mask[idx] = _mm256_cvtepi8_epi32(_mm_srl_epi64(ones32, shift));
-  }
-
-  for (int i = -1; i < height + 1; i += 2) {
-    for (int j = -1; j < width + 1; j += 8) {
-      const int32_t *Cij = C + i * buf_stride + j;
-      const int32_t *Dij = D + i * buf_stride + j;
-
-      __m256i sum1 = boxsum_from_ii(Dij, buf_stride, r);
-      __m256i sum2 = boxsum_from_ii(Cij, buf_stride, r);
-
-      // When width + 2 isn't a multiple of 8, sum1 and sum2 will contain
-      // some uninitialised data in their upper words. We use a mask to
-      // ensure that these bits are set to 0.
-      int idx = AOMMIN(8, width + 1 - j);
-      assert(idx >= 1);
-
-      if (idx < 8) {
-        sum1 = _mm256_and_si256(mask[idx], sum1);
-        sum2 = _mm256_and_si256(mask[idx], sum2);
-      }
-
-      const __m256i p = compute_p(sum1, sum2, bit_depth, n);
-
-      const __m256i z = _mm256_min_epi32(
-          _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(p, s), rnd_z),
-                            SGRPROJ_MTABLE_BITS),
-          _mm256_set1_epi32(255));
-
-      const __m256i a_res = _mm256_i32gather_epi32(av1_x_by_xplus1, z, 4);
-
-      yy_storeu_256(A + i * buf_stride + j, a_res);
-
-      const __m256i a_complement =
-          _mm256_sub_epi32(_mm256_set1_epi32(SGRPROJ_SGR), a_res);
-
-      // sum1 might have lanes greater than 2^15, so we can't use madd to do
-      // multiplication involving sum1. However, a_complement and one_over_n
-      // are both less than 256, so we can multiply them first.
-      const __m256i a_comp_over_n = _mm256_madd_epi16(a_complement, one_over_n);
-      const __m256i b_int = _mm256_mullo_epi32(a_comp_over_n, sum1);
-      const __m256i b_res = _mm256_srli_epi32(_mm256_add_epi32(b_int, rnd_res),
-                                              SGRPROJ_RECIP_BITS);
-
-      yy_storeu_256(B + i * buf_stride + j, b_res);
-    }
-  }
-}
-
-// Calculate 8 values of the "cross sum" starting at buf.
-//
-// Pixels are indexed like this:
-// xtl  xt   xtr
-//  -   buf   -
-// xbl  xb   xbr
-//
-// Pixels are weighted like this:
-//  5    6    5
-//  0    0    0
-//  5    6    5
-//
-// fives = xtl + xtr + xbl + xbr
-// sixes = xt + xb
-// cross_sum = 6 * sixes + 5 * fives
-//           = 5 * (fives + sixes) - sixes
-//           = (fives + sixes) << 2 + (fives + sixes) + sixes
-static inline __m256i cross_sum_fast_even_row(const int32_t *buf, int stride) {
-  const __m256i xtl = yy_loadu_256(buf - 1 - stride);
-  const __m256i xt = yy_loadu_256(buf - stride);
-  const __m256i xtr = yy_loadu_256(buf + 1 - stride);
-  const __m256i xbl = yy_loadu_256(buf - 1 + stride);
-  const __m256i xb = yy_loadu_256(buf + stride);
-  const __m256i xbr = yy_loadu_256(buf + 1 + stride);
-
-  const __m256i fives =
-      _mm256_add_epi32(xtl, _mm256_add_epi32(xtr, _mm256_add_epi32(xbr, xbl)));
-  const __m256i sixes = _mm256_add_epi32(xt, xb);
-  const __m256i fives_plus_sixes = _mm256_add_epi32(fives, sixes);
-
-  return _mm256_add_epi32(
-      _mm256_add_epi32(_mm256_slli_epi32(fives_plus_sixes, 2),
-                       fives_plus_sixes),
-      sixes);
-}
-
 // Calculate 8 values of the "cross sum" starting at buf.
 //
 // Pixels are indexed like this:
@@ -486,62 +376,112 @@ static inline __m256i cross_sum_fast_odd_row(const int32_t *buf) {
       sixes);
 }
 
-// The final filter for the self-guided restoration. Computes a
-// weighted average across A, B with "cross sums" (see cross_sum_...
-// implementations above).
+static AOM_FORCE_INLINE void final_filter_fast_store(int32_t *dst,
+                                                     const void *dgd, __m256i a,
+                                                     __m256i b,
+                                                     __m256i rounding,
+                                                     int shift, bool highbd) {
+  const __m256i src =
+      highbd ? yy256_load_extend_16_32(dgd) : yy256_load_extend_8_32(dgd);
+  const __m256i v = _mm256_add_epi32(_mm256_madd_epi16(a, src), b);
+  const __m256i w = _mm256_srai_epi32(_mm256_add_epi32(v, rounding), shift);
+  yy_storeu_256(dst, w);
+}
+
+static AOM_FORCE_INLINE void final_filter_fast_tile(
+    int32_t *dst, int dst_stride, const int32_t *A, const int32_t *B,
+    int buf_stride, const uint8_t *dgd_real, int dgd_stride, int width,
+    int height, bool highbd) {
+  const int nb0 = 5;
+  const int nb1 = 4;
+  const int shift0 = SGRPROJ_SGR_BITS + nb0 - SGRPROJ_RST_BITS;
+  const int shift1 = SGRPROJ_SGR_BITS + nb1 - SGRPROJ_RST_BITS;
+  const __m256i rounding0 = round_for_shift(shift0);
+  const __m256i rounding1 = round_for_shift(shift1);
+  const int dgd_scale = highbd ? 2 : 1;
+  const ptrdiff_t dgd_row_bytes = (ptrdiff_t)dgd_stride * dgd_scale;
+
+  // Cache one row of odd-row [5, 6, 5] sums across a tile of up to 64 pixels
+  // (8 vectors, 512 bytes) so even row i sums rows (i - 1) and (i + 1)
+  // (weights [5 6 5 / 0 0 0 / 5 6 5], total weight 32, nb0 = 5) and odd row
+  // (i + 1) reuses its own [5, 6, 5] sum (weight 16, nb1 = 4) with sequential
+  // row-major memory access.
+  __m256i a_prev[RESTORATION_PROC_UNIT_SIZE / 8];
+  __m256i b_prev[RESTORATION_PROC_UNIT_SIZE / 8];
+  assert(width >= 1 && width <= RESTORATION_PROC_UNIT_SIZE);
+  const int num_vecs = (width + 7) >> 3;
+
+  for (int idx = 0; idx < num_vecs; ++idx) {
+    const int j = idx * 8;
+    a_prev[idx] = cross_sum_fast_odd_row(A - buf_stride + j);
+    b_prev[idx] = cross_sum_fast_odd_row(B - buf_stride + j);
+  }
+
+  for (int i = 0; i < height; i += 2) {
+    const int32_t *const a_row = A + (ptrdiff_t)(i + 1) * buf_stride;
+    const int32_t *const b_row = B + (ptrdiff_t)(i + 1) * buf_stride;
+    int32_t *const dst_even = dst + (ptrdiff_t)i * dst_stride;
+    const uint8_t *const dgd_even = dgd_real + i * dgd_row_bytes;
+    for (int idx = 0; idx < num_vecs; ++idx) {
+      const int j = idx * 8;
+      const __m256i a_curr = cross_sum_fast_odd_row(a_row + j);
+      const __m256i b_curr = cross_sum_fast_odd_row(b_row + j);
+      const __m256i a_even = _mm256_add_epi32(a_prev[idx], a_curr);
+      const __m256i b_even = _mm256_add_epi32(b_prev[idx], b_curr);
+      a_prev[idx] = a_curr;
+      b_prev[idx] = b_curr;
+      final_filter_fast_store(dst_even + j, dgd_even + (ptrdiff_t)j * dgd_scale,
+                              a_even, b_even, rounding0, shift0, highbd);
+    }
+
+    if (i + 1 < height) {
+      int32_t *const dst_odd = dst + (ptrdiff_t)(i + 1) * dst_stride;
+      const uint8_t *const dgd_odd = dgd_real + (i + 1) * dgd_row_bytes;
+      for (int idx = 0; idx < num_vecs; ++idx) {
+        const int j = idx * 8;
+        final_filter_fast_store(dst_odd + j, dgd_odd + (ptrdiff_t)j * dgd_scale,
+                                a_prev[idx], b_prev[idx], rounding1, shift1,
+                                highbd);
+      }
+    }
+  }
+}
+
+// The final filter for the self-guided restoration. Computes a weighted average
+// across A, B using cross_sum_fast_odd_row above.
 static void final_filter_fast(int32_t *dst, int dst_stride, const int32_t *A,
                               const int32_t *B, int buf_stride,
                               const void *dgd8, int dgd_stride, int width,
                               int height, int highbd) {
-  const int nb0 = 5;
-  const int nb1 = 4;
-
-  const __m256i rounding0 =
-      round_for_shift(SGRPROJ_SGR_BITS + nb0 - SGRPROJ_RST_BITS);
-  const __m256i rounding1 =
-      round_for_shift(SGRPROJ_SGR_BITS + nb1 - SGRPROJ_RST_BITS);
-
-  const uint8_t *dgd_real =
-      highbd ? (const uint8_t *)CONVERT_TO_SHORTPTR(dgd8) : dgd8;
-
-  for (int i = 0; i < height; ++i) {
-    if (!(i & 1)) {  // even row
-      for (int j = 0; j < width; j += 8) {
-        const __m256i a =
-            cross_sum_fast_even_row(A + i * buf_stride + j, buf_stride);
-        const __m256i b =
-            cross_sum_fast_even_row(B + i * buf_stride + j, buf_stride);
-
-        const __m128i raw =
-            xx_loadu_128(dgd_real + ((i * dgd_stride + j) << highbd));
-        const __m256i src =
-            highbd ? _mm256_cvtepu16_epi32(raw) : _mm256_cvtepu8_epi32(raw);
-
-        __m256i v = _mm256_add_epi32(_mm256_madd_epi16(a, src), b);
-        __m256i w =
-            _mm256_srai_epi32(_mm256_add_epi32(v, rounding0),
-                              SGRPROJ_SGR_BITS + nb0 - SGRPROJ_RST_BITS);
-
-        yy_storeu_256(dst + i * dst_stride + j, w);
-      }
-    } else {  // odd row
-      for (int j = 0; j < width; j += 8) {
-        const __m256i a = cross_sum_fast_odd_row(A + i * buf_stride + j);
-        const __m256i b = cross_sum_fast_odd_row(B + i * buf_stride + j);
-
-        const __m128i raw =
-            xx_loadu_128(dgd_real + ((i * dgd_stride + j) << highbd));
-        const __m256i src =
-            highbd ? _mm256_cvtepu16_epi32(raw) : _mm256_cvtepu8_epi32(raw);
-
-        __m256i v = _mm256_add_epi32(_mm256_madd_epi16(a, src), b);
-        __m256i w =
-            _mm256_srai_epi32(_mm256_add_epi32(v, rounding1),
-                              SGRPROJ_SGR_BITS + nb1 - SGRPROJ_RST_BITS);
-
-        yy_storeu_256(dst + i * dst_stride + j, w);
-      }
+  assert(width >= 1 && height >= 1);
+  assert(dst_stride >= width);
+  // Process in right-to-left 64-pixel tiles (a single tile for standard
+  // <= 64-wide processing units) so any 8-lane tail store when
+  // dst_stride == width spills into row i + 1, columns 0..6, which tile
+  // j0 == 0 (written last) overwrites.
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) {
+    const uint8_t *const dgd_real = (const uint8_t *)CONVERT_TO_SHORTPTR(dgd8);
+    for (int j0 = (width - 1) & ~(RESTORATION_PROC_UNIT_SIZE - 1); j0 >= 0;
+         j0 -= RESTORATION_PROC_UNIT_SIZE) {
+      const int tile_w = AOMMIN(RESTORATION_PROC_UNIT_SIZE, width - j0);
+      final_filter_fast_tile(dst + j0, dst_stride, A + j0, B + j0, buf_stride,
+                             dgd_real + (ptrdiff_t)j0 * 2, dgd_stride, tile_w,
+                             height, /*highbd=*/true);
     }
+    return;
+  }
+#else
+  assert(!highbd);
+  (void)highbd;
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+  const uint8_t *const dgd_real = (const uint8_t *)dgd8;
+  for (int j0 = (width - 1) & ~(RESTORATION_PROC_UNIT_SIZE - 1); j0 >= 0;
+       j0 -= RESTORATION_PROC_UNIT_SIZE) {
+    const int tile_w = AOMMIN(RESTORATION_PROC_UNIT_SIZE, width - j0);
+    final_filter_fast_tile(dst + j0, dst_stride, A + j0, B + j0, buf_stride,
+                           dgd_real + j0, dgd_stride, tile_w, height,
+                           /*highbd=*/false);
   }
 }
 
@@ -615,20 +555,220 @@ int av1_selfguided_restoration_avx2(const uint8_t *dgd8, int width, int height,
   assert(params->r[1] < AOMMIN(SGRPROJ_BORDER_VERT, SGRPROJ_BORDER_HORZ));
 
   if (params->r[0] > 0) {
-    calc_ab_fast(A, B, C, D, width, height, buf_stride, bit_depth,
-                 sgr_params_idx, 0);
+    calc_ab(A, B, C, D, width, height, buf_stride, bit_depth, sgr_params_idx, 0,
+            2);
     final_filter_fast(flt0, flt_stride, A, B, buf_stride, dgd8, dgd_stride,
                       width, height, highbd);
   }
 
   if (params->r[1] > 0) {
-    calc_ab(A, B, C, D, width, height, buf_stride, bit_depth, sgr_params_idx,
+    calc_ab(A, B, C, D, width, height, buf_stride, bit_depth, sgr_params_idx, 1,
             1);
     final_filter(flt1, flt_stride, A, B, buf_stride, dgd8, dgd_stride, width,
                  height, highbd);
   }
   return 0;
 }
+
+static AOM_FORCE_INLINE void apply_sgr_store_lowbd(uint8_t *dst, __m256i v_0,
+                                                   __m256i v_1,
+                                                   __m256i rounding) {
+  const __m256i w_0 = _mm256_srai_epi32(_mm256_add_epi32(v_0, rounding),
+                                        SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
+  const __m256i w_1 = _mm256_srai_epi32(_mm256_add_epi32(v_1, rounding),
+                                        SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
+  // Pack into 8 bits and clamp to [0, 256). _mm256_packs_epi32 produces
+  // [p0..3, p8..11 | p4..7, p12..15]; packing the 128-bit halves and shuffling
+  // 32-bit chunks with 0xd8 restores [p0..15] with only one cross-lane op.
+  const __m256i tmp = _mm256_packs_epi32(w_0, w_1);
+  const __m128i lo = _mm256_castsi256_si128(tmp);
+  const __m128i hi = _mm256_extracti128_si256(tmp, 1);
+  const __m128i res = _mm_shuffle_epi32(_mm_packus_epi16(lo, hi), 0xd8);
+  xx_storeu_128(dst, res);
+}
+
+// Broadcast a runtime int16_t in the low 16 bits of each 32-bit lane (with 0 in
+// the high 16 bits) for 32-bit-lane _mm256_madd_epi16 without yy_set2_epi16()'s
+// 16-operand _mm256_setr_epi16().
+static __m256i pack_lo16_epi32(int16_t lo) {
+  const int16_t pair[2] = { lo, 0 };
+  int32_t packed;
+  memcpy(&packed, pair, sizeof(packed));
+  return _mm256_set1_epi32(packed);
+}
+
+static AOM_FORCE_INLINE void apply_sgr_lowbd_dual(
+    const uint8_t *dat8, int width, int height, int stride, const int32_t *flt0,
+    const int32_t *flt1, uint8_t *dst8, int dst_stride, int xq0, int xq1) {
+  // For 8-bit inputs, dat8 is in [0, 255] and flt0/flt1 are in [0, 4084]
+  // (upper 16 bits of each int32_t lane are 0), while xq0 is in [-96, 31],
+  // xq1 is in [2, 256], and u_coeff = 128 - xq0 - xq1 is in [-32, 95].
+  // Folding << SGRPROJ_RST_BITS into u_coeff stays in [-512, 1520] (int16_t),
+  // so 32-bit-lane _mm256_madd_epi16 computes each product without packing.
+  const int u_coeff = (1 << SGRPROJ_PRJ_BITS) - xq0 - xq1;
+  const int u_coeff_scaled = u_coeff * (1 << SGRPROJ_RST_BITS);
+  assert(xq0 >= SGRPROJ_PRJ_MIN0 && xq0 <= SGRPROJ_PRJ_MAX0);
+  assert(u_coeff >= SGRPROJ_PRJ_MIN1 && u_coeff <= SGRPROJ_PRJ_MAX1);
+  assert(xq1 >= INT16_MIN && xq1 <= INT16_MAX);
+  assert(u_coeff_scaled >= INT16_MIN && u_coeff_scaled <= INT16_MAX);
+  const __m256i u_coeff_vec = pack_lo16_epi32((int16_t)u_coeff_scaled);
+  const __m256i xq0_vec = pack_lo16_epi32((int16_t)xq0);
+  const __m256i xq1_vec = pack_lo16_epi32((int16_t)xq1);
+  const __m256i rounding = round_for_shift(SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
+
+  for (int i = 0; i < height; ++i) {
+    for (int j = 0; j < width; j += 16) {
+      const ptrdiff_t k = (ptrdiff_t)i * width + j;
+      const ptrdiff_t m = (ptrdiff_t)i * dst_stride + j;
+      const uint8_t *const dat8ij = dat8 + (ptrdiff_t)i * stride + j;
+      const __m256i u_0 = yy256_load_extend_8_32(dat8ij);
+      const __m256i u_1 = yy256_load_extend_8_32(dat8ij + 8);
+
+      const __m256i f0_0 = _mm256_madd_epi16(yy_loadu_256(&flt0[k]), xq0_vec);
+      const __m256i f0_1 =
+          _mm256_madd_epi16(yy_loadu_256(&flt0[k + 8]), xq0_vec);
+      const __m256i f1_0 = _mm256_madd_epi16(yy_loadu_256(&flt1[k]), xq1_vec);
+      const __m256i f1_1 =
+          _mm256_madd_epi16(yy_loadu_256(&flt1[k + 8]), xq1_vec);
+
+      const __m256i v_0 = _mm256_add_epi32(_mm256_madd_epi16(u_0, u_coeff_vec),
+                                           _mm256_add_epi32(f0_0, f1_0));
+      const __m256i v_1 = _mm256_add_epi32(_mm256_madd_epi16(u_1, u_coeff_vec),
+                                           _mm256_add_epi32(f0_1, f1_1));
+      apply_sgr_store_lowbd(dst8 + m, v_0, v_1, rounding);
+    }
+  }
+}
+
+static AOM_FORCE_INLINE void apply_sgr_lowbd_single(
+    const uint8_t *dat8, int width, int height, int stride, const int32_t *flt,
+    uint8_t *dst8, int dst_stride, int xq_val) {
+  // For single-filter 8-bit inputs, xq_val is in [-96, 160],
+  // u_coeff = 128 - xq_val is in [-32, 224], u_coeff_scaled is in [-512, 3584],
+  // and flt is in [0, 4084] (upper 16 bits of each int32_t lane are 0).
+  const int u_coeff = (1 << SGRPROJ_PRJ_BITS) - xq_val;
+  const int u_coeff_scaled = u_coeff * (1 << SGRPROJ_RST_BITS);
+  assert(xq_val >= SGRPROJ_PRJ_MIN0 &&
+         xq_val <= (1 << SGRPROJ_PRJ_BITS) - SGRPROJ_PRJ_MIN1);
+  assert(u_coeff >= SGRPROJ_PRJ_MIN1 &&
+         u_coeff <= (1 << SGRPROJ_PRJ_BITS) - SGRPROJ_PRJ_MIN0);
+  assert(xq_val >= INT16_MIN && xq_val <= INT16_MAX);
+  assert(u_coeff_scaled >= INT16_MIN && u_coeff_scaled <= INT16_MAX);
+  const __m256i u_coeff_vec = pack_lo16_epi32((int16_t)u_coeff_scaled);
+  const __m256i xq_vec = pack_lo16_epi32((int16_t)xq_val);
+  const __m256i rounding = round_for_shift(SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
+
+  for (int i = 0; i < height; ++i) {
+    for (int j = 0; j < width; j += 16) {
+      const ptrdiff_t k = (ptrdiff_t)i * width + j;
+      const ptrdiff_t m = (ptrdiff_t)i * dst_stride + j;
+      const uint8_t *const dat8ij = dat8 + (ptrdiff_t)i * stride + j;
+      const __m256i u_0 = yy256_load_extend_8_32(dat8ij);
+      const __m256i u_1 = yy256_load_extend_8_32(dat8ij + 8);
+      const __m256i v_0 =
+          _mm256_add_epi32(_mm256_madd_epi16(u_0, u_coeff_vec),
+                           _mm256_madd_epi16(yy_loadu_256(&flt[k]), xq_vec));
+      const __m256i v_1 = _mm256_add_epi32(
+          _mm256_madd_epi16(u_1, u_coeff_vec),
+          _mm256_madd_epi16(yy_loadu_256(&flt[k + 8]), xq_vec));
+      apply_sgr_store_lowbd(dst8 + m, v_0, v_1, rounding);
+    }
+  }
+}
+
+#if CONFIG_AV1_HIGHBITDEPTH
+static AOM_FORCE_INLINE void apply_sgr_store_highbd(uint16_t *dst, __m256i v_0,
+                                                    __m256i v_1,
+                                                    const __m256i *consts) {
+  // consts[0] = rounding, consts[1] = max
+  const __m256i w_0 = _mm256_srai_epi32(_mm256_add_epi32(v_0, consts[0]),
+                                        SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
+  const __m256i w_1 = _mm256_srai_epi32(_mm256_add_epi32(v_1, consts[0]),
+                                        SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
+  // Pack into 16 bits and clamp to [0, 2^bit_depth).
+  const __m256i tmp = _mm256_packus_epi32(w_0, w_1);
+  const __m256i tmp2 = _mm256_permute4x64_epi64(tmp, 0xd8);
+  const __m256i res = _mm256_min_epi16(tmp2, consts[1]);
+  yy_storeu_256(dst, res);
+}
+
+static void apply_sgr_highbd_dual(const uint8_t *dat8, int width, int height,
+                                  int stride, const int32_t *flt0,
+                                  const int32_t *flt1, uint8_t *dst8,
+                                  int dst_stride, int bit_depth, int xq0,
+                                  int xq1) {
+  const __m256i xq0_vec = _mm256_set1_epi32(xq0);
+  const __m256i xq1_vec = _mm256_set1_epi32(xq1);
+  const __m256i consts[2] = {
+    round_for_shift(SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS),
+    _mm256_set1_epi16((int16_t)((1 << bit_depth) - 1)),
+  };
+  const uint16_t *dat16 = CONVERT_TO_SHORTPTR(dat8);
+  uint16_t *dst16 = CONVERT_TO_SHORTPTR(dst8);
+
+  for (int i = 0; i < height; ++i) {
+    for (int j = 0; j < width; j += 16) {
+      const ptrdiff_t k = (ptrdiff_t)i * width + j;
+      const ptrdiff_t m = (ptrdiff_t)i * dst_stride + j;
+      const uint16_t *dat16ij = dat16 + (ptrdiff_t)i * stride + j;
+      const __m256i u_0 =
+          _mm256_slli_epi32(yy256_load_extend_16_32(dat16ij), SGRPROJ_RST_BITS);
+      const __m256i u_1 = _mm256_slli_epi32(
+          yy256_load_extend_16_32(dat16ij + 8), SGRPROJ_RST_BITS);
+
+      const __m256i f0_0 = _mm256_sub_epi32(yy_loadu_256(&flt0[k]), u_0);
+      const __m256i f0_1 = _mm256_sub_epi32(yy_loadu_256(&flt0[k + 8]), u_1);
+      const __m256i f1_0 = _mm256_sub_epi32(yy_loadu_256(&flt1[k]), u_0);
+      const __m256i f1_1 = _mm256_sub_epi32(yy_loadu_256(&flt1[k + 8]), u_1);
+
+      __m256i v_0 = _mm256_slli_epi32(u_0, SGRPROJ_PRJ_BITS);
+      __m256i v_1 = _mm256_slli_epi32(u_1, SGRPROJ_PRJ_BITS);
+      v_0 = _mm256_add_epi32(v_0, _mm256_mullo_epi32(xq0_vec, f0_0));
+      v_1 = _mm256_add_epi32(v_1, _mm256_mullo_epi32(xq0_vec, f0_1));
+      v_0 = _mm256_add_epi32(v_0, _mm256_mullo_epi32(xq1_vec, f1_0));
+      v_1 = _mm256_add_epi32(v_1, _mm256_mullo_epi32(xq1_vec, f1_1));
+
+      apply_sgr_store_highbd(dst16 + m, v_0, v_1, consts);
+    }
+  }
+}
+
+static void apply_sgr_highbd_single(const uint8_t *dat8, int width, int height,
+                                    int stride, const int32_t *flt,
+                                    uint8_t *dst8, int dst_stride,
+                                    int bit_depth, int xq_val) {
+  const __m256i xq_vec = _mm256_set1_epi32(xq_val);
+  const __m256i consts[2] = {
+    round_for_shift(SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS),
+    _mm256_set1_epi16((int16_t)((1 << bit_depth) - 1)),
+  };
+  const uint16_t *dat16 = CONVERT_TO_SHORTPTR(dat8);
+  uint16_t *dst16 = CONVERT_TO_SHORTPTR(dst8);
+
+  for (int i = 0; i < height; ++i) {
+    for (int j = 0; j < width; j += 16) {
+      const ptrdiff_t k = (ptrdiff_t)i * width + j;
+      const ptrdiff_t m = (ptrdiff_t)i * dst_stride + j;
+      const uint16_t *dat16ij = dat16 + (ptrdiff_t)i * stride + j;
+      const __m256i u_0 =
+          _mm256_slli_epi32(yy256_load_extend_16_32(dat16ij), SGRPROJ_RST_BITS);
+      const __m256i u_1 = _mm256_slli_epi32(
+          yy256_load_extend_16_32(dat16ij + 8), SGRPROJ_RST_BITS);
+
+      const __m256i f_0 = _mm256_sub_epi32(yy_loadu_256(&flt[k]), u_0);
+      const __m256i f_1 = _mm256_sub_epi32(yy_loadu_256(&flt[k + 8]), u_1);
+      const __m256i v_0 =
+          _mm256_add_epi32(_mm256_slli_epi32(u_0, SGRPROJ_PRJ_BITS),
+                           _mm256_mullo_epi32(xq_vec, f_0));
+      const __m256i v_1 =
+          _mm256_add_epi32(_mm256_slli_epi32(u_1, SGRPROJ_PRJ_BITS),
+                           _mm256_mullo_epi32(xq_vec, f_1));
+
+      apply_sgr_store_highbd(dst16 + m, v_0, v_1, consts);
+    }
+  }
+}
+#endif  // CONFIG_AV1_HIGHBITDEPTH
 
 int av1_apply_selfguided_restoration_avx2(const uint8_t *dat8, int width,
                                           int height, int stride, int eps,
@@ -647,80 +787,37 @@ int av1_apply_selfguided_restoration_avx2(const uint8_t *dat8, int width,
   const sgr_params_type *const params = &av1_sgr_params[eps];
   int xq[2];
   av1_decode_xq(xqd, xq, params);
+  const bool has_r0 = params->r[0] > 0;
+  const bool has_r1 = params->r[1] > 0;
+  assert(has_r0 || has_r1);
 
-  const __m256i xq0 = _mm256_set1_epi32(xq[0]);
-  const __m256i xq1 = _mm256_set1_epi32(xq[1]);
-  const __m256i rounding = round_for_shift(SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
-  const __m256i max = _mm256_set1_epi16((int16_t)((1 << bit_depth) - 1));
-
-  for (int i = 0; i < height; ++i) {
-    // Calculate output in batches of 16 pixels
-    for (int j = 0; j < width; j += 16) {
-      const int k = i * width + j;
-      const int m = i * dst_stride + j;
-
-      const uint8_t *dat8ij = dat8 + i * stride + j;
-      __m256i ep_0, ep_1;
-      __m128i src_0, src_1;
-      if (highbd) {
-        src_0 = xx_loadu_128(CONVERT_TO_SHORTPTR(dat8ij));
-        src_1 = xx_loadu_128(CONVERT_TO_SHORTPTR(dat8ij + 8));
-        ep_0 = _mm256_cvtepu16_epi32(src_0);
-        ep_1 = _mm256_cvtepu16_epi32(src_1);
-      } else {
-        src_0 = xx_loadu_128(dat8ij);
-        ep_0 = _mm256_cvtepu8_epi32(src_0);
-        ep_1 = _mm256_cvtepu8_epi32(_mm_srli_si128(src_0, 8));
-      }
-
-      const __m256i u_0 = _mm256_slli_epi32(ep_0, SGRPROJ_RST_BITS);
-      const __m256i u_1 = _mm256_slli_epi32(ep_1, SGRPROJ_RST_BITS);
-
-      __m256i v_0 = _mm256_slli_epi32(u_0, SGRPROJ_PRJ_BITS);
-      __m256i v_1 = _mm256_slli_epi32(u_1, SGRPROJ_PRJ_BITS);
-
-      if (params->r[0] > 0) {
-        const __m256i f1_0 = _mm256_sub_epi32(yy_loadu_256(&flt0[k]), u_0);
-        v_0 = _mm256_add_epi32(v_0, _mm256_mullo_epi32(xq0, f1_0));
-
-        const __m256i f1_1 = _mm256_sub_epi32(yy_loadu_256(&flt0[k + 8]), u_1);
-        v_1 = _mm256_add_epi32(v_1, _mm256_mullo_epi32(xq0, f1_1));
-      }
-
-      if (params->r[1] > 0) {
-        const __m256i f2_0 = _mm256_sub_epi32(yy_loadu_256(&flt1[k]), u_0);
-        v_0 = _mm256_add_epi32(v_0, _mm256_mullo_epi32(xq1, f2_0));
-
-        const __m256i f2_1 = _mm256_sub_epi32(yy_loadu_256(&flt1[k + 8]), u_1);
-        v_1 = _mm256_add_epi32(v_1, _mm256_mullo_epi32(xq1, f2_1));
-      }
-
-      const __m256i w_0 = _mm256_srai_epi32(
-          _mm256_add_epi32(v_0, rounding), SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
-      const __m256i w_1 = _mm256_srai_epi32(
-          _mm256_add_epi32(v_1, rounding), SGRPROJ_PRJ_BITS + SGRPROJ_RST_BITS);
-
-      if (highbd) {
-        // Pack into 16 bits and clamp to [0, 2^bit_depth)
-        // Note that packing into 16 bits messes up the order of the bits,
-        // so we use a permute function to correct this
-        const __m256i tmp = _mm256_packus_epi32(w_0, w_1);
-        const __m256i tmp2 = _mm256_permute4x64_epi64(tmp, 0xd8);
-        const __m256i res = _mm256_min_epi16(tmp2, max);
-        yy_storeu_256(CONVERT_TO_SHORTPTR(dst8 + m), res);
-      } else {
-        // Pack into 8 bits and clamp to [0, 256)
-        // Note that each pack messes up the order of the bits,
-        // so we use a permute function to correct this
-        const __m256i tmp = _mm256_packs_epi32(w_0, w_1);
-        const __m256i tmp2 = _mm256_permute4x64_epi64(tmp, 0xd8);
-        const __m256i res =
-            _mm256_packus_epi16(tmp2, tmp2 /* "don't care" value */);
-        const __m128i res2 =
-            _mm256_castsi256_si128(_mm256_permute4x64_epi64(res, 0xd8));
-        xx_storeu_128(dst8 + m, res2);
-      }
+#if CONFIG_AV1_HIGHBITDEPTH
+  if (highbd) {
+    if (has_r0 && has_r1) {
+      apply_sgr_highbd_dual(dat8, width, height, stride, flt0, flt1, dst8,
+                            dst_stride, bit_depth, xq[0], xq[1]);
+    } else {
+      const int32_t *const flt = has_r0 ? flt0 : flt1;
+      const int xq_val = has_r0 ? xq[0] : xq[1];
+      apply_sgr_highbd_single(dat8, width, height, stride, flt, dst8,
+                              dst_stride, bit_depth, xq_val);
     }
+    return 0;
+  }
+#else
+  assert(!highbd);
+  (void)highbd;
+#endif  // CONFIG_AV1_HIGHBITDEPTH
+
+  assert(bit_depth == 8);
+  if (has_r0 && has_r1) {
+    apply_sgr_lowbd_dual(dat8, width, height, stride, flt0, flt1, dst8,
+                         dst_stride, xq[0], xq[1]);
+  } else {
+    const int32_t *const flt = has_r0 ? flt0 : flt1;
+    const int xq_val = has_r0 ? xq[0] : xq[1];
+    apply_sgr_lowbd_single(dat8, width, height, stride, flt, dst8, dst_stride,
+                           xq_val);
   }
   return 0;
 }

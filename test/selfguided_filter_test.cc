@@ -265,10 +265,22 @@ void RunSelfguidedExtremeValuesTest(SgrFunc tst_fun, int bit_depth,
   const struct {
     int width;
     int height;
-  } kSizes[] = { { 247, 1 }, { 67, 35 } };
-  const int xqd[2] = { 16, 16 };
+  } kSizes[] = {
+    { 247, 1 }, { 67, 35 }, { 5, 5 }, { 6, 5 }, { 7, 5 }, { 9, 5 }
+  };
+  const int xqd_cases[][2] = {
+    { 16, 16 },
+    { SGRPROJ_PRJ_MIN0, SGRPROJ_PRJ_MIN1 },
+    { SGRPROJ_PRJ_MIN0, SGRPROJ_PRJ_MAX1 },
+    { SGRPROJ_PRJ_MAX0, SGRPROJ_PRJ_MIN1 },
+    { SGRPROJ_PRJ_MAX0, SGRPROJ_PRJ_MAX1 },
+  };
 
   for (const int base_val : values) {
+    const int num_xqd =
+        (base_val == 0 || base_val == max_val)
+            ? static_cast<int>(sizeof(xqd_cases) / sizeof(xqd_cases[0]))
+            : 1;
     for (int pattern = 0; pattern < 2; ++pattern) {
       for (int j = -16; j < max_h + 16; ++j) {
         for (int k = -16; k < max_w + 16; ++k) {
@@ -279,15 +291,18 @@ void RunSelfguidedExtremeValuesTest(SgrFunc tst_fun, int bit_depth,
       }
 
       for (const auto &sz : kSizes) {
-        for (int eps = 0; eps < (1 << SGRPROJ_PARAMS_BITS); ++eps) {
-          SCOPED_TRACE(testing::Message()
-                       << "bit_depth=" << bit_depth << " highbd=" << highbd
-                       << " base_val=" << base_val << " pattern=" << pattern
-                       << " size=" << sz.width << "x" << sz.height
-                       << " eps=" << eps);
-          ASSERT_NO_FATAL_FAILURE(
-              VerifySelfguidedTiles(tst_fun, &bufs, sz.width, sz.height, eps,
-                                    xqd, bit_depth, highbd));
+        for (int xqd_idx = 0; xqd_idx < num_xqd; ++xqd_idx) {
+          const int *const xqd = xqd_cases[xqd_idx];
+          for (int eps = 0; eps < (1 << SGRPROJ_PARAMS_BITS); ++eps) {
+            SCOPED_TRACE(testing::Message()
+                         << "bit_depth=" << bit_depth << " highbd=" << highbd
+                         << " base_val=" << base_val << " pattern=" << pattern
+                         << " size=" << sz.width << "x" << sz.height << " xqd={"
+                         << xqd[0] << "," << xqd[1] << "} eps=" << eps);
+            ASSERT_NO_FATAL_FAILURE(
+                VerifySelfguidedTiles(tst_fun, &bufs, sz.width, sz.height, eps,
+                                      xqd, bit_depth, highbd));
+          }
         }
       }
     }
