@@ -1328,6 +1328,8 @@ int av1_sgr_filter_and_proj_params_cached_c(const SgrSearchStats *stats,
   const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
   const bool has_r0 = params->r[0] > 0;
   const bool has_r1 = params->r[1] > 0;
+  assert(!has_r0 || params->r[0] == 2);
+  assert(!has_r1 || params->r[1] == 1);
   if ((has_r0 && flt0 == NULL) || (has_r1 && flt1 == NULL) ||
       ((has_r0 || has_r1) && flt_stride < stats->width)) {
     return -1;
@@ -1586,27 +1588,28 @@ static inline void compute_sgrproj_err(
       flt_stride, flt1, flt_stride, 2, exqd, params);
 }
 
-static inline void compute_sgrproj_err_cached(
-    const SgrSearchStats *stats, const uint8_t *dat8, const int width,
-    const int height, const int dat_stride, const uint8_t *src8,
-    const int src_stride, const int use_highbitdepth, const int ep,
-    int32_t *flt0, int32_t *flt1, const int flt_stride, int *exqd,
+// Returns 0 on success. On failure returns non-zero without writing *exqd or
+// *err; the caller falls back to compute_sgrproj_err().
+static inline int compute_sgrproj_err_cached(
+    const SgrSearchStats *stats, const uint8_t *dat8, int width, int height,
+    int dat_stride, const uint8_t *src8, int src_stride, int use_highbitdepth,
+    int ep, int32_t *flt0, int32_t *flt1, int flt_stride, int *exqd,
     int64_t *err) {
-  int exq[2];
   int64_t H[2][2] = { { 0, 0 }, { 0, 0 } };
   int64_t C[2] = { 0, 0 };
-  const sgr_params_type *const params = &av1_sgr_params[ep];
   const int ret = av1_sgr_filter_and_proj_params_cached(
       stats, dat8, dat_stride, src8, src_stride, flt0, flt1, flt_stride, ep,
       use_highbitdepth, H, C);
-  assert(ret == 0);
-  (void)ret;
+  if (ret != 0) return ret;
+  int exq[2];
+  const sgr_params_type *const params = &av1_sgr_params[ep];
   solve_proj_subspace(H, C, exq, params);
   encode_xq(exq, exqd, params);
   // flt0 and flt1 are dead after this call and may be overwritten as scratch.
   *err = finer_search_pixel_proj_error(
       src8, width, height, src_stride, dat8, dat_stride, use_highbitdepth, flt0,
       flt_stride, flt1, flt_stride, 2, exqd, params);
+  return 0;
 }
 
 static inline void get_best_error(int64_t *besterr, const int64_t err,
@@ -1627,14 +1630,19 @@ static inline void eval_sgrproj_ep(
     int32_t *flt1, int flt_stride, int32_t *sgr_buf, int *exqd, int64_t *err,
     struct aom_internal_error_info *error_info) {
   if (stats != NULL) {
-    compute_sgrproj_err_cached(stats, dat8, width, height, dat_stride, src8,
-                               src_stride, use_highbitdepth, ep, flt0, flt1,
-                               flt_stride, exqd, err);
-  } else {
-    compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
-                        use_highbitdepth, bit_depth, pu_width, pu_height, ep,
-                        flt0, flt1, flt_stride, sgr_buf, exqd, err, error_info);
+    if (compute_sgrproj_err_cached(stats, dat8, width, height, dat_stride, src8,
+                                   src_stride, use_highbitdepth, ep, flt0, flt1,
+                                   flt_stride, exqd, err) == 0) {
+      return;
+    }
   }
+  // The cached path should not fail for stats validated by
+  // av1_sgr_prepare_search_stats(); fall back to compute_sgrproj_err() in
+  // release builds.
+  assert(stats == NULL);
+  compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
+                      use_highbitdepth, bit_depth, pu_width, pu_height, ep,
+                      flt0, flt1, flt_stride, sgr_buf, exqd, err, error_info);
 }
 
 static bool sgr_use_cached_search(void) {
