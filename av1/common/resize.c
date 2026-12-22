@@ -1115,9 +1115,10 @@ bool av1_resize_and_extend_frame_nonnormative(const YV12_BUFFER_CONFIG *src,
   return true;
 }
 
-void av1_upscale_normative_rows(const AV1_COMMON *cm, const uint8_t *src,
-                                int src_stride, uint8_t *dst, int dst_stride,
-                                int plane, int rows) {
+// Returns true on success, false on failure.
+static bool upscale_normative_rows(const AV1_COMMON *cm, const uint8_t *src,
+                                   int src_stride, uint8_t *dst, int dst_stride,
+                                   int plane, int rows) {
   const int is_uv = (plane > 0);
   const int ss_x = is_uv && cm->seq_params->subsampling_x;
   const int downscaled_plane_width = ROUND_POWER_OF_TWO(cm->width, ss_x);
@@ -1177,26 +1178,40 @@ void av1_upscale_normative_rows(const AV1_COMMON *cm, const uint8_t *src,
                                      x_step_qn, x0_qn, pad_left, pad_right);
 #endif
     if (!success) {
-      aom_internal_error(cm->error, AOM_CODEC_MEM_ERROR,
-                         "Error upscaling frame");
+      return false;
     }
     // Update the fractional pixel offset to prepare for the next tile column.
     x0_qn += (dst_width * x_step_qn) - (src_width << RS_SCALE_SUBPEL_BITS);
   }
+  return true;
 }
 
-static void upscale_normative_and_extend_frame(const AV1_COMMON *cm,
+// Calls aom_internal_error() on failure.
+void av1_upscale_normative_rows(const AV1_COMMON *cm, const uint8_t *src,
+                                int src_stride, uint8_t *dst, int dst_stride,
+                                int plane, int rows) {
+  if (!upscale_normative_rows(cm, src, src_stride, dst, dst_stride, plane,
+                              rows)) {
+    aom_internal_error(cm->error, AOM_CODEC_MEM_ERROR, "Error upscaling frame");
+  }
+}
+
+// Returns true on success, false on failure.
+static bool upscale_normative_and_extend_frame(const AV1_COMMON *cm,
                                                const YV12_BUFFER_CONFIG *src,
                                                YV12_BUFFER_CONFIG *dst) {
   const int num_planes = av1_num_planes(cm);
   for (int i = 0; i < num_planes; ++i) {
     const int is_uv = (i > 0);
-    av1_upscale_normative_rows(cm, src->buffers[i], src->strides[is_uv],
-                               dst->buffers[i], dst->strides[is_uv], i,
-                               src->crop_heights[is_uv]);
+    if (!upscale_normative_rows(cm, src->buffers[i], src->strides[is_uv],
+                                dst->buffers[i], dst->strides[is_uv], i,
+                                src->crop_heights[is_uv])) {
+      return false;
+    }
   }
 
   aom_extend_frame_borders(dst, num_planes);
+  return true;
 }
 
 YV12_BUFFER_CONFIG *av1_realloc_and_scale_if_required(
@@ -1350,8 +1365,13 @@ void av1_superres_upscale(AV1_COMMON *cm, BufferPool *const pool,
 
     lock_buffer_pool(pool);
     // Realloc with callback does not release the frame buffer - release first.
-    if (release_fb_cb(cb_priv, fb)) {
+    const int release_ret = release_fb_cb(cb_priv, fb);
+    fb->data = NULL;
+    fb->size = 0;
+    fb->priv = NULL;
+    if (release_ret) {
       unlock_buffer_pool(pool);
+      aom_free_frame_buffer(&copy_buffer);
       aom_internal_error(
           cm->error, AOM_CODEC_MEM_ERROR,
           "Failed to free current frame buffer before superres upscaling");
@@ -1364,6 +1384,7 @@ void av1_superres_upscale(AV1_COMMON *cm, BufferPool *const pool,
             AOM_BORDER_IN_PIXELS, byte_alignment, fb, cb, cb_priv,
             alloc_pyramid, 0)) {
       unlock_buffer_pool(pool);
+      aom_free_frame_buffer(&copy_buffer);
       aom_internal_error(
           cm->error, AOM_CODEC_MEM_ERROR,
           "Failed to allocate current frame buffer for superres upscaling");
@@ -1379,10 +1400,12 @@ void av1_superres_upscale(AV1_COMMON *cm, BufferPool *const pool,
             frame_to_show, cm->superres_upscaled_width,
             cm->superres_upscaled_height, seq_params->subsampling_x,
             seq_params->subsampling_y, seq_params->use_highbitdepth,
-            AOM_BORDER_IN_PIXELS, byte_alignment, alloc_pyramid, 0))
+            AOM_BORDER_IN_PIXELS, byte_alignment, alloc_pyramid, 0)) {
+      aom_free_frame_buffer(&copy_buffer);
       aom_internal_error(
           cm->error, AOM_CODEC_MEM_ERROR,
           "Failed to reallocate current frame buffer for superres upscaling");
+    }
 
     // Restore config data back to frame_to_show
     copy_buffer_config(&copy_buffer, frame_to_show);
@@ -1396,8 +1419,13 @@ void av1_superres_upscale(AV1_COMMON *cm, BufferPool *const pool,
 
   // Scale up and back into frame_to_show.
   assert(frame_to_show->y_crop_width != cm->width);
-  upscale_normative_and_extend_frame(cm, &copy_buffer, frame_to_show);
+  const bool success =
+      upscale_normative_and_extend_frame(cm, &copy_buffer, frame_to_show);
 
   // Free the copy buffer
   aom_free_frame_buffer(&copy_buffer);
+
+  if (!success) {
+    aom_internal_error(cm->error, AOM_CODEC_MEM_ERROR, "Error upscaling frame");
+  }
 }
