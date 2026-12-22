@@ -1829,6 +1829,10 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   int start_col, end_col, start_row, end_row;
 
   assert(step >= 1);
+  assert(mv_cost_params->mv_cost_type != MV_COST_ENTROPY ||
+         (mv_cost_params->mvjcost != NULL &&
+          mv_cost_params->mvcost[0] != NULL &&
+          mv_cost_params->mvcost[1] != NULL));
 
   clamp_fullmv(&start_mv, &ms_params->mv_limits);
   *best_mv = start_mv;
@@ -1863,7 +1867,6 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   // to be below best_sad - row_min_mvcost.
   const bool use_row_mv_bound =
       mv_cost_params->mv_cost_type == MV_COST_ENTROPY &&
-      mv_cost_params->mvjcost != NULL && mv_cost_params->mvcost[0] != NULL &&
       mv_cost_params->sad_per_bit > 0;
   // Minimum joint cost for a row with dr != 0 (over dc == 0 and dc != 0) and
   // for the row with dr == 0.
