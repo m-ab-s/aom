@@ -3915,10 +3915,14 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
 #if CONFIG_MULTITHREAD
 cleanup_lr:
 #endif
+#if HAVE_NEON || HAVE_SVE
   if (allocate_buffers) {
     aom_free(cpi->pick_lr_ctxt.dgd_avg);
     cpi->pick_lr_ctxt.dgd_avg = NULL;
   }
+#else
+  (void)allocate_buffers;
+#endif
   for (int plane = 0; plane < num_planes; plane++) {
     aom_free(cpi->pick_lr_ctxt.rusi[plane]);
     cpi->pick_lr_ctxt.rusi[plane] = NULL;
