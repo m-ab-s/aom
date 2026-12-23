@@ -1589,7 +1589,7 @@ static inline void compute_sgrproj_err(
 }
 
 // Returns 0 on success. On failure returns non-zero without writing *exqd or
-// *err; the caller falls back to compute_sgrproj_err().
+// *err.
 static inline int compute_sgrproj_err_cached(
     const SgrSearchStats *stats, const uint8_t *dat8, int width, int height,
     int dat_stride, const uint8_t *src8, int src_stride, int use_highbitdepth,
@@ -1635,11 +1635,11 @@ static inline void eval_sgrproj_ep(
                                    flt_stride, exqd, err) == 0) {
       return;
     }
+    // The cached path should not fail for stats validated by
+    // av1_sgr_prepare_search_stats(); fall back to compute_sgrproj_err() in
+    // release builds.
+    assert(0 && "compute_sgrproj_err_cached failed");
   }
-  // The cached path should not fail for stats validated by
-  // av1_sgr_prepare_search_stats(); fall back to compute_sgrproj_err() in
-  // release builds.
-  assert(stats == NULL);
   compute_sgrproj_err(dat8, width, height, dat_stride, src8, src_stride,
                       use_highbitdepth, bit_depth, pu_width, pu_height, ep,
                       flt0, flt1, flt_stride, sgr_buf, exqd, err, error_info);

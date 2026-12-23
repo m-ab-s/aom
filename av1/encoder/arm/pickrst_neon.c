@@ -4045,6 +4045,8 @@ int av1_sgr_filter_and_proj_params_cached_neon(
   const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
   const bool has_r0 = params->r[0] > 0;
   const bool has_r1 = params->r[1] > 0;
+  assert(!has_r0 || params->r[0] == 2);
+  assert(!has_r1 || params->r[1] == 1);
   if ((has_r0 && flt0 == NULL) || (has_r1 && flt1 == NULL) ||
       ((has_r0 || has_r1) && flt_stride < stats->width)) {
     return -1;
