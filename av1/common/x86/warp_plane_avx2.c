@@ -738,16 +738,16 @@ static inline void store_vertical_filter_output_avx2(
     const __m128i res_8bit0 = _mm256_castsi256_si128(res_8bit);
     const __m128i res_8bit1 = _mm256_extracti128_si256(res_8bit, 1);
 
-    // Store, blending with 'pred' if needed
-    __m128i *const p = (__m128i *)&pred[(i + k + 4) * p_stride + j];
-    __m128i *const p1 = (__m128i *)&pred[(i + (k + 1) + 4) * p_stride + j];
+    // Store the 8-bit output to 'pred'.
+    uint8_t *const p = &pred[(i + k + 4) * p_stride + j];
+    uint8_t *const p1 = &pred[(i + (k + 1) + 4) * p_stride + j];
 
     if (p_width == 4) {
-      *(int *)p = _mm_cvtsi128_si32(res_8bit0);
-      *(int *)p1 = _mm_cvtsi128_si32(res_8bit1);
+      xx_storel_32(p, res_8bit0);
+      xx_storel_32(p1, res_8bit1);
     } else {
-      _mm_storel_epi64(p, res_8bit0);
-      _mm_storel_epi64(p1, res_8bit1);
+      xx_storel_64(p, res_8bit0);
+      xx_storel_64(p1, res_8bit1);
     }
   }
 }
