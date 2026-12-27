@@ -1807,5 +1807,150 @@ TEST(EncodeRowMt0Test, TplZeroCostPreservesPrevLevelFallback) {
   EXPECT_EQ(enc_row_mt.tile_order[2], 1);
   EXPECT_EQ(enc_row_mt.tile_order[3], 3);
 }
+
+#if CONFIG_QUANT_MATRIX && !defined(AOM_VALGRIND_BUILD)
+// Regression test: av1_frame_init_quantizer() must populate per-segment
+// qmatrix pointers for all active segments so variance AQ (--aq-mode=1) with
+// --enable-qm=1 produces deterministic bitstreams across thread counts for
+// both row-mt=0 and row-mt=1. Excluded from Valgrind builds due to run-time.
+TEST(AVxEncoderThreadQMatrixTest, VarianceAqDeterminism) {
+  constexpr int kWidth = 512;
+  constexpr int kHeight = 256;
+  constexpr int kFrames = 6;
+
+  std::vector<ScopedAomImage> frames;
+  frames.reserve(kFrames);
+  for (int f = 0; f < kFrames; ++f) {
+    frames.emplace_back(
+        aom_img_alloc(nullptr, AOM_IMG_FMT_I420, kWidth, kHeight, 1),
+        &aom_img_free);
+    ScopedAomImage &img = frames.back();
+    ASSERT_NE(img, nullptr);
+    for (int plane = AOM_PLANE_Y; plane <= AOM_PLANE_V; ++plane) {
+      const int w = aom_img_plane_width(img.get(), plane);
+      const int h = aom_img_plane_height(img.get(), plane);
+      const int stride = img->stride[plane];
+      uint8_t *const buf = img->planes[plane];
+      for (int r = 0; r < h; ++r) {
+        for (int c = 0; c < w; ++c) {
+          int val;
+          if (plane == AOM_PLANE_Y) {
+            // Mix smooth and textured 64x64 superblocks across tiles so
+            // variance AQ selects different segments across blocks and tiles.
+            const int sb_idx = ((r >> 6) * 5 + (c >> 6) + f * 3) & 7;
+            const int base = 80 + ((r * 3 + c * 5 + f * 17) & 63);
+            const int noise =
+                (((r * 13 + c * 7 + f * 19) ^ (r >> 1) ^ (c >> 2)) & 7) - 3;
+            const int delta = (sb_idx == 0) ? 0 : (noise * sb_idx);
+            val = base + delta;
+          } else {
+            val = 110 + ((r + c + f) & 31);
+          }
+          buf[r * stride + c] = static_cast<uint8_t>(val & 0xff);
+        }
+      }
+    }
+  }
+
+  auto encode_qm_vaq = [&](unsigned int threads, unsigned int row_mt,
+                           std::vector<std::vector<uint8_t>> *packets) {
+    aom_codec_iface_t *const iface = aom_codec_av1_cx();
+    aom_codec_enc_cfg_t cfg;
+    ASSERT_EQ(aom_codec_enc_config_default(iface, &cfg, AOM_USAGE_GOOD_QUALITY),
+              AOM_CODEC_OK);
+    cfg.g_w = kWidth;
+    cfg.g_h = kHeight;
+    cfg.g_threads = threads;
+    cfg.g_lag_in_frames = 8;
+    cfg.g_pass = AOM_RC_ONE_PASS;
+    cfg.rc_end_usage = AOM_Q;
+
+    ScopedAomCodec enc;
+    ASSERT_EQ(aom_codec_enc_init(&enc.ctx, iface, &cfg, 0), AOM_CODEC_OK);
+    enc.initialized = true;
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ROW_MT, row_mt),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CPUUSED, 5), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AOME_SET_CQ_LEVEL, 40u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_QM, 1u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_AQ_MODE, 1u), AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_TILE_COLUMNS, 2u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(
+        aom_codec_control(&enc.ctx, AV1E_SET_SUPERBLOCK_SIZE,
+                          static_cast<unsigned int>(AOM_SUPERBLOCK_SIZE_64X64)),
+        AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_RESTORATION, 0u),
+              AOM_CODEC_OK);
+    ASSERT_EQ(aom_codec_control(&enc.ctx, AV1E_SET_ENABLE_TPL_MODEL, 0),
+              AOM_CODEC_OK);
+
+    for (int f = 0; f < kFrames; ++f) {
+      ASSERT_NO_FATAL_FAILURE(
+          EncodeFrameCollectPackets(&enc.ctx, frames[f].get(), f, 0, packets));
+    }
+    bool got_data = false;
+    do {
+      const size_t prev_size = packets->size();
+      ASSERT_NO_FATAL_FAILURE(FlushEncoderCollectPackets(&enc.ctx, packets));
+      got_data = packets->size() > prev_size;
+    } while (got_data);
+  };
+
+  auto packets_to_md5s = [](const std::vector<std::vector<uint8_t>> &packets) {
+    std::vector<std::string> md5s;
+    md5s.reserve(packets.size());
+    for (const auto &pkt : packets) {
+      ::libaom_test::MD5 md5;
+      md5.Add(pkt.data(), pkt.size());
+      md5s.push_back(md5.Get());
+    }
+    return md5s;
+  };
+
+  std::vector<std::vector<uint8_t>> packets_rmt0_1t;
+  std::vector<std::vector<uint8_t>> packets_rmt0_2t;
+  std::vector<std::vector<uint8_t>> packets_rmt0_4t;
+  ASSERT_NO_FATAL_FAILURE(encode_qm_vaq(1u, 0u, &packets_rmt0_1t));
+  ASSERT_NO_FATAL_FAILURE(encode_qm_vaq(2u, 0u, &packets_rmt0_2t));
+  ASSERT_NO_FATAL_FAILURE(encode_qm_vaq(4u, 0u, &packets_rmt0_4t));
+  ASSERT_EQ(packets_rmt0_1t.size(), static_cast<size_t>(kFrames));
+  const std::vector<std::string> md5_rmt0_1t = packets_to_md5s(packets_rmt0_1t);
+  EXPECT_EQ(md5_rmt0_1t, packets_to_md5s(packets_rmt0_2t));
+  EXPECT_EQ(md5_rmt0_1t, packets_to_md5s(packets_rmt0_4t));
+
+  // row_mt=1 enables row-MT CDF averaging only when threads > 1, so compare
+  // 2T vs 4T. Repeat 4T to catch worker-scheduling-dependent leaks.
+  std::vector<std::vector<uint8_t>> packets_rmt1_2t;
+  ASSERT_NO_FATAL_FAILURE(encode_qm_vaq(2u, 1u, &packets_rmt1_2t));
+  ASSERT_EQ(packets_rmt1_2t.size(), static_cast<size_t>(kFrames));
+  const std::vector<std::string> md5_rmt1_2t = packets_to_md5s(packets_rmt1_2t);
+  for (int run = 0; run < 2; ++run) {
+    std::vector<std::vector<uint8_t>> packets_rmt1_4t;
+    ASSERT_NO_FATAL_FAILURE(encode_qm_vaq(4u, 1u, &packets_rmt1_4t));
+    EXPECT_EQ(md5_rmt1_2t, packets_to_md5s(packets_rmt1_4t));
+  }
+
+  ScopedAomCodec dec;
+  aom_codec_dec_cfg_t dec_cfg = {};
+  dec_cfg.threads = 1;
+  dec_cfg.allow_lowbitdepth = !FORCE_HIGHBITDEPTH_DECODING;
+  ASSERT_EQ(aom_codec_dec_init(&dec.ctx, aom_codec_av1_dx(), &dec_cfg, 0),
+            AOM_CODEC_OK);
+  dec.initialized = true;
+  int decoded_frames = 0;
+  for (const auto &pkt : packets_rmt0_4t) {
+    ASSERT_EQ(aom_codec_decode(&dec.ctx, pkt.data(), pkt.size(), nullptr),
+              AOM_CODEC_OK);
+    aom_codec_iter_t iter = nullptr;
+    while (aom_codec_get_frame(&dec.ctx, &iter) != nullptr) {
+      ++decoded_frames;
+    }
+  }
+  EXPECT_EQ(decoded_frames, kFrames);
+}
+#endif  // CONFIG_QUANT_MATRIX && !defined(AOM_VALGRIND_BUILD)
 #endif  // CONFIG_MULTITHREAD && !CONFIG_REALTIME_ONLY
 }  // namespace

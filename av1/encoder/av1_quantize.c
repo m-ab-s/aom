@@ -871,8 +871,17 @@ void av1_init_plane_quantizers(const AV1_COMP *cpi, MACROBLOCK *x,
 void av1_frame_init_quantizer(AV1_COMP *cpi) {
   MACROBLOCK *const x = &cpi->td.mb;
   MACROBLOCKD *const xd = &x->e_mbd;
+  const AV1_COMMON *const cm = &cpi->common;
+  // setup_block_rdmult_slow() may change segment_id (VARIANCE_AQ) during
+  // RD search without calling av1_init_plane_quantizers(), so populate the
+  // qmatrix for all segments up front, like setup_segmentation_dequant().
+  const int init_seg_id = xd->mi[0]->segment_id;
+  const int max_segments = cm->seg.enabled ? MAX_SEGMENTS : 1;
+  for (int i = 0; i < max_segments; ++i) {
+    if (i != init_seg_id) set_qmatrix(&cm->quant_params, i, xd);
+  }
   x->prev_segment_id = -1;
-  av1_init_plane_quantizers(cpi, x, xd->mi[0]->segment_id, 1);
+  av1_init_plane_quantizers(cpi, x, init_seg_id, 1);
 }
 
 static int adjust_hdr_cb_deltaq(int base_qindex) {
