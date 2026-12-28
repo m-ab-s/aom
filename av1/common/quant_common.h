@@ -14,6 +14,7 @@
 
 #include <stdbool.h>
 #include "aom/aom_codec.h"
+#include "aom_dsp/aom_dsp_common.h"
 #include "av1/common/seg_common.h"
 #include "av1/common/enums.h"
 #include "av1/common/entropy.h"
@@ -59,6 +60,7 @@ bool av1_use_qmatrix(const struct CommonQuantParams *quant_params,
 // Reduce the large number of quantizers to a smaller number of levels for which
 // different matrices may be defined. This is an increasing function in qindex.
 static inline int aom_get_qmlevel(int qindex, int first, int last) {
+  qindex = clamp(qindex, MINQ, MAXQ);
   return first + (qindex * (last + 1 - first)) / QINDEX_RANGE;
 }
 

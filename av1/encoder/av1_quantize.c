@@ -9,11 +9,13 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include <assert.h>
 #include <math.h>
 
 #include "config/aom_dsp_rtcd.h"
 
 #include "aom/aomcx.h"
+#include "aom_dsp/aom_dsp_common.h"
 #include "aom_dsp/quantize.h"
 #include "aom_mem/aom_mem.h"
 #include "aom_ports/bitops.h"
@@ -794,6 +796,7 @@ static void set_qmatrix(const CommonQuantParams *quant_params, int segment_id,
   const int qmlevel_ls[MAX_MB_PLANE] = { qmlevel_y, qmlevel_u, qmlevel_v };
   for (int i = 0; i < MAX_MB_PLANE; ++i) {
     const int qmlevel = qmlevel_ls[i];
+    assert(qmlevel >= 0 && qmlevel < NUM_QM_LEVELS);
     memcpy(&xd->plane[i].seg_qmatrix[segment_id],
            quant_params->gqmatrix[qmlevel][i],
            sizeof(quant_params->gqmatrix[qmlevel][i]));
@@ -1032,14 +1035,15 @@ void av1_set_quantizer(AV1_COMMON *const cm, int min_qmlevel, int max_qmlevel,
 
   quant_params->qmatrix_level_y =
       get_luma_qmlevel(quant_params->base_qindex, min_qmlevel, max_qmlevel);
-  quant_params->qmatrix_level_u =
-      get_chroma_qmlevel(quant_params->base_qindex + quant_params->u_ac_delta_q,
-                         min_qmlevel, max_qmlevel);
+  quant_params->qmatrix_level_u = get_chroma_qmlevel(
+      clamp(quant_params->base_qindex + quant_params->u_ac_delta_q, MINQ, MAXQ),
+      min_qmlevel, max_qmlevel);
 
   if (cm->seq_params->separate_uv_delta_q) {
     quant_params->qmatrix_level_v = get_chroma_qmlevel(
-        quant_params->base_qindex + quant_params->v_ac_delta_q, min_qmlevel,
-        max_qmlevel);
+        clamp(quant_params->base_qindex + quant_params->v_ac_delta_q, MINQ,
+              MAXQ),
+        min_qmlevel, max_qmlevel);
   } else {
     quant_params->qmatrix_level_v = quant_params->qmatrix_level_u;
   }
