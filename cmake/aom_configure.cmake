@@ -346,8 +346,10 @@ if(MSVC)
     add_compiler_flag_if_supported("/WX")
   endif()
 
-  # Compile source files in parallel
-  add_compiler_flag_if_supported("/MP")
+  # Compile source files in parallel (not supported by clang-cl)
+  if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    add_compiler_flag_if_supported("/MP")
+  endif()
 else()
   require_c_flag("-std=c11" YES)
   if(CYGWIN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
